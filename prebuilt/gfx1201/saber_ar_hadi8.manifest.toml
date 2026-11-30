@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "saber_ar_hadi8"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/saber_ar_hadi8.hip"
-source_sha256 = "71cf635bc6956eb9ad124d2138b53d4e288f05eed88032fcd524791f0d9e83dd"
+source_sha256 = "c72287d7a455983c077cceaf64b3b0b5078956d786762545f622b55d624b63a5"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "b19e222984dec0d48c84c0e61150fd28022db7dd24b27d25efe7171216691b05"
+build_hash = "ec675693006d69cb69a2445b3f5529d3aa2213226d0dfb90090eeabf66d21536"
 hsaco = "saber_ar_hadi8.hsaco"
-hsaco_sha256 = "14e9ede60ec3fec3a529945a20d7b561d09a4f55f0bf772f6f9cfd21b4db4816"
+hsaco_sha256 = "6dc6e663fcfee5ea6f4f682ce921076fbe6cf8e6a793c874d1d486431bc2ff06"
 
 [[kernel]]
 name = "saber_ar_oneshot_2rank_exact_nq_ssqfma_hadi8_bf16"

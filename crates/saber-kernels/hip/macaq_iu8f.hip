@@ -122,15 +122,17 @@ __device__ __forceinline__ bool iu8f_dec_impl(const int bx, const int bz, const 
         if (m < M) P[((size_t)ks * M + m) * N + n] = acc[i][e];
       }
   }
+  // Every wave drains its global stores to `P` before `tid == 0` signals `cnt[bx]`.
+  __threadfence();
   __syncthreads();
   if (tid == 0) {
-    __threadfence();
     s_last = (atomicAdd(&cnt[bx], 1) == DKS - 1);
   }
   __syncthreads();
   if (!s_last) return false;
   __threadfence();
-  if (tid == 0) cnt[bx] = 0;  // self-resetting: zeroed once at construction, never again
+  if (tid == 0)
+    __hip_atomic_store(&cnt[bx], 0, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);  // self-resetting
   const int nb = bx * 128, nw = min(128, N - nb);
   for (int idx = tid; idx < nw * M; idx += 256) {
     const int m = idx / nw, nn = nb + idx % nw;
@@ -233,7 +235,10 @@ __device__ __forceinline__ void iu8f_arnq_epilogue(
     if (drain == 2) __threadfence_system();
     arnq_store_sys_rel(&peer_flags[b], sq);
     unsigned long long z = 0;
-    while (arnq_load_sys_acq(&my_flags[b]) < sq) { if (++z > SABER_AR_SPIN_MAX) break; }
+    while (arnq_load_sys_acq(&my_flags[b]) < sq) {
+      if (++z > 4096ull) __builtin_amdgcn_s_sleep(8);
+      if (z > SABER_AR_SPIN_MAX) break;
+    }
   }
   __syncthreads();
   if (acq) __threadfence_system();
@@ -301,6 +306,7 @@ __device__ __forceinline__ void iu8f_arnq_epilogue(
   __syncthreads();
   // saber_ar_hadi8.hip's per-token INT8 tail (codes in the A-TILED fragment order, row b)
   const float sc = fmaxf(__fdiv_rn(lds[0], 127.0f), 1e-30f);
+  const float inv_sc = __fdiv_rn(1.0f, sc);
   if (tid == 0) scale[b] = sc;
   const int mt = b >> 4, lrow = b & 15, kst = k16 >> 1;
 #pragma unroll
@@ -309,9 +315,9 @@ __device__ __forceinline__ void iu8f_arnq_epilogue(
     if (k >= end) break;
     unsigned int lo = 0, hi = 0;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) lo |= macaq_i8_code(sv[mg][j], sc) << (j * 8);
+    for (int j = 0; j < 4; ++j) lo |= macaq_i8_code_inv(sv[mg][j], inv_sc) << (j * 8);
 #pragma unroll
-    for (int j = 4; j < 8; ++j) hi |= macaq_i8_code(sv[mg][j], sc) << ((j - 4) * 8);
+    for (int j = 4; j < 8; ++j) hi |= macaq_i8_code_inv(sv[mg][j], inv_sc) << ((j - 4) * 8);
     const long g = k - start;
     ((uint2*)q)[((long)mt * kst + (g >> 1)) * 32 + lrow + 16 * (g & 1)] = make_uint2(lo, hi);
   }
@@ -366,7 +372,8 @@ __device__ __forceinline__ void iu8f_arnq_impl(
     const unsigned long long tgt = s_target;
     unsigned long long z = 0;
     while (__hip_atomic_load(tiles, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < tgt) {
-      if (++z > SABER_AR_SPIN_MAX) break;
+      if (++z > 4096ull) __builtin_amdgcn_s_sleep(8);
+      if (z > SABER_AR_SPIN_MAX) break;
     }
   }
   __syncthreads();
@@ -472,7 +479,7 @@ __device__ __forceinline__ void iu8f_pf_impl(const unsigned char *__restrict__ A
 #pragma unroll
   for (int i = 0; i < PTM; ++i) {
     const int mt = min(m0 / 16 + wm * PTM + i, mtiles - 1);  // past the last tile: re-read it, store nothing
-    abase[i] = AT + (size_t)__builtin_amdgcn_readfirstlane(mt * ksg * 256);
+    abase[i] = AT + (size_t)__builtin_amdgcn_readfirstlane(mt) * (size_t)ksg * 256;
   }
   int nj[TN];
 #pragma unroll
@@ -583,7 +590,7 @@ __device__ __forceinline__ void iu8f_pfx_impl(const unsigned char *__restrict__ 
 #pragma unroll
   for (int i = 0; i < PTM; ++i) {
     const int mt = min(m0 / 16 + wm * PTM + i, mtiles - 1);  // past the last tile: re-read it, store nothing
-    abase[i] = AT + (size_t)__builtin_amdgcn_readfirstlane(mt * ksg * 256);
+    abase[i] = AT + (size_t)__builtin_amdgcn_readfirstlane(mt) * (size_t)ksg * 256;
   }
   int nj[TN];
 #pragma unroll

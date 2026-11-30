@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "attn_glue_hadi8"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/attn_glue_hadi8.hip"
-source_sha256 = "b577578e02d38df4f0d9a4a5b08910ea00d8e5522b219e6dfa35c6b92e98572c"
+source_sha256 = "401cca1a14caaf7caecfc214ec1207964fca134fc4b09c9dd4033f34c9a9b13a"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "d57c6145d79aed00fd3bb1cc36cbd7df03e5dd00f336c25e9c02611a8825b140"
+build_hash = "50558f1c6be25dd5863db7b840111ef29eb462e74dd7f856a1b1e03f5e16713e"
 hsaco = "attn_glue_hadi8.hsaco"
-hsaco_sha256 = "92f72dc5f0e2aa42451cc659c320da3f8f6d4b8a27808a71a505a0f39ed787ed"
+hsaco_sha256 = "88faf8e2c8189b78133a0c8d145bff1e6add66eae217e685667b05bb4da5a614"
 
 [[kernel]]
 name = "attn_gate_quant_hadi8_t256_tiled1"
@@ -15,7 +15,7 @@ kernarg_segment_size = 56
 kernarg_segment_align = 8
 group_segment_fixed_size = 32
 private_segment_fixed_size = 0
-vgpr_count = 80
+vgpr_count = 83
 sgpr_count = 33
 wavefront_size = 32
 max_flat_workgroup_size = 256

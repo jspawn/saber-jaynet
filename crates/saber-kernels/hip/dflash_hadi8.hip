@@ -50,6 +50,7 @@ __device__ __forceinline__ void dh_i8_tail(float (&sv)[G][8], int NV, unsigned c
   }
   __syncthreads();
   const float sc = fmaxf(__fdiv_rn(lds[0], 127.f), 1e-30f);
+  const float inv_sc = __fdiv_rn(1.0f, sc);
   if (tid == 0) scale[row] = sc;
 #pragma unroll
   for (int mg = 0; mg < G; ++mg) {
@@ -57,10 +58,10 @@ __device__ __forceinline__ void dh_i8_tail(float (&sv)[G][8], int NV, unsigned c
     if (g >= NV) break;
     unsigned lo = 0, hi = 0;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) lo |= macaq_i8_code(sv[mg][j], sc) << (j * 8);
+    for (int j = 0; j < 4; ++j) lo |= macaq_i8_code_inv(sv[mg][j], inv_sc) << (j * 8);
 #pragma unroll
-    for (int j = 4; j < 8; ++j) hi |= macaq_i8_code(sv[mg][j], sc) << ((j - 4) * 8);
-    ((uint2 *)q)[(mt * kst + (g >> 1)) * 32 + lrow + 16 * (g & 1)] = make_uint2(lo, hi);
+    for (int j = 4; j < 8; ++j) hi |= macaq_i8_code_inv(sv[mg][j], inv_sc) << ((j - 4) * 8);
+    ((uint2 *)q)[((long)mt * kst + (g >> 1)) * 32 + lrow + 16 * (g & 1)] = make_uint2(lo, hi);
   }
 }
 

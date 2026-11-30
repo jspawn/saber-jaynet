@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "macaq_iu8f"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/macaq_iu8f.hip"
-source_sha256 = "d5654fb734b2df5f8e98dbca79c1a40755ab3b7be8483aa5e3e23461fc74949c"
+source_sha256 = "c15385b404edf9cf4c89192168f31cd479bd00113ba63b253f3da7dff5f45ba9"
 flags = "--genco --offload-arch=gfx1201 -O3"
-build_hash = "1970ceae8b0f08e8f3a08980081dc7a3ab7b4694911bd9ff43b5dd06d1b6a26f"
+build_hash = "350a94ac0995786f567cf4c40c6654eb1e65e2d23aea8792f95deb6a57fc8a2b"
 hsaco = "macaq_iu8f.hsaco"
-hsaco_sha256 = "f2b793e39d860306ce1ad6196251daa93909fdc78d0ed8b792f054e2031c3536"
+hsaco_sha256 = "d2e1a3ded01562ca447addb90deffe32668e0b937c61b6e8878f103624413d0e"
 
 [[kernel]]
 name = "macaq_iu8f_arnq_hadi8_w4_tm1"
@@ -376,7 +376,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 10244
 private_segment_fixed_size = 0
 vgpr_count = 150
-sgpr_count = 31
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -448,7 +448,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 12292
 private_segment_fixed_size = 0
 vgpr_count = 153
-sgpr_count = 31
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -520,7 +520,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 14340
 private_segment_fixed_size = 0
 vgpr_count = 151
-sgpr_count = 31
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -592,7 +592,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 16388
 private_segment_fixed_size = 0
 vgpr_count = 151
-sgpr_count = 31
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -664,7 +664,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 10244
 private_segment_fixed_size = 0
 vgpr_count = 155
-sgpr_count = 31
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -736,7 +736,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 12292
 private_segment_fixed_size = 0
 vgpr_count = 134
-sgpr_count = 31
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -808,7 +808,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 14340
 private_segment_fixed_size = 0
 vgpr_count = 173
-sgpr_count = 31
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -880,7 +880,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 16388
 private_segment_fixed_size = 0
 vgpr_count = 180
-sgpr_count = 31
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -2008,7 +2008,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 8192
 private_segment_fixed_size = 0
 vgpr_count = 106
-sgpr_count = 22
+sgpr_count = 25
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -2068,7 +2068,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 8192
 private_segment_fixed_size = 0
 vgpr_count = 66
-sgpr_count = 21
+sgpr_count = 23
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -2128,7 +2128,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 16384
 private_segment_fixed_size = 0
 vgpr_count = 58
-sgpr_count = 22
+sgpr_count = 24
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -2188,7 +2188,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 16384
 private_segment_fixed_size = 0
 vgpr_count = 105
-sgpr_count = 24
+sgpr_count = 26
 wavefront_size = 32
 max_flat_workgroup_size = 128
 
@@ -2248,7 +2248,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 32768
 private_segment_fixed_size = 0
 vgpr_count = 137
-sgpr_count = 24
+sgpr_count = 26
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -2308,7 +2308,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 16384
 private_segment_fixed_size = 0
 vgpr_count = 137
-sgpr_count = 24
+sgpr_count = 28
 wavefront_size = 32
 max_flat_workgroup_size = 128
 
@@ -2368,7 +2368,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 16384
 private_segment_fixed_size = 0
 vgpr_count = 161
-sgpr_count = 24
+sgpr_count = 28
 wavefront_size = 32
 max_flat_workgroup_size = 128
 
@@ -2428,7 +2428,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 16384
 private_segment_fixed_size = 0
 vgpr_count = 154
-sgpr_count = 24
+sgpr_count = 28
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -2488,7 +2488,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 32768
 private_segment_fixed_size = 0
 vgpr_count = 178
-sgpr_count = 24
+sgpr_count = 28
 wavefront_size = 32
 max_flat_workgroup_size = 512
 
@@ -2548,7 +2548,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 16384
 private_segment_fixed_size = 0
 vgpr_count = 153
-sgpr_count = 26
+sgpr_count = 30
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -2608,7 +2608,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 16384
 private_segment_fixed_size = 0
 vgpr_count = 192
-sgpr_count = 26
+sgpr_count = 30
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -2668,7 +2668,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 8192
 private_segment_fixed_size = 0
 vgpr_count = 144
-sgpr_count = 28
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 128
 
@@ -2728,7 +2728,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 16384
 private_segment_fixed_size = 0
 vgpr_count = 234
-sgpr_count = 28
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -2788,7 +2788,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 8192
 private_segment_fixed_size = 0
 vgpr_count = 109
-sgpr_count = 23
+sgpr_count = 25
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -2848,7 +2848,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 8192
 private_segment_fixed_size = 0
 vgpr_count = 69
-sgpr_count = 22
+sgpr_count = 23
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -2908,7 +2908,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 8192
 private_segment_fixed_size = 0
 vgpr_count = 53
-sgpr_count = 22
+sgpr_count = 23
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -2968,7 +2968,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 8192
 private_segment_fixed_size = 0
 vgpr_count = 94
-sgpr_count = 24
+sgpr_count = 28
 wavefront_size = 32
 max_flat_workgroup_size = 256
 

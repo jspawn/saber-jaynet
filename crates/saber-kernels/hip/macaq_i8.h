@@ -11,3 +11,10 @@ __device__ __forceinline__ unsigned macaq_i8_code(float x, float sc) {
   const float y = fminf(fmaxf(__fdiv_rn(x, sc), -127.f), 127.f);
   return ((unsigned)(int)__builtin_rintf(y)) & 0xffu;
 }
+
+// Fast reciprocal form for DaisyRose/27B `*_hadi8_*` producers: caller computes
+// `inv_sc = __fdiv_rn(1.0f, sc)` once per row instead of 42-81 IEEE divisions per thread.
+__device__ __forceinline__ unsigned macaq_i8_code_inv(float x, float inv_sc) {
+  const float y = fminf(fmaxf(x * inv_sc, -127.f), 127.f);
+  return ((unsigned)(int)__builtin_rintf(y)) & 0xffu;
+}

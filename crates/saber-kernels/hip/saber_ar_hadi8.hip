@@ -111,6 +111,7 @@ __device__ __forceinline__ void nq_row_hadi8(const int4* in, int4* peer_scratch,
 #pragma unroll
   for (int i = 1; i < kNqWaves; ++i) m = fmaxf(m, part[i]);
   const float sc = fmaxf(__fdiv_rn(m, 127.0f), 1e-30f);
+  const float inv_sc = __fdiv_rn(1.0f, sc);
   if (tid == 0) scale_out[b] = sc;
 
   // int8 codes in the A-TILED fragment order (row b, 8-group g = at[i] - row)
@@ -119,9 +120,9 @@ __device__ __forceinline__ void nq_row_hadi8(const int4* in, int4* peer_scratch,
   for (int i = 0; i < kNqMaxWords; ++i) {
     u32 lo = 0, hi = 0;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) lo |= macaq_i8_code(v[i][j], sc) << (j * 8);
+    for (int j = 0; j < 4; ++j) lo |= macaq_i8_code_inv(v[i][j], inv_sc) << (j * 8);
 #pragma unroll
-    for (int j = 4; j < 8; ++j) hi |= macaq_i8_code(v[i][j], sc) << ((j - 4) * 8);
+    for (int j = 4; j < 8; ++j) hi |= macaq_i8_code_inv(v[i][j], inv_sc) << ((j - 4) * 8);
     const long g = at[i] - row;
     if (ok[i]) ((uint2*)q_out)[((long)mt * kst + (g >> 1)) * 32 + lrow + 16 * (g & 1)] = make_uint2(lo, hi);
   }

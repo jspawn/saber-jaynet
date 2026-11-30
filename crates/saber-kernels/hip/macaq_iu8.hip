@@ -132,15 +132,17 @@ __device__ __forceinline__ void iu8_dec_impl(const unsigned char *__restrict__ A
         if (m < M) P[((size_t)ks * M + m) * N + n] = acc[i][e];
       }
   }
+  // Every wave drains its global stores to `P` before `tid == 0` signals `cnt[blockIdx.x]`.
+  __threadfence();
   __syncthreads();
   if (tid == 0) {
-    __threadfence();
     s_last = (atomicAdd(&cnt[blockIdx.x], 1) == DKS - 1);
   }
   __syncthreads();
   if (!s_last) return;
   __threadfence();
-  if (tid == 0) cnt[blockIdx.x] = 0;  // self-resetting: zeroed once at construction, never again
+  if (tid == 0)
+    __hip_atomic_store(&cnt[blockIdx.x], 0, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);  // self-resetting
   const int nb = blockIdx.x * 128, nw = min(128, N - nb);
   for (int idx = tid; idx < nw * M; idx += 256) {
     const int m = idx / nw, nn = nb + idx % nw;
@@ -193,7 +195,7 @@ __device__ __forceinline__ void iu8_pf_impl(const unsigned char *__restrict__ AT
 #pragma unroll
   for (int i = 0; i < PTM; ++i) {
     const int mt = min(m0 / 16 + wm * PTM + i, mtiles - 1);  // past the last tile: re-read it, store nothing
-    abase[i] = AT + (size_t)__builtin_amdgcn_readfirstlane(mt * ksg * 256);
+    abase[i] = AT + (size_t)__builtin_amdgcn_readfirstlane(mt) * (size_t)ksg * 256;
   }
   int nj[TN];
 #pragma unroll
