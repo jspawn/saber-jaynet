@@ -36,7 +36,8 @@ and SPEC_TREE_SAMPLED=off to fall back to chain-of-7 verification.
 Environment overrides: DAISY_CHECKPOINT, DAISY_PACK, DAISY_DRAFT, TOKENIZER,
 CHAT_TEMPLATE, SABER_REPO, SABER_BIN, PREBUILT, ROCM_PATH, HIP_DEVICES, MAX_CTX,
 MAX_SEQS, WIDTHS, DRAFT_BLOCK, SPEC_TREE, SPEC_TREE_SAMPLED, DRAFTER_STORE,
-SABER_IU8_KS_TARGET, BUDGET_MIB, HOST, PORT and SERVED_NAME.
+PREFILL_ROWS, PREFILL_AR_OVERLAP, AR_FORM, AR_PUSH_BLOCKS, SABER_IU8_KS_TARGET,
+BUDGET_MIB, HOST, PORT and SERVED_NAME.
 EOF
       exit 0 ;;
     *) break ;;
@@ -83,6 +84,16 @@ if [ -n "${BUDGET_MIB:-}" ]; then
   BUDGET_ARGS=(--engine-ledger today --engine-budget-mib "$BUDGET_MIB")
 fi
 
+OVERLAP_ROWS=${PREFILL_AR_OVERLAP:-1024}
+OVERLAP_ARGS=()
+if [ "$OVERLAP_ROWS" -gt 0 ] 2>/dev/null; then
+  OVERLAP_ARGS=(
+    --engine-prefill-ar-overlap "$OVERLAP_ROWS"
+    --engine-ar-form "${AR_FORM:-split}"
+    --engine-ar-push-blocks "${AR_PUSH_BLOCKS:-32}"
+  )
+fi
+
 CMD=(
   "$SABER" serve --engine real
   --engine-tp 2 --engine-device 0 --engine-peer-device 1
@@ -92,9 +103,10 @@ CMD=(
   --tokenizer "$TOKENIZER"
   --chat-template "$CHAT_TEMPLATE"
   --engine-max-ctx "$MAX_CTX"
-  --engine-prefill-rows '96,128,192,256,320,384,512,768,1024,1536,2048'
+  --engine-prefill-rows "${PREFILL_ROWS:-96,128,192,256,320,384,512,768,1024,1536,2048}"
   --engine-decode-batches '1'
   "${DFLASH_ARGS[@]}"
+  "${OVERLAP_ARGS[@]}"
   --engine-max-seqs "$MAX_SEQS"
   --engine-rectangular-widths
   "${BUDGET_ARGS[@]}"

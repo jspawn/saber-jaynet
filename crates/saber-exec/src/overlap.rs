@@ -236,7 +236,7 @@ pub fn slice_ops(split: bool) -> &'static [SliceOp] {
 
 /// The GEMM families whose rows are independent and whose arguments this module knows how to
 /// advance. Anything else in front of a reduce is left in place.
-const SLICEABLE: &[&str] = &["gemm_atiled", "gemm_folded"];
+const SLICEABLE: &[&str] = &["gemm_atiled", "gemm_folded", "gemm_i4a8", "gemm_i8a8"];
 
 /// Is this step a reduce (any family, any band count)?
 #[must_use]
@@ -300,9 +300,17 @@ pub fn gemm_slice(
             full.kernel
         )));
     }
-    if slot_i64(full, "pb1")? < n || slot_i64(full, "pb2")? < n {
+    if full.arg("pb1").is_some() && (slot_i64(full, "pb1")? < n || slot_i64(full, "pb2")? < n) {
         return Err(Error::Refused(format!(
             "{}: a partitioned GEMM (a merged projection) is not a reduce's producer",
+            full.kernel
+        )));
+    }
+    if matches!(full.op.as_str(), "gemm_i4a8" | "gemm_i8a8")
+        && (first_row % 16 != 0 || slice_rows % 16 != 0)
+    {
+        return Err(Error::Refused(format!(
+            "{}: an iu8 A-tiled slice ({first_row}, {slice_rows}) must be 16-row aligned",
             full.kernel
         )));
     }
@@ -982,5 +990,29 @@ mod tests {
             derive(&st, 2048, law, &two).is_err(),
             "a slice must be one band"
         );
+    }
+
+    #[test]
+    fn iu8_gemms_without_partitions_slice_on_16_row_tiles() {
+        let g = saber_kernels::macaq_iu8::resolve(
+            saber_kernels::macaq_iu8::WKind::I4,
+            2048,
+            5120,
+            8704,
+        )
+        .expect("iu8 w4 prefill");
+        assert!(g.arg("pb1").is_none());
+        let s = gemm_slice(&g, 2048, 1024, 1024).expect("1024-row iu8 slice");
+        assert_eq!(slot_i64(&s, "m").unwrap(), 1024);
+        assert_eq!(s.grid, [g.grid[0], g.grid[1] / 2, 1]);
+        let g8 = saber_kernels::macaq_iu8::resolve(
+            saber_kernels::macaq_iu8::WKind::I8,
+            2048,
+            5120,
+            8704,
+        )
+        .expect("iu8 w8 prefill");
+        let s8 = gemm_slice(&g8, 2048, 0, 1024).expect("1024-row iu8 w8 slice");
+        assert_eq!(slot_i64(&s8, "m").unwrap(), 1024);
     }
 }
