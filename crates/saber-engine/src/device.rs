@@ -4911,6 +4911,30 @@ fn run(
         .copied()
         .unwrap_or(1)
         .max(max_batch * max_width);
+    // Size the IPC scratch slot to the widest collective this engine can emit (plus race-check
+    // and CMP27AE fuse reserve), capped at the rules' 84 MiB default. Reclaims hundreds of MiB
+    // of fine-grained VRAM per rank without altering any kernel choice or band geometry.
+    if cfg.world >= 2 {
+        let widest_ar_rows = widest_message_rows
+            .max(cfg.prefill_ar_overlap)
+            .max(max_batch * 16);
+        let widest_bytes = u64::from(widest_ar_rows)
+            .saturating_mul(u64::from(graph.config.hidden_size))
+            .saturating_mul(2);
+        let need = widest_bytes
+            .saturating_add(saber_kernels::saber::AR_CHECK_RESERVE_BYTES)
+            .max(saber_kernels::saber::AR_FUSE_RESERVE_BYTES * 8);
+        let slot = need.div_ceil(1 << 20) * (1 << 20);
+        if slot < saber.ar.max_bytes {
+            saber.ar.max_bytes = slot;
+            if let Some(w) = saber.workspace.get_mut("ar_scratch") {
+                w.capacity_bytes = 2 * slot;
+            }
+            if let Some(w) = saber.workspace.get_mut("ar_loc_pack") {
+                w.capacity_bytes = slot / 2 + slot / 32 + 4096;
+            }
+        }
+    }
     if cfg.ar_exact {
         if cfg.world < 2 {
             return Err(ForwardError::Device(

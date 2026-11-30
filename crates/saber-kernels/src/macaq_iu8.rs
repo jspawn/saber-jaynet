@@ -759,6 +759,17 @@ pub fn ar_nq(gemm: &LaunchDescriptor, nq: &LaunchDescriptor) -> Result<LaunchDes
             "M {m} rows need M row owners among {ntiles} n-blocks and M * 16 <= 256 push lanes"
         )));
     }
+    /// Row 3's compact IPC scratch slot (512 KiB per slot, 1 MiB double-buffered). Row 3 enforces
+    /// `M * 16 <= 256` (`M <= 16`) and `k16 * 8 == N` (`N <= 10240` on 27B -> max 320 KiB payload),
+    /// so its own `IpcPeerVisible` scratch region needs 1 MiB rather than 2 x 84 MiB.
+    const AR_NQ_SLOT_BYTES: u64 = 512 * 1024;
+    const AR_NQ_SLOT_STRIDE16: i64 = (AR_NQ_SLOT_BYTES / 16) as i64;
+    if m * k16 > AR_NQ_SLOT_STRIDE16 {
+        return Err(refuse(format!(
+            "payload {m} x {n} ({} x 16 B) exceeds row 3's {AR_NQ_SLOT_BYTES} B IPC slot",
+            m * k16
+        )));
+    }
     let eps = match nq.arg("eps").map(|x| &x.value) {
         Some(ArgValue::F32 { fval }) => *fval,
         _ => return Err(refuse("the epilogue has no `eps`".into())),
@@ -790,7 +801,7 @@ pub fn ar_nq(gemm: &LaunchDescriptor, nq: &LaunchDescriptor) -> Result<LaunchDes
         buf("ar_seq"),
         buf(AR_TILES),
         i32v(k16),
-        i32v(int_arg(nq, "slot_stride16")?),
+        i32v(AR_NQ_SLOT_STRIDE16),
         ArgValue::F32 { fval: eps },
         i32v(int_arg(nq, "drain")?),
         i32v(int_arg(nq, "acq")?),
@@ -806,7 +817,11 @@ pub fn ar_nq(gemm: &LaunchDescriptor, nq: &LaunchDescriptor) -> Result<LaunchDes
                 w.name
             )));
         }
-        workspaces.push(w.clone());
+        let mut w = w.clone();
+        if w.name == "ar_scratch" || w.name == "ar_peer_scratch" {
+            w.bytes = 2 * AR_NQ_SLOT_BYTES;
+        }
+        workspaces.push(w);
     }
     workspaces.push(WorkspaceReq {
         name: AR_TILES.into(),
@@ -1328,7 +1343,17 @@ mod tests {
                     matches!(d.arg("ep_rows").unwrap().value, ArgValue::I32 { ival } if ival == i64::from(m))
                 );
                 assert!(d.workspaces.iter().any(|x| x.name == AR_TILES));
-                assert!(d.workspaces.iter().any(|x| x.name == "ar_scratch"));
+                assert_eq!(
+                    d.workspaces
+                        .iter()
+                        .find(|x| x.name == "ar_scratch")
+                        .map(|x| x.bytes),
+                    Some(1 << 20)
+                );
+                assert!(matches!(
+                    d.arg("slot_stride16").unwrap().value,
+                    ArgValue::I32 { ival: 32_768 }
+                ));
                 // the e4m3 `_nq`, a wrong row count, tm2 are refused
                 assert!(ar_nq(
                     &g,
