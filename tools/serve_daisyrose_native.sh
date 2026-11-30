@@ -27,17 +27,16 @@ while [ $# -gt 0 ]; do
       cat <<'EOF'
 Usage: tools/serve_daisyrose_native.sh [--dflash] [--no-build] [saber serve options]
 
-Runs DaisyRose-27B TP2 in the foreground. The default is target-only with 262144
-context. --dflash enables the Qwen3.8 DFlash2 drafter and defaults to 131072
-context with chain verification. The FP16 recurrent carry fix makes greedy and
-sampled output match target-only in the validated configurations. DFlash remains
-experimental pending the independent model-quality and JayNet acceptance gates.
-Both modes use 127.0.0.1:8080, GPUs 0,1 and one sequence.
+Runs DaisyRose-27B TP2 in the foreground. Both target-only and --dflash default
+to 262144 context, 127.0.0.1:8080, GPUs 0,1 and one sequence. --dflash enables
+the Qwen3.8 DFlash2 drafter with ancestor9 tree verification (greedy and
+sampled) and deferred last-chunk drafter context store. Override SPEC_TREE=off
+and SPEC_TREE_SAMPLED=off to fall back to chain-of-7 verification.
 
 Environment overrides: DAISY_CHECKPOINT, DAISY_PACK, DAISY_DRAFT, TOKENIZER,
 CHAT_TEMPLATE, SABER_REPO, SABER_BIN, PREBUILT, ROCM_PATH, HIP_DEVICES, MAX_CTX,
-MAX_SEQS, WIDTHS, DRAFT_BLOCK, SPEC_TREE, SPEC_TREE_SAMPLED, BUDGET_MIB, HOST,
-PORT and SERVED_NAME.
+MAX_SEQS, WIDTHS, DRAFT_BLOCK, SPEC_TREE, SPEC_TREE_SAMPLED, DRAFTER_STORE,
+SABER_IU8_KS_TARGET, BUDGET_MIB, HOST, PORT and SERVED_NAME.
 EOF
       exit 0 ;;
     *) break ;;
@@ -45,15 +44,16 @@ EOF
 done
 
 if [ "$DFLASH" = 1 ]; then
-  MAX_CTX=${MAX_CTX:-131072}
+  MAX_CTX=${MAX_CTX:-262144}
   DFLASH_ARGS=(
     --engine-decode-widths "${WIDTHS:-1,8}"
     --engine-draft-block "${DRAFT_BLOCK:-8}"
     --engine-draft-pack "$DRAFT"
-    --engine-spec-tree "${SPEC_TREE:-off}"
-    --engine-spec-tree-sampled "${SPEC_TREE_SAMPLED:-off}"
+    --engine-spec-tree "${SPEC_TREE:-ancestor9}"
+    --engine-spec-tree-sampled "${SPEC_TREE_SAMPLED:-on}"
+    --engine-drafter-store "${DRAFTER_STORE:-deferred}"
   )
-  MODE="DFlash2 block ${DRAFT_BLOCK:-8}, tree ${SPEC_TREE:-off}"
+  MODE="DFlash2 block ${DRAFT_BLOCK:-8}, tree ${SPEC_TREE:-ancestor9}"
 else
   MAX_CTX=${MAX_CTX:-262144}
   DFLASH_ARGS=(--engine-decode-widths "${WIDTHS:-1}")
@@ -109,6 +109,7 @@ echo "== starting DaisyRose on $HOST:$PORT (TP=2, HIP_VISIBLE_DEVICES=$HIP_DEVIC
 exec env \
   HIP_VISIBLE_DEVICES="$HIP_DEVICES" \
   GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" \
+  SABER_IU8_KS_TARGET="${SABER_IU8_KS_TARGET:-32}" \
   CUDA_VISIBLE_DEVICES= \
   TOKENIZERS_PARALLELISM=false \
   LD_LIBRARY_PATH="$ROCM/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \

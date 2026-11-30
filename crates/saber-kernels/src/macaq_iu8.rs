@@ -261,14 +261,27 @@ pub struct Cell {
     pub ks: u32,
 }
 
+/// Runtime override for [`KS_TARGET_BLOCKS`] (`SABER_IU8_KS_TARGET`), for decode split-K sweeps.
+fn ks_target_blocks() -> u32 {
+    static TARGET: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *TARGET.get_or_init(|| {
+        std::env::var("SABER_IU8_KS_TARGET")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(KS_TARGET_BLOCKS)
+    })
+}
+
 /// The split a decode-band GEMM of `nblk` 128-column blocks and `slabs` 128-deep K slabs runs: double
 /// until the grid reaches [`KS_TARGET_BLOCKS`], each split keeps >= 2 slabs, the partials fit.
 #[must_use]
 pub fn decode_split(m: u32, n: u32, k: u32) -> u32 {
+    let target = ks_target_blocks();
     let nblk = n.div_ceil(BLOCK_N);
     let slabs = k / DEC_SLAB_K;
     let mut ks = 1;
-    while nblk * ks < KS_TARGET_BLOCKS
+    while nblk * ks < target
         && ks < KS_MAX
         && slabs / (ks * 2) >= 2
         && u64::from(ks * 2) * u64::from(m) * u64::from(n) * 4 <= PARTIAL_CAP_BYTES
