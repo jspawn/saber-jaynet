@@ -566,6 +566,7 @@ pub const MIXED_PACK_RUNG: u32 = 1024;
 /// channel the engine thread serves.
 #[allow(clippy::too_many_arguments)]
 pub fn start(
+    host: String,
     port: u16,
     ckpt: &Path,
     files: &Path,
@@ -697,7 +698,7 @@ pub fn start(
                 .enable_all()
                 .build()
                 .context("building the tokio runtime")?;
-            let addr = format!("0.0.0.0:{port}");
+            let addr = format!("{host}:{port}");
             runtime.block_on(async move {
                 let listener = tokio::net::TcpListener::bind(&addr)
                     .await
@@ -840,6 +841,7 @@ pub fn seq_step_k(
         accepted_tokens: accepted,
         logprobs: lp,
         prompt_logprobs: None,
+        cached_tokens: None,
     }
 }
 
@@ -855,6 +857,7 @@ pub fn seq_step(seq: SeqId, tok: Option<TokenId>, lp: Option<SampledLogprobs>) -
             accepted_tokens: 0,
             logprobs: None,
             prompt_logprobs: None,
+            cached_tokens: None,
         },
     }
 }

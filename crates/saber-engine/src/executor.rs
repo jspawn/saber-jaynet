@@ -1430,9 +1430,9 @@ impl<R: ForwardRunner> RealExecutor<R> {
         self.drafter.offer(seq, &p.block);
     }
 
-    /// A step nothing could run: one zero-token result per slot, which the scheduler counts as a
-    /// protocol error and aborts, rather than tokens nothing produced.
-    fn failed(slots: &[BatchSlot]) -> StepResult {
+    /// A step nothing could run. The error is explicit: zero tokens alone are a successful
+    /// non-final prefill chunk and must not be reinterpreted as a failure by the scheduler.
+    fn failed(slots: &[BatchSlot], error: impl Into<String>) -> StepResult {
         StepResult {
             seqs: slots
                 .iter()
@@ -1443,8 +1443,10 @@ impl<R: ForwardRunner> RealExecutor<R> {
                     accepted_tokens: 0,
                     logprobs: None,
                     prompt_logprobs: None,
+                    cached_tokens: None,
                 })
                 .collect(),
+            error: Some(error.into()),
         }
     }
 
@@ -1479,7 +1481,7 @@ impl<R: ForwardRunner> RealExecutor<R> {
             Err(e) => {
                 self.counters.forward_errors += 1;
                 tracing::error!(seq = %slot.seq_id, error = %e, "prefill chunk failed");
-                return Self::failed(std::slice::from_ref(slot));
+                return Self::failed(std::slice::from_ref(slot), e.to_string());
             }
         };
         let forward_done = std::time::Instant::now();
@@ -1515,7 +1517,10 @@ impl<R: ForwardRunner> RealExecutor<R> {
                 // zero-token finish from looking like a stop.
                 self.counters.forward_errors += 1;
                 tracing::error!(seq = %slot.seq_id, "the last prefill chunk sampled nothing");
-                return Self::failed(std::slice::from_ref(slot));
+                return Self::failed(
+                    std::slice::from_ref(slot),
+                    "the last prefill chunk sampled nothing",
+                );
             }
             (false, _) => (Vec::new(), None),
         };
@@ -1586,7 +1591,9 @@ impl<R: ForwardRunner> RealExecutor<R> {
                 accepted_tokens: 0,
                 logprobs,
                 prompt_logprobs,
+                cached_tokens: None,
             }],
+            error: None,
         }
     }
 
@@ -1659,7 +1666,7 @@ impl<R: ForwardRunner> RealExecutor<R> {
                 bucket = %batch.bucket.label(),
                 "more live sequences than the bucket's batch"
             );
-            return Self::failed(batch.slots);
+            return Self::failed(batch.slots, "the executor could not commit this step");
         }
         // THE DRAFT. The bucket's verify width is `w = k + 1` rows per sequence: row 0 feeds the
         // token the last step committed and rows `1..=k` feed the drafter's guesses. The drafter may
@@ -1785,7 +1792,7 @@ impl<R: ForwardRunner> RealExecutor<R> {
             Err(e) => {
                 self.counters.forward_errors += 1;
                 tracing::error!(error = %e, slots = slots.len(), width, "decode step failed");
-                return Self::failed(batch.slots);
+                return Self::failed(batch.slots, e.to_string());
             }
         };
         let forward_done = std::time::Instant::now();
@@ -1805,7 +1812,7 @@ impl<R: ForwardRunner> RealExecutor<R> {
         self.check_step(want, slots.len(), &out);
         if out.commits.len() != slots.len() {
             // `check_step` has already counted this; the stream must not be fed guesses.
-            return Self::failed(batch.slots);
+            return Self::failed(batch.slots, "the executor could not commit this step");
         }
         // The commits come back in slot order and each one echoes its sequence, so a pass that
         // returned them permuted is a protocol error here rather than tokens on the wrong stream.
@@ -1823,7 +1830,7 @@ impl<R: ForwardRunner> RealExecutor<R> {
                 got = %bad,
                 "a decode step returned its commits out of slot order"
             );
-            return Self::failed(batch.slots);
+            return Self::failed(batch.slots, "the executor could not commit this step");
         }
         for (s, c) in batch.slots.iter().zip(&out.commits) {
             self.drafter.commit(s.seq_id, &c.tokens);
@@ -1941,6 +1948,7 @@ impl<R: ForwardRunner> RealExecutor<R> {
                 accepted_tokens: c.accepted,
                 logprobs,
                 prompt_logprobs: None,
+                cached_tokens: None,
             });
         }
         // THE PROPOSAL FOR THE NEXT STEP, IN PROD'S ORDER (ws-f37): every slot's last token is
@@ -1968,7 +1976,7 @@ impl<R: ForwardRunner> RealExecutor<R> {
             self.counters.lookup_drafter_accepted = l.drafter_accepted;
         }
         self.counters.decode_after_us += forward_done.elapsed().as_micros() as u64;
-        StepResult { seqs }
+        StepResult::new(seqs)
     }
 }
 
@@ -2018,7 +2026,7 @@ impl<R: ForwardRunner> StepExecutor for RealExecutor<R> {
         {
             self.counters.unknown_sequences += 1;
             tracing::error!(seq = %unknown.seq_id, "a step for a sequence the engine never admitted");
-            return Self::failed(batch.slots);
+            return Self::failed(batch.slots, "the executor could not commit this step");
         }
         match batch.phase {
             Phase::Prefill => match batch.slots {
@@ -2037,7 +2045,7 @@ impl<R: ForwardRunner> StepExecutor for RealExecutor<R> {
                         slots = other.len(),
                         "a prefill step with more than one sequence"
                     );
-                    Self::failed(batch.slots)
+                    Self::failed(batch.slots, "the executor could not commit this step")
                 }
             },
             Phase::Decode => self.decode_step(batch),

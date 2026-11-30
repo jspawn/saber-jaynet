@@ -451,6 +451,10 @@ enum Cmd {
         #[arg(long)]
         dump_layers: Option<PathBuf>,
 
+        /// At --tp 2 with --dump-layers, write every arena binding of matching op names, per rank
+        #[arg(long)]
+        dump_op: Option<String>,
+
         /// Run only these corpus row ids out of the ones --prompts selects, comma separated. A
         /// per-layer comparison is about named prompts, not about a count
         #[arg(long, value_delimiter = ',')]
@@ -4368,6 +4372,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             both_arms,
             ar_exact,
             dump_layers,
+            dump_op,
             only_ids,
             compare,
             tokens,
@@ -4408,6 +4413,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                     both_arms,
                     ar_exact,
                     dump_layers,
+                    dump_op,
                     only_ids,
                     require_complete,
                     prebuilt,
@@ -4435,9 +4441,9 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             if tp != 1 {
                 anyhow::bail!("--tp {tp}: this engine is built for TP=1 and TP=2");
             }
-            if dump_layers.is_some() || !only_ids.is_empty() {
+            if dump_layers.is_some() || dump_op.is_some() || !only_ids.is_empty() {
                 anyhow::bail!(
-                    "--dump-layers and --only-ids are TP=2 flags on this command; the TP=1 pass \
+                    "--dump-layers, --dump-op and --only-ids are TP=2 flags on this command; the TP=1 pass \
                      has its own per-layer harness in `saber block-capture`"
                 );
             }

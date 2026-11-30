@@ -1912,6 +1912,37 @@ async fn an_engine_error_reaches_the_client_as_an_openai_error() {
     assert!(!text.contains("\"error\""), "{text}");
 }
 
+#[tokio::test]
+async fn an_empty_engine_abort_is_an_http_error_not_a_stop_response() {
+    for path in ["/v1/chat/completions", "/v1/completions"] {
+        let (base, _engine) = spawn(vec![MockScript::new(vec![
+            MockStep::new(Vec::<u32>::new()).finish(FinishReason::Abort),
+        ])])
+        .await;
+        let body = if path == "/v1/chat/completions" {
+            chat_body(json!({"max_tokens": 16}))
+        } else {
+            json!({"model": "Qwen3.8", "prompt": "hi", "max_tokens": 16})
+        };
+        let response = reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .json(&body)
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(response.status().as_u16(), 500, "{path}");
+        let body: Value = response.json().await.expect("error body");
+        assert_eq!(body["error"]["code"], 500, "{path}: {body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("before producing any tokens")),
+            "{path}: {body}"
+        );
+        assert!(body.get("choices").is_none(), "{path}: {body}");
+    }
+}
+
 /// `prompt_logprobs` and `--max-logprobs` at validation (V7), with prod's text: the pydantic
 /// `check_logprobs` half (stream, negative) and `_validate_logprobs` (the cap, `-1` resolved to the
 /// vocabulary on both sides of the test), on both endpoints.

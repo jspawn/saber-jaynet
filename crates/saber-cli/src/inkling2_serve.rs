@@ -9,8 +9,8 @@
 //! template (`reasoning_effort` none..max, default 0.9 = the template's own; its `{% generation %}`
 //! markers stripped exactly as the oracle `ink2_ref.py` renders), its tokenizer, eos 200006
 //! (`<|content_model_end_sampling|>`); no generation-prompt header: the model writes
-//! `<|message_model|>` itself (the oracle's law) and the special tokens are dropped from the text.
-//! No reasoning / tool parser (the checkpoint's grammar is not one of Saber's parsers).
+//! `<|message_model|>` itself (the oracle's law). The Inkling parser splits its typed thinking,
+//! text and JSON tool-call blocks into OpenAI reasoning, content and tool calls.
 //!
 //! The state: `--ink-serve-seqs` per-visit caches a rank (48 visits x {K, V pools, k / v conv
 //! states} + 48 x {attn, mlp} sconv states), each sized to `--ink-serve-ctx` tokens; a step runs its
@@ -514,17 +514,17 @@ fn start(f: &InkFlags, ckpt: &std::path::Path, port: u16, chunk: u32) -> anyhow:
     let (tx, jobs) = channel();
     let scheduler = Arc::new(Scheduler::new(config, InkExec { tx }, model, ledger)?);
     let parsers = saber_serve::state::ParserFlags {
-        enable_auto_tool_choice: Some(false),
-        tool_call_parser: Some(String::new()),
-        reasoning_parser: Some(String::new()),
+        enable_auto_tool_choice: Some(true),
+        tool_call_parser: Some("inkling".into()),
+        reasoning_parser: Some("inkling".into()),
         ..Default::default()
     }
     .resolve()
     .map_err(anyhow::Error::msg)?;
     println!(
         "inkserve: template {} (the checkpoint's, generation markers stripped; reasoning_effort \
-         none..max, default 0.9), eos {eos:?}, default sampling {sampling:?}, no tool / reasoning \
-         parser, {} sequence(s) x {ctx} tokens, prefill chunk {chunk} (INK43 `--ink-p43 {}`), decode {}, drafter {}",
+         none..max, default 0.9), eos {eos:?}, default sampling {sampling:?}, Inkling tool / reasoning \
+         parsers, {} sequence(s) x {ctx} tokens, prefill chunk {chunk} (INK43 `--ink-p43 {}`), decode {}, drafter {}",
         tpath.display(),
         f.ink_serve_seqs,
         f.ink43,
@@ -546,16 +546,18 @@ fn start(f: &InkFlags, ckpt: &std::path::Path, port: u16, chunk: u32) -> anyhow:
         renderer,
     )
     .parsers(&parsers)
+    .tool_arguments(saber_serve::state::ToolArguments::Objects)
     .default_sampling(sampling)
     .max_logprobs(20)
     .build();
+    let host = f.ink_host.clone();
     let join = std::thread::Builder::new().name("ink-http".into()).spawn(
         move || -> anyhow::Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .context("building the tokio runtime")?;
-            let addr = format!("0.0.0.0:{port}");
+            let addr = format!("{host}:{port}");
             runtime.block_on(async move {
                 let listener = tokio::net::TcpListener::bind(&addr)
                     .await
@@ -1690,6 +1692,9 @@ pub(super) fn rank_serve(
                         f.ink_serve_ctx
                     );
                     out.push(crate::flashnext::serve::seq_step(sl.seq, None, None));
+                    if pos == 0 && pc_on {
+                        out[i].cached_tokens = Some(0);
+                    }
                     match (b.phase, sl.chunk) {
                         (Phase::Prefill, Some(ch)) => {
                             ensure!(
@@ -1755,6 +1760,7 @@ pub(super) fn rank_serve(
                                             pcx.touch(nd);
                                             pcx.loads += 1;
                                             pcx.load_rows += p;
+                                            out[i].cached_tokens = Some(u32::try_from(p)?);
                                         }
                                     }
                                     if let Some((_, p)) = pl.load {
@@ -1880,7 +1886,9 @@ pub(super) fn rank_serve(
                                     };
                                     sample_row(&sampler, &mut r, &sl.sampling)
                                 };
-                                out[i] = crate::flashnext::serve::seq_step(sl.seq, Some(tok), lp);
+                                let cached_tokens = out[i].cached_tokens;
+                                out[i] = crate::flashnext::serve::seq_step(sl.seq, Some(tok), lp)
+                                    .with_cached_tokens(cached_tokens);
                                 emitted.push((sl.seq, 1));
                                 pf_last.push(sl.seq);
                                 ts = tp1.elapsed().as_secs_f64() * 1e3;

@@ -19228,6 +19228,7 @@ fn serve_rank(
         _ => None,
     };
     let started = serve::start(
+        f.fn_host.clone(),
         port,
         ckpt,
         &files,

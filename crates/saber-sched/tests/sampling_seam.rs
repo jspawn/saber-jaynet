@@ -61,9 +61,10 @@ impl StepExecutor for Recorder {
                 accepted_tokens: 0,
                 logprobs,
                 prompt_logprobs: None,
+                cached_tokens: None,
             });
         }
-        StepResult { seqs }
+        StepResult::new(seqs)
     }
 }
 

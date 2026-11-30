@@ -340,6 +340,7 @@ impl StepExecutor for WidthLiar {
             accepted_tokens: 0,
             logprobs: None,
             prompt_logprobs: None,
+            cached_tokens: None,
         }))
     }
 }
@@ -359,6 +360,7 @@ impl StepExecutor for CountLiar {
             accepted_tokens: s.verify_width.min(1),
             logprobs: None,
             prompt_logprobs: None,
+            cached_tokens: None,
         }))
     }
 }

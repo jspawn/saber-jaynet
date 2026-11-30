@@ -489,6 +489,9 @@ pub struct InkFlags {
     /// INK8: the OpenAI-compatible serve plane on this port (the two-card process, `--tp 2`)
     #[arg(long)]
     pub ink_serve: Option<u16>,
+    /// INK8: the HTTP host to bind (the native launcher defaults to loopback)
+    #[arg(long, default_value = "0.0.0.0")]
+    pub ink_host: String,
     /// INK8: the served model name
     #[arg(long, default_value = "Inkling-2-Mini")]
     pub ink_served_name: String,
@@ -884,6 +887,7 @@ impl Default for InkFlags {
             ink_visit_mib: 1_024,
             ink_reduce: "p2p".into(),
             ink_serve: None,
+            ink_host: "0.0.0.0".into(),
             ink_served_name: "Inkling-2-Mini".into(),
             ink_serve_seqs: 1,
             ink_serve_ctx: 4_096,

@@ -18,7 +18,7 @@ The additional ports are experimental, text-only, and primarily target two AMD R
 
 | Model | Support in this fork | Current scope |
 |---|---|---|
-| [DaisyRose-27B](https://huggingface.co/RadixArk/DaisyRose-27B) | TP2 serving from MXFP4 packs with BF16 heads, optional DFlash2, a trailing-system chat template, and conversation-aware prefix snapshots | Target-only and DFlash configurations; DFlash and long-context JayNet acceptance remain experimental |
+| [DaisyRose-27B](https://huggingface.co/RadixArk/DaisyRose-27B) | TP2 serving from MXFP4 or locally calibrated MACaQ W4A8-iu8 packs with BF16 heads, optional DFlash2, a trailing-system chat template, and conversation-aware prefix snapshots | W4A8/DFlash passed serving, fixed-prompt parity, full GSM8K (1,286/1,319), and six 32K/120K needle probes. Forced single-function tool choice still needs isolation |
 | [Ripple-65B-Preview](https://huggingface.co/ricursiveAI/Ripple-65B-Preview) + [DFlash2](https://huggingface.co/ricursiveAI/Ripple-65B-Preview-DFlash2) | TP2 target/drafter execution, FP8 KV, sampling/logprobs, OpenAI tool history, streaming, and conversation-prefix reuse | 131,072-token configured maximum; NVFP4-to-MXFP4 target conversion and BF16-to-FP8 drafter conversion are lossy |
 | [Kolibri-1](https://huggingface.co/Aleph-Alpha/Kolibri-1) | TP2 model/config support, pack planning, HIP attention kernels, and a persistent OpenAI-compatible server | Experimental MXFP4 port with a 262,144-token configured context |
 | [Occamy 1.0](https://huggingface.co/Accio-Lab/occamy-1.0) | TP2 FP8/BF16 execution, optional official MTP, sampling/logprobs, tool parsing, and device-resident prefix caching | Research preview; our serving experiment was slower than llama.cpp at comparable quality and is not the recommended production path |
@@ -724,9 +724,12 @@ tools/serve_27b_native.sh --tp 1 --no-build --enable-prefix-caching on
 
 tools/fetch_packs.sh flashnext               # about 70 GB of packs + 170 GB checkpoint
 tools/serve_flashnext_native.sh --no-build   # Flash-Next, TP=2 only
+
+tools/fetch_packs.sh inkling                 # 20.73 GB, self-contained
+tools/serve_inkling_native.sh --no-build     # Inkling 2 Mini, TP=2, text-only
 ```
 
-The native launchers build by default when `--no-build` is absent, accept the same engine options and environment defaults as their container counterparts, and run in the foreground (stop with Ctrl-C). For 27B TP=1, select the card with `DEVICE=1`; for TP=2, use `HIP_DEVICES=0,1`. Flash-Next uses `SABER_NVME` as the parent of `models/`, `saber-packs/`, and `saber-kv/`; on this checkout it is `/srv/saber-fork`. Its checkpoint paths in `manifest.json` and `ple/ple_index.json` must name that same location. Extra overrides include `SABER_BIN`, `SABER_PACKS`, `SABER_SHARED`, `HIP_LIB`, `HSA_LIB`, `TOKENIZER`, and `CHAT_TEMPLATE`. Make sure the selected cards are free first: the launchers do not stop JayNet or other GPU workloads.
+The native launchers build by default when `--no-build` is absent, accept the same engine options and environment defaults as their container counterparts, and run in the foreground (stop with Ctrl-C). For 27B TP=1, select the card with `DEVICE=1`; for TP=2, use `HIP_DEVICES=0,1`. Flash-Next uses `SABER_NVME` as the parent of `models/`, `saber-packs/`, and `saber-kv/`; on this checkout it is `/srv/models/saber-models`. Its checkpoint paths in `manifest.json` and `ple/ple_index.json` must name that same location. Inkling's self-contained pack is selected with `INK_PACK`; its native launcher defaults to loopback, 262,144 context tokens and one sequence, with overrides through `HOST`, `MAX_CTX` and `MAX_SEQS`. Its Inkling reasoning/tool parser and prefix-cache usage telemetry are enabled in the server; caching itself remains a launcher option. Extra overrides include `SABER_BIN`, `SABER_PACKS`, `SABER_SHARED`, `HIP_LIB`, `HSA_LIB`, `TOKENIZER`, and `CHAT_TEMPLATE`. Make sure the selected cards are free first: the launchers do not stop JayNet or other GPU workloads.
 
 This fork also has a text-only Occamy TP2 preview. Its recommended configuration uses official FP8 routed experts with BF16 dense/shared weights and KV, all VRAM-resident, at up to 262,144 tokens. Optional official-head MTP supports exact single-slot greedy and target-first sampled serving, including penalties and logprobs; plain greedy is its measured speed case, while the new dense verifier is currently slower. See `STARTSTOP.md` for commands and `occamy-conversion.md` for implementation and validation status.
 

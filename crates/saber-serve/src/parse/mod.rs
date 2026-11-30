@@ -1,6 +1,6 @@
-//! The `qwen3` reasoning parser and the `qwen3_coder` (= `qwen3_xml`) tool parser.
+//! Streaming reasoning and tool parsers for Qwen3 and Inkling typed content blocks.
 //!
-//! A port of the reference 0.27.1's `ParserEngine` (`upstream/parser/engine/parser_engine.py`) and
+//! The Qwen3 parser is a port of the reference 0.27.1's `ParserEngine` (`upstream/parser/engine/parser_engine.py`) and
 //! its qwen3 configuration, including the two fixes production bakes on top of it
 //! (`ref/patch_qwen3_toolparse.py`, the reference server #47137). Gated record for record
 //! against the real parser by `tests/parser_corpus.rs` over the corpus that
@@ -20,6 +20,9 @@
 //!
 //! and this module turns it into `reasoning`, `content` and OpenAI `tool_calls` whose
 //! `arguments` are JSON typed by the request's tool schema.
+//!
+//! Inkling uses `<|content_thinking|>`, `<|content_text|>` and
+//! `<|content_invoke_tool_json|>` blocks, with `{"name": ..., "args": ...}` tool bodies.
 
 pub mod compose;
 pub mod lexer;
@@ -32,7 +35,6 @@ use std::sync::LazyLock;
 use fancy_regex::Regex;
 use serde_json::Value;
 
-use lexer::LexerShape;
 use machine::{EventType, Machine, ParserState, SemanticEvent};
 use pyjson::{PyDict, PyVal};
 
@@ -169,6 +171,7 @@ impl IdSource for RandomIds {
 #[derive(Debug)]
 pub struct Qwen3Parser {
     machine: Machine,
+    grammar: machine::Grammar,
     tools: Vec<Value>,
     slots: Vec<ToolCallSlot>,
     deferred_content: String,
@@ -195,21 +198,43 @@ impl Qwen3Parser {
         Self::with_ids(options, Box::new(RandomIds))
     }
 
+    pub fn inkling(options: ParserOptions) -> Self {
+        Self::with_grammar_and_ids(options, Box::new(RandomIds), machine::Grammar::Inkling)
+    }
+
     pub fn with_ids(options: ParserOptions, ids: Box<dyn IdSource>) -> Self {
-        let shape: LexerShape = machine::qwen3_lexer_shape(&options.drop_tokens);
-        let initial = if options.enable_thinking {
-            ParserState::Reasoning
-        } else {
-            ParserState::Content
+        Self::with_grammar_and_ids(options, ids, machine::Grammar::Qwen3)
+    }
+
+    fn with_grammar_and_ids(
+        options: ParserOptions,
+        ids: Box<dyn IdSource>,
+        grammar: machine::Grammar,
+    ) -> Self {
+        let (shape, initial) = match grammar {
+            machine::Grammar::Qwen3 => (
+                machine::qwen3_lexer_shape(&options.drop_tokens),
+                if options.enable_thinking {
+                    ParserState::Reasoning
+                } else {
+                    ParserState::Content
+                },
+            ),
+            machine::Grammar::Inkling => (
+                machine::inkling_lexer_shape(&options.drop_tokens),
+                ParserState::MessageHeader,
+            ),
         };
         let skip_tool_parsing = options.skip_tool_parsing;
-        // `_has_reasoning` in the reference server: THINK_START/THINK_END are always declared for
-        // qwen3, so it is true regardless of the initial state.
         let has_reasoning = true;
-        let mut machine = Machine::new(shape, initial);
+        let mut machine = match grammar {
+            machine::Grammar::Qwen3 => Machine::new(shape, initial),
+            machine::Grammar::Inkling => Machine::inkling(shape),
+        };
         machine.skip_tool_parsing = skip_tool_parsing;
         Self {
             machine,
+            grammar,
             suppress_tool_calls: options.tool_choice == ToolChoice::None
                 && !options.tools.is_empty(),
             tools: options.tools,
@@ -219,7 +244,8 @@ impl Qwen3Parser {
             reasoning_ended: !has_reasoning,
             has_reasoning,
             streaming_initialized: false,
-            thinking_enabled: initial == ParserState::Reasoning,
+            thinking_enabled: grammar == machine::Grammar::Inkling
+                || initial == ParserState::Reasoning,
             ids,
         }
     }
@@ -315,7 +341,7 @@ impl Qwen3Parser {
                 _ => {}
             }
         }
-        if STRIP_TRAILING_REASONING_WS {
+        if STRIP_TRAILING_REASONING_WS || self.grammar == machine::Grammar::Inkling {
             reasoning = reasoning.trim_end().to_owned();
         }
         (none_if_empty(reasoning), none_if_empty(content))
@@ -344,13 +370,17 @@ impl Qwen3Parser {
         let info = self.build_extracted_result(&[]);
 
         let mut reasoning = delta.as_ref().and_then(|d| d.reasoning.clone());
-        if STRIP_TRAILING_REASONING_WS {
+        if STRIP_TRAILING_REASONING_WS || self.grammar == machine::Grammar::Inkling {
             reasoning = reasoning.and_then(|r| none_if_empty(r.trim_end().to_owned()));
         }
-        let content = delta
-            .as_ref()
-            .and_then(|d| d.content.clone())
-            .and_then(|c| self.strip_content_whitespace(&c, info.tools_called));
+        let content = delta.as_ref().and_then(|d| d.content.clone());
+        let content = if self.grammar == machine::Grammar::Inkling {
+            let combined =
+                content.unwrap_or_default() + &std::mem::take(&mut self.deferred_content);
+            self.strip_content_whitespace(&combined, info.tools_called)
+        } else {
+            content.and_then(|c| self.strip_content_whitespace(&c, info.tools_called))
+        };
         (reasoning, content, info)
     }
 
@@ -380,6 +410,7 @@ impl Qwen3Parser {
                     }
                 }
                 EventType::ReasoningChunk => reasoning_parts.push(event.value),
+                EventType::ReasoningStart => {}
                 EventType::ReasoningEnd => self.reasoning_ended = true,
                 EventType::ToolCallStart => {
                     if !suppress {
@@ -718,7 +749,8 @@ impl Qwen3Parser {
     fn strip_content_whitespace(&self, content: &str, tools_called: bool) -> Option<String> {
         let mut content = content.to_owned();
         if tools_called {
-            if STRIP_CONTENT_WS_WITH_TOOLS {
+            let strip = STRIP_CONTENT_WS_WITH_TOOLS && self.grammar == machine::Grammar::Qwen3;
+            if strip {
                 content = content.trim().to_owned();
             } else if DROP_WS_ONLY_CONTENT_BEFORE_TOOLS && content.trim().is_empty() {
                 content.clear();
@@ -830,7 +862,7 @@ fn extract_name_and_args(raw_body: &str) -> (String, String) {
             _ => None,
         })
         .unwrap_or_default();
-    for key in ["arguments", "parameters"] {
+    for key in ["args", "arguments", "parameters"] {
         if let Some((_, value)) = entries.iter().find(|(k, _)| k == key) {
             let args = match value {
                 PyVal::Str(s) => s.clone(),

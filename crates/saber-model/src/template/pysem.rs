@@ -298,7 +298,7 @@ pub fn py_float_repr(v: f64) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// Options for [`py_json_dumps_with`], mirroring `json.dumps`'s keyword arguments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonDumpsOpts {
     /// `ensure_ascii` — escape every non-ASCII code point as `\uXXXX` (surrogate pairs above
     /// the BMP). The chat-template filter sets this to `false`.
@@ -308,6 +308,8 @@ pub struct JsonDumpsOpts {
     pub indent: Option<usize>,
     /// `sort_keys` — sort object keys instead of keeping insertion order.
     pub sort_keys: bool,
+    /// Explicit `(item, key)` separators, as in `json.dumps(separators=(",", ":"))`.
+    pub separators: Option<(String, String)>,
 }
 
 impl Default for JsonDumpsOpts {
@@ -317,6 +319,7 @@ impl Default for JsonDumpsOpts {
             ensure_ascii: false,
             indent: None,
             sort_keys: false,
+            separators: None,
         }
     }
 }
@@ -333,14 +336,14 @@ pub fn py_json_dumps(v: &serde_json::Value) -> String {
 #[must_use]
 pub fn py_json_dumps_with(v: &serde_json::Value, opts: JsonDumpsOpts) -> String {
     let mut out = String::new();
-    write_json(&mut out, v, opts, 0);
+    write_json(&mut out, v, &opts, 0);
     out
 }
 
-fn sorted_entries(
-    map: &serde_json::Map<String, serde_json::Value>,
-    opts: JsonDumpsOpts,
-) -> Vec<(&String, &serde_json::Value)> {
+fn sorted_entries<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    opts: &JsonDumpsOpts,
+) -> Vec<(&'a String, &'a serde_json::Value)> {
     let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
     if opts.sort_keys {
         entries.sort_by(|a, b| a.0.cmp(b.0));
@@ -348,7 +351,7 @@ fn sorted_entries(
     entries
 }
 
-fn write_json(out: &mut String, v: &serde_json::Value, opts: JsonDumpsOpts, depth: usize) {
+fn write_json(out: &mut String, v: &serde_json::Value, opts: &JsonDumpsOpts, depth: usize) {
     // `indent=None` -> item separator ", "; `indent=n` -> "," plus a newline and n*level spaces.
     let newline = |out: &mut String, level: usize| {
         if let Some(indent) = opts.indent {
@@ -382,9 +385,13 @@ fn write_json(out: &mut String, v: &serde_json::Value, opts: JsonDumpsOpts, dept
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
-                    if opts.indent.is_none() {
-                        out.push(' ');
+                    if let Some((item, _)) = &opts.separators {
+                        out.push_str(item);
+                    } else {
+                        out.push(',');
+                        if opts.indent.is_none() {
+                            out.push(' ');
+                        }
                     }
                 }
                 newline(out, depth + 1);
@@ -401,14 +408,22 @@ fn write_json(out: &mut String, v: &serde_json::Value, opts: JsonDumpsOpts, dept
             out.push('{');
             for (i, (k, val)) in sorted_entries(map, opts).into_iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
-                    if opts.indent.is_none() {
-                        out.push(' ');
+                    if let Some((item, _)) = &opts.separators {
+                        out.push_str(item);
+                    } else {
+                        out.push(',');
+                        if opts.indent.is_none() {
+                            out.push(' ');
+                        }
                     }
                 }
                 newline(out, depth + 1);
                 write_json_string(out, k, opts);
-                out.push_str(": ");
+                if let Some((_, key)) = &opts.separators {
+                    out.push_str(key);
+                } else {
+                    out.push_str(": ");
+                }
                 write_json(out, val, opts, depth + 1);
             }
             newline(out, depth);
@@ -436,7 +451,7 @@ fn py_json_float(f: f64) -> String {
 /// and C0 control characters; everything else, including all non-ASCII, is emitted raw.
 /// With `ensure_ascii=True` it is `py_encode_basestring_ascii`, which also escapes every
 /// non-ASCII code point, using a UTF-16 surrogate pair above the BMP.
-fn write_json_string(out: &mut String, s: &str, opts: JsonDumpsOpts) {
+fn write_json_string(out: &mut String, s: &str, opts: &JsonDumpsOpts) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -626,7 +641,8 @@ mod tests {
                 JsonDumpsOpts {
                     ensure_ascii: false,
                     indent: Some(2),
-                    sort_keys: true
+                    sort_keys: true,
+                    ..Default::default()
                 }
             ),
             "{\n  \"a\": \"\u{e9}\",\n  \"b\": [\n    1,\n    2\n  ]\n}"

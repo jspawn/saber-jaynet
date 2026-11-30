@@ -166,6 +166,7 @@ impl StepExecutor for MockExecutor {
                         accepted_tokens: 0,
                         logprobs: None,
                         prompt_logprobs: synthetic_prompt_logprobs(slot),
+                        cached_tokens: None,
                     });
                     continue;
                 }
@@ -204,9 +205,10 @@ impl StepExecutor for MockExecutor {
                 accepted_tokens: accepted,
                 logprobs: None,
                 prompt_logprobs: synthetic_prompt_logprobs(slot),
+                cached_tokens: None,
             });
         }
-        StepResult { seqs }
+        StepResult::new(seqs)
     }
 
     fn admit(&mut self, seq: &AdmittedSeq) {
@@ -423,6 +425,7 @@ impl StepExecutor for RandomAcceptanceExecutor {
                         accepted_tokens: 0,
                         logprobs: None,
                         prompt_logprobs: None,
+                        cached_tokens: None,
                     });
                     continue;
                 }
@@ -451,9 +454,10 @@ impl StepExecutor for RandomAcceptanceExecutor {
                 accepted_tokens: accepted,
                 logprobs: None,
                 prompt_logprobs: None,
+                cached_tokens: None,
             });
         }
-        StepResult { seqs }
+        StepResult::new(seqs)
     }
 
     fn admit(&mut self, seq: &AdmittedSeq) {

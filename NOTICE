@@ -3,3 +3,10 @@ Copyright 2026 GGZ14
 
 This product includes software developed by GGZ14
 (https://github.com/GGZ14/saber-engine).
+
+MACaQ
+Copyright (c) 2026 the MACAQ authors
+
+The experimental MACaQ calibration adapter under tools/pack follows the MACaQ
+algorithm and uses its layer-streaming implementation
+(https://github.com/huawei-csl/MACaQ), licensed under Apache License 2.0.

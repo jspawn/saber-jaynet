@@ -123,6 +123,19 @@ class Numerics(unittest.TestCase):
         # the first 64 output bytes: rows 0..15, the first 4 bytes of each
         np.testing.assert_array_equal(q.reshape(-1)[:64].reshape(16, 4), p[:16, :4])
 
+    def test_i8_row_frag_matches_the_kernel_lane_contract(self):
+        codes = np.arange(32 * 64, dtype=np.int32)
+        codes = ((codes + 64) % 256 - 64).astype(np.int8).reshape(32, 64)
+        got = bp.i8_row_frag(codes).reshape(-1)
+        for nt in range(2):
+            for kk in range(4):
+                for lane in range(32):
+                    for byte in range(8):
+                        offset = (nt * 4 + kk) * 256 + lane * 8 + byte
+                        row = nt * 16 + lane % 16
+                        col = kk * 16 + (lane // 16) * 8 + byte
+                        self.assertEqual(got[offset], codes[row, col])
+
     def test_bf16_rounding_is_nearest_even(self):
         x = np.array([1.0, 1.0 + 2 ** -8, 1.0 + 3 * 2 ** -8, -2.5], F32)
         self.assertEqual(bp.f32_to_bf16(x).tolist(), [0x3F80, 0x3F80, 0x3F82, 0xC020])
@@ -515,6 +528,138 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(raw[80:112].hex(), self.man["plan"]["hash"])
             self.assertEqual(raw[112:144].hex(), tier["id"])
             self.assertEqual(struct.unpack_from("<II", raw, 64), (2, rank))
+
+
+class Iu8EndToEnd(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = cls.tmp.name
+        cls.model = os.path.join(root, "Calibrated")
+        os.makedirs(cls.model)
+        rng = np.random.default_rng(41)
+        prefix = "model.language_model.layers.0."
+        cls.tensors = {}
+        for proj in ("gate_proj", "up_proj"):
+            name = prefix + f"mlp.{proj}.weight_i4"
+            cls.tensors[name] = ("U8", (32, 64), rng.integers(0, 256, (32, 64), dtype=np.uint8))
+            cls.tensors[name + "_scale"] = ("F32", (32,), rng.uniform(.001, .1, 32).astype(F32))
+        name = prefix + "mlp.down_proj.weight_i8"
+        cls.tensors[name] = ("I8", (32, 256), rng.integers(-127, 128, (32, 256), dtype=np.int8))
+        cls.tensors[name + "_scale"] = ("F32", (32,), rng.uniform(.001, .1, 32).astype(F32))
+        cls.tensors[prefix + "macaq_had32.in_t"] = (
+            "F32", (128,), rng.uniform(.5, 2, 128).astype(F32))
+        cls.tensors[prefix + "macaq_had32.down_t"] = (
+            "F32", (256,), rng.uniform(.5, 2, 256).astype(F32))
+        cls.tensors[prefix + "mlp.gate_proj.weight"] = (
+            "BF16", (32, 128), rand_bf16(rng, (32, 128)))
+        cls.tensors["model.visual.blocks.0.norm1.weight"] = (
+            "BF16", (4,), rand_bf16(rng, (4,)))
+        write_safetensors(os.path.join(cls.model, "model.safetensors"), cls.tensors)
+        with open(os.path.join(cls.model, "config.json"), "w") as f:
+            json.dump({"text_config": {}}, f)
+
+        def calibrated(name, quant):
+            return src(name, quant, name + "_scale")
+
+        gate = prefix + "mlp.gate_proj.weight_i4"
+        up = prefix + "mlp.up_proj.weight_i4"
+        down = prefix + "mlp.down_proj.weight_i8"
+        records = [
+            {"name": "layer.0.mlp.gate_up.wi4", "layout_id": 17, "dtype": "U8",
+             "shard_kind": "Dim0Segments", "shape": [2, 1024], "transformed": True,
+             "sources": [calibrated(gate, "i4_row"), calibrated(up, "i4_row")]},
+            {"name": "layer.0.mlp.gate_up.wi4s", "layout_id": 19, "dtype": "F32",
+             "shard_kind": "Dim0Segments", "shape": [32], "transformed": True,
+             "sources": [calibrated(gate, "i4_row"), calibrated(up, "i4_row")]},
+            {"name": "layer.0.mlp.down_proj.wi8", "layout_id": 18, "dtype": "U8",
+             "shard_kind": "Dim1", "shape": [2, 2048], "transformed": True,
+             "sources": [calibrated(down, "i8_row")]},
+            {"name": "layer.0.mlp.down_proj.wi8s", "layout_id": 19, "dtype": "F32",
+             "shard_kind": "Replicated", "shape": [32], "transformed": True,
+             "sources": [calibrated(down, "i8_row")]},
+        ]
+        for name, shape, kind in ((prefix + "macaq_had32.in_t", [128], "Replicated"),
+                                  (prefix + "macaq_had32.down_t", [128], "Dim0")):
+            records.append({"name": name, "layout_id": 0, "dtype": "F32", "shard_kind": kind,
+                            "shape": shape, "transformed": False, "sources": [src(name, "as_stored")]})
+        plan = {"producer": "saber-packplan", "tp_size": 2, "head": "bf16",
+                "macaq_had": "macaq_had32",
+                "macaq_iu8": {"format": "macaq_iu8/1 i4row+i8row a8tok had32",
+                              "w8_ops": ["layer.0.mlp.down_proj"]},
+                "records": records}
+        plan_path = os.path.join(root, "plan.json")
+        with open(plan_path, "w") as f:
+            json.dump(plan, f)
+        cls.out = os.path.join(root, "pack")
+        rc = bp.main(["--model", cls.model, "--out", cls.out, "--tp", "2",
+                      "--plan-json", plan_path, "--ignore-unused-nonreplicated",
+                      "--workers", "2", "--digest-chunk-mib", "0", "--build-unix", "0"])
+        assert rc == 0
+        cls.ranks = [read_pack(os.path.join(cls.out, f"rank{r}.pack")) for r in (0, 1)]
+        with open(os.path.join(cls.out, "manifest.json")) as f:
+            cls.manifest = json.load(f)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_calibrated_qkv_uses_original_segmentation(self):
+        previous = bp._G.get("cfg")
+        bp._G["cfg"] = {"linear_num_key_heads": 2, "linear_key_head_dim": 64,
+                        "linear_num_value_heads": 4, "linear_value_head_dim": 64}
+        try:
+            for suffix in ("weight_i4", "weight_i4_scale", "weight_i8", "weight_i8_scale"):
+                name = f"model.language_model.layers.0.linear_attn.in_proj_qkv.{suffix}"
+                self.assertEqual(bp.policy_kind(name), "Dim0Segments")
+                self.assertEqual(bp.row_pieces(name, "Dim0Segments", 512, 0, 2),
+                                 [(0, 64), (128, 192), (256, 384)])
+                self.assertEqual(bp.row_pieces(name, "Dim0Segments", 512, 1, 2),
+                                 [(64, 128), (192, 256), (384, 512)])
+        finally:
+            if previous is None:
+                bp._G.pop("cfg", None)
+            else:
+                bp._G["cfg"] = previous
+
+    def test_merged_w4_codes_and_scales(self):
+        prefix = "model.language_model.layers.0.mlp."
+        for rank in (0, 1):
+            rows = np.concatenate([
+                self.tensors[prefix + proj + ".weight_i4"][2][rank * 16:(rank + 1) * 16]
+                for proj in ("gate_proj", "up_proj")
+            ])
+            want = bp.permute_w(rows, 32, 128)
+            self.assertEqual(self.ranks[rank]["layer.0.mlp.gate_up.wi4"], want.tobytes())
+            scales = np.concatenate([
+                self.tensors[prefix + proj + ".weight_i4_scale"][2][rank * 16:(rank + 1) * 16]
+                for proj in ("gate_proj", "up_proj")
+            ])
+            self.assertEqual(self.ranks[rank]["layer.0.mlp.gate_up.wi4s"], scales.tobytes())
+
+    def test_row_parallel_w8_codes_and_replicated_scales(self):
+        name = "model.language_model.layers.0.mlp.down_proj.weight_i8"
+        for rank in (0, 1):
+            rows = self.tensors[name][2][:, rank * 128:(rank + 1) * 128]
+            want = bp.i8_row_frag(rows)
+            self.assertEqual(self.ranks[rank]["layer.0.mlp.down_proj.wi8"], want.tobytes())
+            self.assertEqual(self.ranks[rank]["layer.0.mlp.down_proj.wi8s"],
+                             self.tensors[name + "_scale"][2].tobytes())
+
+    def test_hadamard_shards_leftovers_and_manifest_tags(self):
+        prefix = "model.language_model.layers.0."
+        for rank in (0, 1):
+            self.assertEqual(self.ranks[rank][prefix + "macaq_had32.in_t"],
+                             self.tensors[prefix + "macaq_had32.in_t"][2].tobytes())
+            down_t = self.tensors[prefix + "macaq_had32.down_t"][2]
+            self.assertEqual(self.ranks[rank][prefix + "macaq_had32.down_t"],
+                             down_t[rank * 128:(rank + 1) * 128].tobytes())
+        names = self.manifest["ranks"][0]["records"]
+        self.assertEqual(names[-1]["name"], "model.visual.blocks.0.norm1.weight")
+        self.assertFalse(any(r["name"].endswith("gate_proj.weight") for r in names))
+        transforms = self.manifest["plan"]["descriptor"]["transforms"]
+        self.assertEqual(transforms[-3:], ["macaq_had32", "macaq_iu8/1 i4row+i8row a8tok had32",
+                                          "macaq_iu8_w8(1 ops)"])
 
 
 if __name__ == "__main__":

@@ -19,6 +19,9 @@
 //!   with a [`PrefillChunk`] commits **no** token unless the chunk is the last one, in which case
 //!   it commits exactly **one** — the prompt's first sampled token. `draft_tokens` and
 //!   `accepted_tokens` are zero throughout: there is nothing to speculate on a prompt.
+//! * A failed step carries [`StepResult::error`]. The scheduler aborts it without committing any
+//!   chunk progress or snapshot; an empty token vector alone is not an error because a successful
+//!   non-final prefill chunk has that shape.
 //! * `draft_tokens` is the **scheduled** width (`<= BatchSlot::verify_width`), and
 //!   `accepted_tokens` counts **draft** tokens only; the bonus token is not an accepted draft
 //!   token, and counting it inflates acceptance per draft by exactly 1.0 — at prod's 2.248, a 45%
@@ -362,6 +365,9 @@ pub struct SeqStep {
     /// the last of the one that is. `None` when the request did not ask — and a request that did
     /// ask and gets `None` back is refused loudly by the scheduler, never answered with a `null`.
     pub prompt_logprobs: Option<Vec<PromptPositionLogprobs>>,
+    /// Prompt tokens restored by the executor's own prefix cache. Reported on
+    /// the first emitted event; `None` means this executor did not look up a prefix.
+    pub cached_tokens: Option<u32>,
 }
 
 impl SeqStep {
@@ -374,6 +380,7 @@ impl SeqStep {
             accepted_tokens: 0,
             logprobs: None,
             prompt_logprobs: None,
+            cached_tokens: None,
         }
     }
 
@@ -381,6 +388,13 @@ impl SeqStep {
     #[must_use]
     pub fn with_logprobs(mut self, logprobs: Option<Vec<SampledLogprobs>>) -> Self {
         self.logprobs = logprobs;
+        self
+    }
+
+    /// The same step, carrying a prefix-cache count for the choice's first event.
+    #[must_use]
+    pub fn with_cached_tokens(mut self, cached_tokens: Option<u32>) -> Self {
+        self.cached_tokens = cached_tokens;
         self
     }
 
@@ -399,6 +413,7 @@ impl SeqStep {
             accepted_tokens: accepted,
             logprobs: None,
             prompt_logprobs: None,
+            cached_tokens: None,
         }
     }
 
@@ -422,6 +437,9 @@ impl SeqStep {
 pub struct StepResult {
     /// Per-sequence results, in the batch's slot order.
     pub seqs: Vec<SeqStep>,
+    /// The step failed before its results could be committed. This is explicit because an empty
+    /// token vector is also the successful result of a non-final prefill chunk.
+    pub error: Option<String>,
 }
 
 impl StepResult {
@@ -429,6 +447,7 @@ impl StepResult {
     pub fn new(seqs: impl IntoIterator<Item = SeqStep>) -> Self {
         Self {
             seqs: seqs.into_iter().collect(),
+            error: None,
         }
     }
 }

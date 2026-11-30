@@ -27,7 +27,10 @@ Transforms, by layout id (the SBRPACK1 format § Layout ids):
 * 6 ``bf16_merged`` -- a dim-0 concatenation of bf16 shards, no requant;
 * 14 ``bf16_from_fp8_channel`` -- ``bf16(f32(w8) x f32(weight_scale))``, round to nearest even;
 * 15 ``fp8_channel`` -- the e4m3 rows, untouched; 16 ``f32_channel_scale`` -- the bf16 per-row
-  scale widened to f32.
+  scale widened to f32;
+* 17 / 18 ``i4_row_frag`` / ``i8_row_frag`` -- calibrated per-row int4 / int8 codes in the iu8
+  W-fragment order; 19 ``iu8_row_scale`` -- their f32 scale per output row. Merges and TP shards
+  follow the same graph bindings as the MXFP4 path; the calibrated codes themselves are not requantized.
 
 The ``mse`` block exponent. Per 32-element block along K: ``e0 = floor(log2(amax)) - 2`` (the OCP
 exponent, clamped to [-127, 127]); the two candidates ``e0`` and ``e0 + 1`` are each encoded on the
@@ -102,12 +105,16 @@ LAYOUT_ROPE_COS_SIN = 13
 LAYOUT_BF16_FROM_FP8_CHANNEL = 14
 LAYOUT_FP8_CHANNEL = 15
 LAYOUT_F32_CHANNEL_SCALE = 16
+LAYOUT_I4_ROW_FRAG = 17
+LAYOUT_I8_ROW_FRAG = 18
+LAYOUT_IU8_ROW_SCALE = 19
 LAYOUT_NAMES = {
     0: "raw", 1: "mxfp4_wperm", 2: "mxfp4_block_scale", 3: "mxfp4_row_ref",
     4: "mxfp4_wperm_merged", 5: "f32_from_bf16", 6: "bf16_merged", 7: "fp8_preshuffle",
     8: "fp8_block_scale", 9: "int2_head", 10: "int2_head_scale", 11: "int2_head_zero",
     12: "bf16_from_fp8_block", 13: "rope_cos_sin", 14: "bf16_from_fp8_channel",
-    15: "fp8_channel", 16: "f32_channel_scale",
+    15: "fp8_channel", 16: "f32_channel_scale", 17: "i4_row_frag", 18: "i8_row_frag",
+    19: "iu8_row_scale",
 }
 MXFP4_W = (LAYOUT_MXFP4_WPERM, LAYOUT_MXFP4_WPERM_MERGED)
 MXFP4_TRIO = MXFP4_W + (LAYOUT_MXFP4_BLOCK_SCALE, LAYOUT_MXFP4_ROW_REF)
@@ -154,6 +161,10 @@ SHARD_POLICY = [
      "scalar KV scale"),
     (r"model\.language_model\.layers\.\d+\.mlp\.\w+\.(input|weight)_global_scale$", "Replicated",
      "scalar"),
+    (r"model\.language_model\.layers\.\d+\.macaq_had32\.(in|gu)_t$", "Replicated",
+     "norm-fed t"),
+    (r"model\.language_model\.layers\.\d+\.macaq_had32\.(down|out)_t$", "Dim0",
+     "row-parallel K"),
     (r"model\.language_model\.layers\.\d+\.self_attn\.q_proj\.weight$", "Dim0", "q+gate per head"),
     (r"model\.language_model\.layers\.\d+\.self_attn\.q_proj\.weight_scale$", "Dim0", ""),
     (r"model\.language_model\.layers\.\d+\.self_attn\.[kv]_proj\.weight$", "Dim0", "kv head"),
@@ -222,6 +233,9 @@ def align_up(x: int, a: int = ALIGN) -> int:
 
 def policy_kind(name: str) -> str:
     """The one shard-policy rule a checkpoint tensor matches; zero or two is a build error."""
+    base = re.sub(r"\.weight_i[48](?:_scale)?$", ".weight", name)
+    if base != name:
+        return policy_kind(base)
     hits = [k for rx, k in _POLICY_RE if rx.search(name)]
     if len(hits) != 1:
         raise SystemExit(f"shard policy: {name} matches {len(hits)} rules (exactly one required)")
@@ -643,9 +657,10 @@ def unpermute_w(perm: np.ndarray, n: int, k: int) -> np.ndarray:
 # the checkpoint, sharded
 # ------------------------------------------------------------------------------------------
 
-NP_OF = {"BF16": np.uint16, "F8_E4M3": np.uint8, "U8": np.uint8, "F32": np.float32,
-         "F16": np.uint16, "I64": np.int64, "I32": np.int32}
-ESIZE = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "U8": 1, "I64": 8, "I32": 4}
+NP_OF = {"BF16": np.uint16, "F8_E4M3": np.uint8, "U8": np.uint8, "I8": np.int8,
+         "F32": np.float32, "F16": np.uint16, "I64": np.int64, "I32": np.int32}
+ESIZE = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "U8": 1, "I8": 1,
+         "I64": 8, "I32": 4}
 
 _G: dict = {}  # the worker's view: tensors, config segments, fds, rank plans
 
@@ -673,6 +688,7 @@ def read_rows(t: Tensor, r0: int, r1: int) -> np.ndarray:
 
 def segments_of(name: str, rows: int) -> list:
     """Dim-0 segments of a tensor whose dim 0 is a concatenation (the SBRPACK1 format shard policy)."""
+    name = re.sub(r"\.weight_i[48](?:_scale)?$", ".weight", name)
     cfg = _G["cfg"]
     if re.search(r"linear_attn\.(in_proj_qkv\.weight(_scale)?|conv1d\.weight)$", name):
         qk = cfg["linear_num_key_heads"] * cfg["linear_key_head_dim"]
@@ -850,6 +866,16 @@ def fp8_preshuffle(codes: np.ndarray) -> np.ndarray:
     ).reshape(n // 16, k * 16)
 
 
+def i8_row_frag(codes: np.ndarray) -> np.ndarray:
+    """``[N, K]`` int8 -> the iu8 W-fragment order, ``[N/16, K*16]`` bytes."""
+    n, k = codes.shape
+    if n % 16 or k % 16:
+        raise SystemExit(f"i8_row_frag needs N, K % 16 == 0, got N={n} K={k}")
+    return np.ascontiguousarray(
+        codes.reshape(n // 16, 16, k // 16, 2, 8).transpose(0, 2, 3, 1, 4)
+    ).reshape(n // 16, k * 16)
+
+
 def fp8_pair(group: dict, rank: int, tp: int) -> dict:
     """BF16 or block-FP8 sources -> one preshuffled code matrix and its 128x128 scales."""
     wrec = group["w"]
@@ -883,6 +909,70 @@ def fp8_pair(group: dict, rank: int, tp: int) -> dict:
     if row != n:
         raise SystemExit(f"{wrec['name']}: sources give {row} rows, plan {n}")
     return {"w": fp8_preshuffle(codes).tobytes(), "ws": scales.tobytes()}
+
+
+def iu8_record(rec: dict, rank: int, tp: int) -> bytes:
+    """One calibrated iu8 code or row-scale record, sharded and merged as the graph directs."""
+    lid, kind, srcs = rec["layout_id"], rec["shard_kind"], rec["sources"]
+    tensors = _G["tensors"]
+    w8 = lid == LAYOUT_I8_ROW_FRAG
+    want_quant = "i8_row" if w8 else "i4_row"
+    if lid == LAYOUT_IU8_ROW_SCALE:
+        out = np.empty(rec["shape"][0], F32)
+        row = 0
+        for src in srcs:
+            if src["quant"] not in ("i4_row", "i8_row") or not src.get("scale"):
+                raise SystemExit(f"{rec['name']}: an iu8 scale needs calibrated codes and a scale")
+            weight = tensors[src["weight"]]
+            scale = tensors[src["scale"]]
+            if scale.dtype != "F32" or scale.shape != [weight.shape[0]]:
+                raise SystemExit(f"{scale.name}: want F32 [{weight.shape[0]}], got "
+                                 f"{scale.dtype} {scale.shape}")
+            for a, b in row_pieces(weight.name, policy_kind(weight.name), weight.shape[0], rank, tp):
+                values = read_rows(scale, a, b).reshape(-1)
+                out[row:row + len(values)] = values
+                row += len(values)
+        if row != len(out):
+            raise SystemExit(f"{rec['name']}: sources give {row} scales, plan {len(out)}")
+        if not np.isfinite(out).all() or (out <= 0).any():
+            raise SystemExit(f"{rec['name']}: row scales must be finite and positive")
+        return out.tobytes()
+
+    if lid not in (LAYOUT_I4_ROW_FRAG, LAYOUT_I8_ROW_FRAG):
+        raise SystemExit(f"{rec['name']}: layout {lid} is not an iu8 record")
+    n = rec["shape"][0] * 16
+    k = rec["shape"][1] // (16 if w8 else 8)
+    if n % 16 or k % 128:
+        raise SystemExit(f"{rec['name']}: iu8 needs N % 16 == 0 and K % 128 == 0, got {n}, {k}")
+    codes = np.empty((n, k if w8 else k // 2), np.int8 if w8 else np.uint8)
+    row = 0
+    for src in srcs:
+        if src["quant"] != want_quant or not src.get("scale"):
+            raise SystemExit(f"{rec['name']}: {src['weight']} is {src['quant']}, want {want_quant}")
+        weight = tensors[src["weight"]]
+        want_dtype = "I8" if w8 else "U8"
+        if weight.dtype != want_dtype or len(weight.shape) != 2:
+            raise SystemExit(f"{weight.name}: want {want_dtype} [N, K], got "
+                             f"{weight.dtype} {weight.shape}")
+        skind = policy_kind(weight.name)
+        global_k = weight.shape[1] * (1 if w8 else 2)
+        if global_k != k * (tp if skind == "Dim1" else 1):
+            raise SystemExit(f"{weight.name}: global K {global_k} disagrees with {rec['name']} K {k}")
+        c0, c1 = col_range(weight.name, skind, global_k, rank, tp, 128)
+        if c1 - c0 != k:
+            raise SystemExit(f"{weight.name}: rank K {c1 - c0} != {k}")
+        for a, b in row_pieces(weight.name, skind, weight.shape[0], rank, tp):
+            step = max(1, (4 << 20) // max(1, global_k))
+            for r0 in range(a, b, step):
+                r1 = min(b, r0 + step)
+                values = read_rows(weight, r0, r1)
+                values = values[:, c0:c1] if w8 else values[:, c0 // 2:c1 // 2]
+                codes[row:row + r1 - r0] = values
+                row += r1 - r0
+    if row != n:
+        raise SystemExit(f"{rec['name']}: sources give {row} rows, plan {n}")
+    out = i8_row_frag(codes) if w8 else permute_w(codes, n, k)
+    return out.tobytes()
 
 
 def int2_head_pieces(rec: dict, rank: int, tp: int):
@@ -922,7 +1012,9 @@ def record_pieces(rec: dict, rank: int, tp: int):
     lid = rec["layout_id"]
     kind = rec["shard_kind"]
     srcs = rec["sources"]
-    if lid == LAYOUT_RAW and srcs[0]["quant"] == "unit_bf16":
+    if lid in (LAYOUT_I4_ROW_FRAG, LAYOUT_I8_ROW_FRAG, LAYOUT_IU8_ROW_SCALE):
+        yield iu8_record(rec, rank, tp)
+    elif lid == LAYOUT_RAW and srcs[0]["quant"] == "unit_bf16":
         # a KV scale the checkpoint does not carry (no kv_cache scheme). The engine binds
         # 1.0 for every `k_scale` / `v_scale` (saber-exec forward.rs index table); the record
         # says so in bf16 rather than borrowing another checkpoint's calibration.
@@ -1046,7 +1138,8 @@ def canonical(obj) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
 
 
-def build_records(plan: dict, tensors: dict, tp: int, only, primary_names=None):
+def build_records(plan: dict, tensors: dict, tp: int, only, primary_names=None,
+                  ignore_unused_nonreplicated=False):
     """The rank's records in table order (the plan's, then the raw leftovers) + the task list."""
     used = set()
     for r in plan["records"]:
@@ -1063,6 +1156,9 @@ def build_records(plan: dict, tensors: dict, tp: int, only, primary_names=None):
     primary_names = set(tensors) if primary_names is None else set(primary_names)
     if only:
         primary_names.intersection_update(used)
+    if ignore_unused_nonreplicated:
+        primary_names = {name for name in primary_names
+                         if name in used or policy_kind(name) == "Replicated"}
     for name in sorted(primary_names - used):
         t = tensors[name]
         kind = policy_kind(name)
@@ -1140,6 +1236,8 @@ def check_shard_kind(r: dict, tensors: dict) -> None:
             raise SystemExit(f"{r['name']}: merge of {kinds}")
     else:
         want = kinds[0]
+    if r["layout_id"] == LAYOUT_IU8_ROW_SCALE and kinds == ["Dim1"]:
+        want = "Replicated"
     if want != r["shard_kind"]:
         raise SystemExit(f"{r['name']}: plan says {r['shard_kind']}, the policy {want}")
 
@@ -1154,6 +1252,9 @@ def main(argv=None) -> int:
     ap.add_argument("--layout", default="device-final", choices=["device-final"])
     ap.add_argument("--plan-json", required=True, help="saber-packplan's output")
     ap.add_argument("--only", default=None, help="regex: a partial pack of the matching records")
+    ap.add_argument("--ignore-unused-nonreplicated", action="store_true",
+                    help="a calibrated export also carries the original decoder matrices; omit those "
+                         "unread sources instead of refusing them")
     ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     ap.add_argument("--digest-chunk-mib", type=int, default=DEFAULT_CHUNK_BYTES >> 20,
                     help="chunk digest size (0 = no chunk blob)")
@@ -1221,12 +1322,19 @@ def main(argv=None) -> int:
         plan_desc["transforms"].append("quant_int2_head_from_live_bf16")
     if any(r["layout_id"] == LAYOUT_ROPE_COS_SIN for r in plan["records"]):
         plan_desc["transforms"].append("rope_cos_sin_correctly_rounded_f32_to_bf16")
+    if plan.get("macaq_had"):
+        plan_desc["transforms"].append("macaq_had32")
+    if plan.get("macaq_iu8"):
+        iu8 = plan["macaq_iu8"]
+        plan_desc["transforms"].append(iu8["format"])
+        plan_desc["transforms"].append(f"macaq_iu8_w8({len(iu8['w8_ops'])} ops)")
     plan_hash = a.plan_hash or hashlib.sha256(canonical(plan_desc)).hexdigest()
     plan_desc["supplied"] = a.plan_hash is not None
     if len(bytes.fromhex(plan_hash)) != 32:
         raise SystemExit("--plan-hash must be 32 bytes of hex")
 
-    rows, tasks = build_records(plan, tensors, a.tp, a.only, primary_names)
+    rows, tasks = build_records(plan, tensors, a.tp, a.only, primary_names,
+                                a.ignore_unused_nonreplicated)
     chunk_bytes = a.digest_chunk_mib << 20
     os.makedirs(a.out, exist_ok=True)
     rplans, paths = [], []

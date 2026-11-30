@@ -63,6 +63,20 @@ fn qwen3_xml_and_mimo_are_the_one_parser_and_the_boot_line_says_so() {
 }
 
 #[test]
+fn inkling_resolves_to_its_own_reasoning_and_tool_parsers() {
+    let r = flags(Some(true), Some("inkling"), Some("inkling"))
+        .resolve()
+        .expect("resolves");
+    assert_eq!(r.tool_parser, Some(ToolParserKind::Inkling));
+    assert_eq!(r.reasoning_parser, Some(ReasoningParserKind::Inkling));
+    assert_eq!(
+        r.banner(),
+        "parsers        auto tool choice ON, tool call parser inkling = InklingParser, \
+         reasoning parser inkling = InklingParser"
+    );
+}
+
+#[test]
 fn an_unknown_tool_parser_gets_the_reference_error_text() {
     let e = flags(Some(true), Some("bogus"), None)
         .resolve()
@@ -185,11 +199,11 @@ fn compat_defaults_are_everything_off() {
 /// prod registers is never "invalid" and Saber's own names are all registered in prod.
 #[test]
 fn every_name_saber_accepts_is_one_prod_registers() {
-    for name in ["qwen3_coder", "qwen3_xml", "mimo"] {
+    for name in ["qwen3_coder", "qwen3_xml", "mimo", "inkling"] {
         assert!(COMPAT_TOOL_PARSERS.contains(&name), "{name}");
         assert!(ToolParserKind::from_name(name).is_some());
     }
-    for name in ["qwen3", "mimo"] {
+    for name in ["qwen3", "mimo", "inkling"] {
         assert!(COMPAT_REASONING_PARSERS.contains(&name), "{name}");
         assert!(ReasoningParserKind::from_name(name).is_some());
     }

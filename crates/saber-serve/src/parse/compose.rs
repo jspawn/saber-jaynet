@@ -153,8 +153,10 @@ pub fn tool_choice_refusal(profile: &ParserProfile, shape: &RequestShape<'_>) ->
 /// absent.
 #[derive(Debug)]
 pub struct ServeParser {
-    /// `--reasoning-parser qwen3`: the engine with `skip_tool_parsing`, in the request's initial
-    /// state (the reasoning adapter).
+    /// Inkling's typed blocks are parsed together non-streaming, preserving the
+    /// delimiters between a JSON tool body and a following text block.
+    single: Option<Qwen3Parser>,
+    /// The reasoning adapter, with `skip_tool_parsing`, in the request's initial state.
     reasoning: Option<Qwen3Parser>,
     /// The tool adapter: the engine started in CONTENT state, fed what the reasoning phase left.
     tool: Option<Qwen3Parser>,
@@ -181,26 +183,48 @@ impl ServeParser {
         } else {
             ToolChoice::Auto
         };
-        let reasoning = profile.reasoning.map(|_| {
-            Qwen3Parser::new(ParserOptions {
-                enable_thinking: shape.enable_thinking,
-                tools: Vec::new(),
-                tool_choice: ToolChoice::Auto,
-                drop_tokens: shape.drop_tokens.to_vec(),
-                skip_tool_parsing: true,
-            })
-        });
-        let tool = profile.tool.map(|_| {
-            Qwen3Parser::new(ParserOptions {
-                enable_thinking: false,
-                tools,
+        let single = (profile.reasoning == Some(ReasoningParserKind::Inkling)
+            && profile.tool == Some(ToolParserKind::Inkling))
+        .then(|| {
+            Qwen3Parser::inkling(ParserOptions {
+                enable_thinking: true,
+                tools: tools.clone(),
                 tool_choice: choice,
                 drop_tokens: shape.drop_tokens.to_vec(),
                 skip_tool_parsing: false,
             })
         });
+        let reasoning = profile.reasoning.map(|kind| {
+            let options = ParserOptions {
+                enable_thinking: shape.enable_thinking,
+                tools: Vec::new(),
+                tool_choice: ToolChoice::Auto,
+                drop_tokens: shape.drop_tokens.to_vec(),
+                skip_tool_parsing: true,
+            };
+            match kind {
+                ReasoningParserKind::Qwen3 => Qwen3Parser::new(options),
+                ReasoningParserKind::Inkling => Qwen3Parser::inkling(options),
+            }
+        });
+        let tool = profile.tool.map(|kind| {
+            let options = ParserOptions {
+                enable_thinking: false,
+                tools,
+                tool_choice: choice,
+                drop_tokens: shape.drop_tokens.to_vec(),
+                skip_tool_parsing: false,
+            };
+            match kind {
+                ToolParserKind::Qwen3Coder => Qwen3Parser::new(options),
+                ToolParserKind::Inkling => Qwen3Parser::inkling(options),
+            }
+        });
         Some(Self {
-            ended: reasoning.is_none() || !shape.enable_thinking,
+            single,
+            ended: reasoning.is_none()
+                || (!shape.enable_thinking
+                    && profile.reasoning == Some(ReasoningParserKind::Qwen3)),
             reasoning,
             tool,
             tool_started: false,
@@ -211,6 +235,12 @@ impl ServeParser {
     /// The non-streaming reply: `(reasoning, content, tool_calls)` after the reference server's
     /// `DelegatingParser.parse` AND the message branch of `chat_completion_full_generator`.
     pub fn parse(&mut self, text: &str) -> (Option<String>, Option<String>, Vec<ToolCall>) {
+        if let Some(single) = self.single.as_mut() {
+            let (reasoning, content, calls) = single.parse(text);
+            let calls = if self.strip_calls { Vec::new() } else { calls };
+            let content = content.filter(|c| !c.trim().is_empty() || calls.is_empty());
+            return (reasoning, content, calls);
+        }
         let (reasoning, content) = match self.reasoning.as_mut() {
             Some(r) => r.extract_reasoning(text),
             None => (None, Some(text.to_owned())),
@@ -336,4 +366,118 @@ fn merge(delta: Option<DeltaMessage>, flush: Option<DeltaMessage>) -> Option<Del
     }
     delta.tool_calls.extend(flush.tool_calls);
     Some(delta)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn inkling_profile() -> ParserProfile {
+        ParserProfile {
+            reasoning: Some(ReasoningParserKind::Inkling),
+            tool: Some(ToolParserKind::Inkling),
+        }
+    }
+
+    fn tools() -> Vec<Value> {
+        vec![json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"}
+                    }
+                }
+            }
+        })]
+    }
+
+    fn shape(tools: &[Value], enable_thinking: bool) -> RequestShape<'_> {
+        RequestShape {
+            tools: Some(tools),
+            tool_choice: None,
+            enable_thinking,
+            drop_tokens: &[],
+        }
+    }
+
+    const OUTPUT: &str = concat!(
+        "<|message_model|><|content_thinking|>Think.<|end_message|>",
+        "<|message_model|><|content_text|>Before<|end_message|>",
+        "<|message_model|>get_weather<|content_invoke_tool_json|>",
+        "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"days\":2}}",
+        "<|end_message|>",
+        "<|message_model|><|content_text|>After<|end_message|>",
+        "<|content_model_end_sampling|>"
+    );
+
+    #[test]
+    fn inkling_nonstreaming_splits_reasoning_text_and_typed_tool_args() {
+        let tools = tools();
+        let mut parser = ServeParser::new(&inkling_profile(), &shape(&tools, true)).unwrap();
+        let (reasoning, content, calls) = parser.parse(OUTPUT);
+        assert_eq!(reasoning.as_deref(), Some("Think."));
+        assert_eq!(content.as_deref(), Some("BeforeAfter"));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].arguments).unwrap(),
+            json!({"city": "Paris", "days": 2})
+        );
+    }
+
+    #[test]
+    fn inkling_streaming_matches_nonstreaming_across_marker_splits() {
+        let tools = tools();
+        let mut parser = ServeParser::new(&inkling_profile(), &shape(&tools, true)).unwrap();
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut calls: BTreeMap<i32, (Option<String>, String)> = BTreeMap::new();
+        for chunk in OUTPUT.as_bytes().chunks(7) {
+            let text = std::str::from_utf8(chunk).unwrap();
+            let finished = text.ends_with("<|content_model_end_sampling|>");
+            let Some(delta) = parser.parse_delta(text, finished) else {
+                continue;
+            };
+            reasoning.push_str(&delta.reasoning.unwrap_or_default());
+            content.push_str(&delta.content.unwrap_or_default());
+            for call in delta.tool_calls {
+                let entry = calls.entry(call.index).or_default();
+                if call.name.is_some() {
+                    entry.0 = call.name;
+                }
+                entry.1.push_str(&call.arguments.unwrap_or_default());
+            }
+        }
+        assert_eq!(reasoning, "Think.");
+        assert_eq!(content, "BeforeAfter");
+        assert_eq!(calls.len(), 1);
+        let (name, arguments) = calls.remove(&0).unwrap();
+        assert_eq!(name.as_deref(), Some("get_weather"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments).unwrap(),
+            json!({"city": "Paris", "days": 2})
+        );
+    }
+
+    #[test]
+    fn inkling_still_parses_explicit_blocks_when_thinking_is_disabled() {
+        let tools = tools();
+        let mut parser = ServeParser::new(&inkling_profile(), &shape(&tools, false)).unwrap();
+        let (reasoning, content, calls) = parser.parse(concat!(
+            "<|message_model|><|content_thinking|>Unexpected but framed.<|end_message|>",
+            "<|message_model|><|content_text|>Answer<|end_message|>",
+            "<|content_model_end_sampling|>"
+        ));
+        assert_eq!(reasoning.as_deref(), Some("Unexpected but framed."));
+        assert_eq!(content.as_deref(), Some("Answer"));
+        assert!(calls.is_empty());
+    }
 }

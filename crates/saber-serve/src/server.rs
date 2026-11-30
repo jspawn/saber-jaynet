@@ -1160,6 +1160,22 @@ async fn chat_completions(
     }
 }
 
+fn empty_abort_error(runners: &[ChoiceRunner]) -> Option<String> {
+    if runners.iter().any(|r| r.completion_tokens > 0)
+        || !runners
+            .iter()
+            .any(|r| matches!(r.finished, None | Some(FinishReason::Abort)))
+    {
+        return None;
+    }
+    Some(
+        runners
+            .iter()
+            .find_map(|r| r.error.clone())
+            .unwrap_or_else(|| "the engine aborted the request before producing any tokens".into()),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn chat_blocking(
     state: Arc<ServerState>,
@@ -1218,10 +1234,14 @@ async fn chat_blocking(
 
     done.store(true, Ordering::Release); // finished: the guard's drop is ordinary teardown
 
-    // THE ENGINE ENDED A CHOICE WITH A REASON (ws-k18): the request is an error, not a reply with
-    // an `abort` finish the client would have to guess at. prod answers an engine exception on a
-    // non-streaming request with a 500 and the exception's message; so does this.
-    if let Some(error) = runners.iter().find_map(|r| r.error.clone()) {
+    // THE ENGINE ENDED A CHOICE WITH A REASON (ws-k18), or aborted before producing anything:
+    // the request is an error, not an empty reply whose `abort` a client can mistake for `stop`.
+    // Prod answers an engine exception on a non-streaming request with a 500; so does this.
+    if let Some(error) = runners
+        .iter()
+        .find_map(|r| r.error.clone())
+        .or_else(|| empty_abort_error(&runners))
+    {
         state.metrics.record_finish(FinishReason::Abort);
         // FN126: a tower-arena refusal is counted as an image refusal (`arena`)
         state.metrics.record_engine_error(&error);
@@ -1803,6 +1823,13 @@ async fn completions(
     }
 
     done.store(true, Ordering::Release);
+
+    if let Some(error) = empty_abort_error(&runners) {
+        state.metrics.record_finish(FinishReason::Abort);
+        state.metrics.record_engine_error(&error);
+        track.finish(0, Some(FinishReason::Abort), 500);
+        return Err(ApiError::engine_ended(error));
+    }
 
     let mut choices = Vec::with_capacity(n);
     let mut completion_tokens = 0u64;

@@ -6,6 +6,7 @@ set -euo pipefail
 REPO=${SABER_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 NVME=${SABER_NVME:-/mnt/nvme}
 SHARED=${SABER_SHARED:-$REPO/.cache}
+HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8080}
 BUILD=1
 RECORD=${SABER_RECORD_ROUTES:-0}
@@ -18,8 +19,9 @@ Usage: tools/serve_flashnext_native.sh [--no-build] [--record-routes] [saber eng
   --record-routes  Record served expert routes under SABER_NVME/saber-kv/routes.
 
 Common overrides: SABER_NVME, SABER_SHARED, PACK, FN_TRUNK, FN_KV, FN_EXPERTS,
-FN_AGENT_DEFAULTS, FN_OUT, HIP_DEVICES, ROCM_PATH, SABER_BIN, PREBUILT, PORT.
-The server uses both GPUs and runs in the foreground (stop with Ctrl-C).
+FN_AGENT_DEFAULTS, FN_OUT, HIP_DEVICES, ROCM_PATH, SABER_BIN, PREBUILT, HOST,
+PORT, MODEL. HOST defaults to loopback. The server uses both GPUs and runs in
+the foreground (stop with Ctrl-C).
 EOF
 }
 
@@ -51,6 +53,7 @@ PREBUILT=${PREBUILT:-$REPO/prebuilt/gfx1201}
 SABER=${SABER_BIN:-$REPO/target/release/saber}
 FN_OUT=${FN_OUT:-$SHARED/serve-flashnext/run}
 KV_DIR=${FN_KV_DIR:-$NVME/saber-kv}
+MODEL=${MODEL:-Qwen3.8-Flash-Next}
 
 has_flag() {
   local wanted=$1 arg
@@ -130,13 +133,15 @@ CMD=(
   --prebuilt "$PREBUILT"
   --fn-out "$FN_OUT"
   --fn-serve "$PORT"
+  --fn-host "$HOST"
+  --fn-served-name "$MODEL"
   --fn-thinking on
   "${REC_ARGS[@]}"
   "${ARGS[@]}"
 )
 
 ulimit -c 0
-echo "== starting native Flash-Next on :$PORT (TP=2, HIP_VISIBLE_DEVICES=$HIP_DEVICES; pack loads from NVMe)" >&2
+echo "== starting native Flash-Next on $HOST:$PORT (TP=2, HIP_VISIBLE_DEVICES=$HIP_DEVICES; pack loads from NVMe)" >&2
 exec env \
   HIP_VISIBLE_DEVICES="$HIP_DEVICES" \
   GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" \

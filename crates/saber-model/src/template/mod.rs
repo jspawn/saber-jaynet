@@ -31,7 +31,6 @@
 //!   minijinja rejects it at compile time.
 //! * `continue_final_message` — refused by [`ChatRequest::from_template_kwargs`]; it is a
 //!   transformers-level message rewrite, not a template variable.
-//! * `tojson(separators=...)` — the only `json.dumps` keyword with no caller.
 
 pub mod pysem;
 
@@ -367,17 +366,28 @@ fn install_filters(env: &mut Environment<'static>) {
     env.add_filter(
         "tojson",
         |v: &Value, kwargs: Kwargs| -> Result<Value, Error> {
+            let separators = match kwargs.get::<Option<Value>>("separators")? {
+                None => None,
+                Some(value) => {
+                    let value = to_json(&value)?;
+                    let pair = value.as_array().filter(|pair| pair.len() == 2);
+                    let strings = pair.and_then(|pair| {
+                        Some((pair[0].as_str()?.to_owned(), pair[1].as_str()?.to_owned()))
+                    });
+                    strings.map(Some).ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::InvalidOperation,
+                            "tojson(separators=...) must be a pair of strings",
+                        )
+                    })?
+                }
+            };
             let opts = pysem::JsonDumpsOpts {
                 ensure_ascii: kwargs.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false),
                 indent: kwargs.get::<Option<usize>>("indent")?,
                 sort_keys: kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false),
+                separators,
             };
-            if kwargs.get::<Option<Value>>("separators")?.is_some() {
-                return Err(Error::new(
-                    ErrorKind::InvalidOperation,
-                    "tojson(separators=...) is not implemented",
-                ));
-            }
             kwargs.assert_all_used()?;
             Ok(Value::from(pysem::py_json_dumps_with(&to_json(v)?, opts)))
         },
@@ -680,6 +690,15 @@ mod tests {
             out,
             "{\"b\": 1, \"a\": [1e-07, 1e+20, 2.5], \"u\": \"\u{e9}\"}"
         );
+    }
+
+    #[test]
+    fn tojson_accepts_custom_compact_separators() {
+        let out = render_one(
+            "{{ x | tojson(sort_keys=true, separators=(',', ':')) }}",
+            serde_json::json!({"x": {"b": 1, "a": [1, 2]}}),
+        );
+        assert_eq!(out, "{\"a\":[1,2],\"b\":1}");
     }
 
     #[test]

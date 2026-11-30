@@ -100,6 +100,7 @@ impl StepExecutor for ChainExec {
                         accepted_tokens: 0,
                         logprobs: None,
                         prompt_logprobs: None,
+                        cached_tokens: None,
                     });
                     continue;
                 }
@@ -122,9 +123,10 @@ impl StepExecutor for ChainExec {
                 accepted_tokens: accepted,
                 logprobs: None,
                 prompt_logprobs: None,
+                cached_tokens: None,
             });
         }
-        StepResult { seqs }
+        StepResult::new(seqs)
     }
 
     fn admit(&mut self, seq: &AdmittedSeq) {

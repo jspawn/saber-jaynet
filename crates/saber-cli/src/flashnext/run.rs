@@ -809,6 +809,10 @@ pub struct FnFlags {
     /// Flash-Next (FN14): serve the OpenAI routes on this port instead of running the prompt set.
     #[arg(long)]
     pub fn_serve: Option<u16>,
+    /// Flash-Next serve: host to bind. Loopback is the safe default for local orchestrators;
+    /// pass `0.0.0.0` deliberately for LAN serving.
+    #[arg(long, default_value = "127.0.0.1")]
+    pub fn_host: String,
     /// Flash-Next serve: the chat template (default: the checkpoint's own `chat_template.jinja`).
     #[arg(long)]
     pub fn_chat_template: Option<PathBuf>,
@@ -8905,6 +8909,12 @@ mod tests {
         let mut v = vec!["saber"];
         v.extend_from_slice(args);
         <C as clap::Parser>::try_parse_from(v).unwrap().f
+    }
+
+    #[test]
+    fn flashnext_serve_host_defaults_to_loopback() {
+        assert_eq!(fnx(&[]).fn_host, "127.0.0.1");
+        assert_eq!(fnx(&["--fn-host", "0.0.0.0"]).fn_host, "0.0.0.0");
     }
 
     #[test]

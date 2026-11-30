@@ -1,18 +1,19 @@
 # Native Saber: start, stop, and JayNet connection
 
-This guide covers two established host-native configurations and the validated Occamy text preview:
+This guide covers the host-native 27B, Flash-Next, and Inkling configurations and the validated Occamy text preview:
 
 | Configuration | Model ID | GPUs | Default context | Startup command |
 |---|---|---|---|---|
 | Qwen3.8-27B TP1 | `Qwen3.8` | GPU 0 | 65,536 | `tools/serve_27b_native.sh --tp 1` |
 | Qwen3.8 Flash-Next TP2 | `Qwen3.8-Flash-Next` | GPUs 0 and 1 | 262,144 | `tools/serve_flashnext_native.sh` |
+| Inkling 2 Mini TP2 | `Inkling-2-Mini` | GPUs 0 and 1 | 262,144 | `tools/serve_inkling_native.sh` |
 | Occamy TP2 | `occamy-1.0` / `occamy` | GPUs 0 and 1 | 8,192 | `saber occamy-exec --serve 18099` |
 
-The 27B and Flash-Next servers:
+The 27B, Flash-Next, and Inkling servers:
 
 - run directly on the host, without Docker or Podman;
 - run in the foreground and stop cleanly on SIGINT (`Ctrl-C`);
-- listen on `0.0.0.0:8080` by default;
+- listen on `127.0.0.1:8080` by default (`HOST=0.0.0.0` only for deliberate LAN serving);
 - expose OpenAI-compatible HTTP endpoints without authentication;
 - use the GPUs, so only one model server should run at a time.
 
@@ -121,6 +122,109 @@ curl -fsS http://127.0.0.1:8080/v1/models
 
 Wait for a successful JSON response containing `Qwen3.8-Flash-Next`.
 
+## Inkling 2 Mini TP2
+
+### Start
+
+The validated two-GPU JayNet configuration uses one sequence and 262,144 context tokens:
+
+```bash
+cd /srv/saber-jaynet-dev
+SABER_NVME=/srv/models/saber-models HIP_DEVICES=0,1 \
+  tools/serve_inkling_native.sh --no-build
+```
+
+The pack is self-contained under `/srv/models/saber-models/saber-packs/inkling-2-mini-nvfp4`, including its dense base, tokenizer, chat template, int8 trunk, experts, and drafter. Fetch or resume it with:
+
+```bash
+SABER_NVME=/srv/models/saber-models tools/fetch_packs.sh inkling
+```
+
+The server is text-only (no vision) and its Inkling parser exposes `reasoning`, visible content, and OpenAI tool calls, including streaming and tool-result history. `reasoning_effort` accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. `MODEL=Inkling-2-Mini` is the default served ID; JayNet's preset overrides it with its configured alias. The checkpoint advertises 1,048,576 context tokens, but this is not a validated serving limit. Allocation passed at 32K, 64K, 128K, and 256K. Real requests with 40,047 prompt tokens passed at 64K, 90,047 at 128K, and 140,047 at 256K, including correct early-code recall. At 256K with the drafter and one sequence, rank 0 used 25.54 GiB and rank 1 used 18.61 GiB. Larger contexts and multiple sequences remain unvalidated.
+
+### Ready check
+
+```bash
+curl -fsS http://127.0.0.1:8080/v1/models
+```
+
+Wait for a successful JSON response containing the configured model ID. Stop through the same foreground/process-group procedure as Flash-Next.
+
+## DaisyRose-27B TP2
+
+The default remains the existing MXFP4 pack. The locally calibrated MACaQ
+W4A8-iu8 experiment lives beside it and does not overwrite the rollback:
+
+```bash
+cd /srv/saber-jaynet-dev
+DAISY_PACK=/srv/models/saber-models/saber-packs/daisyrose-27b-macaq-w4a8-tp2-bf16head \
+  tools/serve_daisyrose_native.sh --no-build
+```
+
+This is target-only, one sequence, 262,144 context. For the existing FP8 DFlash2
+pack, use 131,072 context and verify widths 1,8 (the launcher's DFlash defaults):
+
+```bash
+DAISY_PACK=/srv/models/saber-models/saber-packs/daisyrose-27b-macaq-w4a8-tp2-bf16head \
+  tools/serve_daisyrose_native.sh --no-build --dflash
+```
+
+The MXFP4 rollback needs only
+`DAISY_PACK=/srv/models/saber-models/saber-packs/daisyrose-27b-mxfp4-tp2-bf16head`.
+Use `DAISY_DRAFT` to override its companion pack. Readiness and shutdown follow
+the same `/v1/models` and process-group procedure as the other native servers.
+
+W4A8 validation on 2026-11-28 covered real TP2 boot, coherent basic and streamed
+output, separated reasoning, automatic tool calls and tool-result history, clean
+OpenAI errors, and coordinated GPU-releasing shutdown. A three-turn cache probe
+reported `cached_tokens` 0, 2592 and 2624. Target-only and DFlash produced
+byte-identical greedy text under both W4A8 and MXFP4. The calibrated PyTorch
+reference and BF16 chose the same first token; its one-prompt top-5 KL was
+0.010768, which is a diagnostic, not a full quality result.
+
+On one fixed 256-token counting workload (two runs per boot, one sequence,
+temperature 0), the mean rates were:
+
+| Target | Target-only | FP8 DFlash2 |
+|---|---:|---:|
+| MXFP4 | 57.44 tok/s | 270.20 tok/s |
+| MACaQ W4A8-iu8 | 59.63 tok/s | 276.82 tok/s |
+
+The full quality run used the W4A8 target with FP8 DFlash2 at 131,072 context.
+GSM8K completed all 1,319 test cases with the standard 8-shot chain-of-thought
+prompt, greedy sampling, `xhigh` reasoning and no explicit token cap: 1,286 were
+correct (97.50%), with no length finishes or missing answer extractions. Six
+needle probes at exactly 32,768 and 120,000 prompt tokens, with unique codes near
+10%, 50% and 90% depth, all returned the exact code. Their WikiText2 test-split
+filler was disjoint from the train-split calibration data. This is not an exact
+reproduction of upstream's unpublished eval harness. Raw responses and summaries
+are under `target/macaq-daisyrose-27b/quality/results/`; the server exited cleanly
+on process-group SIGINT and released both GPUs.
+
+Automatic tool choice passed; one forced single-function probe returned an empty
+parsed message and still needs isolation. The W4A8 pack and its JayNet preset
+reference therefore remain experimental pending that investigation and a
+production-selection decision.
+
+### DaisyRose parameters
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `DAISY_PACK` | `/srv/models/saber-models/saber-packs/daisyrose-27b-mxfp4-tp2-bf16head` | Target pack directory |
+| `DAISY_DRAFT` | `/srv/models/saber-models/saber-packs/daisyrose-27b-dflash2-tp2-bf16head` | Optional DFlash2 pack |
+| `DAISY_CHECKPOINT` | `/srv/models/saber-models/models/DaisyRose-27B-BF16` | Tokenizer/config source |
+| `MAX_CTX` | `262144`; `131072` with `--dflash` | Tokens per sequence |
+| `MAX_SEQS` | `1` | Concurrent requests |
+| `WIDTHS` | `1`; `1,8` with `--dflash` | Verify widths |
+| `--dflash` | Off | Enable the existing FP8 DFlash2 companion |
+| `SERVED_NAME` | `DaisyRose-27B` | Served model ID |
+
+## Engine failure behavior
+
+On the 27B-family native executor, including DaisyRose, an engine thread that stops answering is a fatal serving-tier failure, not a per-request retry condition. Saber closes the listener, fails in-flight and queued requests with 503, and exits with code 86 within the fatal-watchdog bound so the supervisor can restart the whole TP tier. A failed non-final prefill chunk is aborted without advancing its prompt position or saving prefix-cache state.
+
+For servers using the shared OpenAI plane, an empty non-streaming engine abort returns an OpenAI error with HTTP 500 (or 503 after a fatal) on both `/v1/chat/completions` and `/v1/completions`; it no longer returns a successful response with `finish_reason: "abort"` and zero completion tokens.
+
 ## Stop
 
 ### Foreground terminal
@@ -169,11 +273,12 @@ Wait for that PID to exit before removing the PID file or starting another model
 
 ## Launcher parameters
 
-Both launchers process their own options first and pass all remaining arguments to the underlying `saber` command. Their `--help` output is the short reference:
+The native launchers process their own options first and pass all remaining arguments to the underlying `saber` command. Their `--help` output is the short reference:
 
 ```bash
 tools/serve_27b_native.sh --help
 tools/serve_flashnext_native.sh --help
+tools/serve_inkling_native.sh --help
 ```
 
 ### Common parameters
@@ -181,6 +286,7 @@ tools/serve_flashnext_native.sh --help
 | Parameter | Default | Meaning |
 |---|---|---|
 | `--no-build` | Build enabled | Reuse `target/release/saber`; recommended for normal restarts |
+| `HOST` | `127.0.0.1` | HTTP bind address; use `0.0.0.0` only deliberately |
 | `PORT` | `8080` | HTTP listen port |
 | `ROCM_PATH` | `/opt/rocm` | ROCm installation |
 | `SABER_BIN` | `$SABER_REPO/target/release/saber` | Alternate Saber executable |
@@ -246,6 +352,8 @@ target/release/saber serve --help
 | `FN_AGENT_DEFAULTS` | `1` | Enable agent-load tuning; set `0` to omit its flags |
 | `FN_OUT` | `$SABER_SHARED/serve-flashnext/run` | Engine result/output directory |
 | `HIP_DEVICES` | `0,1` | Exactly two physical HIP device indices |
+| `HOST` | `127.0.0.1` | HTTP bind address passed as `--fn-host` |
+| `MODEL` | `Qwen3.8-Flash-Next` | Served model ID passed as `--fn-served-name` |
 
 With `FN_AGENT_DEFAULTS=1`, the launcher adds these unless explicitly overridden:
 
@@ -278,6 +386,34 @@ All underlying options, including diagnostics and experimental controls, are lis
 ```bash
 target/release/saber engine --help
 ```
+
+### Inkling 2 Mini parameters
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `SABER_NVME` | `/mnt/nvme` | Parent of `saber-packs/`; use `/srv/models/saber-models` here |
+| `INK_PACK` | `$SABER_NVME/saber-packs/inkling-2-mini-nvfp4` | Self-contained weight-pack directory |
+| `SABER_SHARED` | `$SABER_REPO/.cache` | Shared scratch directory |
+| `INK_OUT` | `$SABER_SHARED/serve-inkling/run` | Rendered template and serve output |
+| `HIP_DEVICES` | `0,1` | Exactly two physical HIP device indices |
+| `HOST` | `127.0.0.1` | HTTP bind address passed as `--ink-host` |
+| `PORT` | `8080` | HTTP listen port |
+| `MODEL` | `Inkling-2-Mini` | Served model ID passed as `--ink-served-name` |
+| `MAX_CTX` | `262144` | Tokens per sequence; 140047 real prompt tokens passed at this setting |
+| `MAX_SEQS` | `1` | Concurrent sequence slots, 1..8 subject to VRAM |
+
+Useful pass-through serving options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--ink-serve-ctx N` | `MAX_CTX` | Explicit context override |
+| `--ink-serve-seqs N` | `MAX_SEQS` | Explicit sequence-slot override |
+| `--ink-mtp N` | `2` with the bundled drafter | Draft tokens per verification round; `0` disables |
+| `--ink-prefix-cache N` | `0` | Device prefix-cache nodes per rank, 0..16; the 256K JayNet preset uses `1` with `--ink-mtp 0` |
+| `--no-ink-serve-graph` | Graph replay on | Eager decode/verify control; also disables the drafter |
+| `--verbose` | Off | Debug logging |
+
+Prefix-cache hits populate `usage.prompt_tokens_details.cached_tokens` on non-streaming and streaming responses. The 256K JayNet preset enables one node and disables the drafter to fit it; the standalone launcher defaults to drafter-on/cache-off. The real JayNet acceptance passed non-streaming and streaming tool calls, tool-result follow-up, separated reasoning, and exact cold/warm output parity. The third identical 204-token prompt reported `cached_tokens: 194`, including on a streamed fourth request. The 256K cache/no-drafter boot uses 22.77 GiB per rank. SIGTERM through JayNet stopped both ranks and released the GPUs.
 
 ## Occamy FP8 TP2 (validated text serving)
 

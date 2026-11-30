@@ -4233,6 +4233,19 @@ impl Core {
                 };
                 let outcome = result.seqs.get(i);
                 let seq = &mut running[pos];
+                if let Some(error) = &result.error {
+                    tracing::error!(seq = %slot.seq_id, error, "executor step failed");
+                    emit_error(
+                        &seq.events,
+                        seq.request_id,
+                        seq.choice_index,
+                        seq.step_index,
+                        error,
+                    );
+                    done.push(slot.seq_id);
+                    finished += 1;
+                    continue;
+                }
                 let Some(out) = outcome else {
                     counters.executor_protocol_errors += 1;
                     tracing::error!(seq = %slot.seq_id, "executor returned no result for this slot");
@@ -4241,6 +4254,9 @@ impl Core {
                     finished += 1;
                     continue;
                 };
+                if seq.step_index == 0 && out.cached_tokens.is_some() {
+                    seq.cached_tokens = out.cached_tokens;
+                }
                 // A prefill chunk is its own contract: no token until the last one, and never a
                 // draft. The scheduler knows which chunk is last, so the check is exact rather
                 // than a range.

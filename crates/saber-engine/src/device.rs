@@ -2029,18 +2029,28 @@ impl HipForward {
             .as_ref()
             .ok_or_else(|| ForwardError::Engine("the engine handle is closing".to_owned()))?
             .send(req)
-            .map_err(|_| ForwardError::Engine("the engine thread is gone".to_owned()))
+            .map_err(|_| engine_down("the engine thread is gone".to_owned()))
     }
 }
 
+/// HipForward exists on the scheduler's leader rank. Once its engine thread cannot answer, already
+/// submitted GPU work cannot be cancelled by returning an error: tear down the whole serving tier.
+fn engine_down(reason: String) -> ForwardError {
+    let error = ForwardError::Engine(reason);
+    if !saber_serve::fatal::stopping() {
+        saber_serve::fatal::set(0, error.to_string());
+    }
+    error
+}
+
 fn recv<T>(rx: &Receiver<T>, deadline: Duration) -> Result<T, ForwardError> {
-    rx.recv_timeout(deadline).map_err(|e| match e {
-        RecvTimeoutError::Timeout => ForwardError::Engine(format!(
-            "the engine did not answer within {deadline:?}; the card is wedged or a kernel is hung"
-        )),
-        RecvTimeoutError::Disconnected => {
-            ForwardError::Engine("the engine thread died mid-step".to_owned())
-        }
+    rx.recv_timeout(deadline).map_err(|e| {
+        engine_down(match e {
+            RecvTimeoutError::Timeout => format!(
+                "the engine did not answer within {deadline:?}; the card is wedged or a kernel is hung"
+            ),
+            RecvTimeoutError::Disconnected => "the engine thread died mid-step".to_owned(),
+        })
     })
 }
 
@@ -23532,6 +23542,43 @@ fn follow_proposals(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_down_child_entry() {
+        if !std::env::args().any(|a| a == "engine-down-child") {
+            return;
+        }
+        saber_serve::fatal::install(Duration::from_secs(1), |code| std::process::exit(code));
+        let (_tx, rx) = mpsc::channel::<()>();
+        let error = recv(&rx, Duration::from_millis(1)).unwrap_err();
+        assert!(matches!(error, ForwardError::Engine(_)));
+        saber_serve::fatal::exit_if_fatal();
+    }
+
+    #[test]
+    fn an_unanswered_engine_call_uses_the_fatal_teardown() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "device::tests::engine_down_child_entry",
+                "engine-down-child",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .output()
+            .expect("run the engine-down child");
+        assert_eq!(
+            output.status.code(),
+            Some(saber_serve::fatal::FATAL_EXIT_CODE)
+        );
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        assert!(
+            text.contains("saber: FATAL rank 0: the engine thread is not answering: the engine did not answer"),
+            "{text}"
+        );
+    }
 
     /// a prefix image under the replay arm is sound only at a prefill's base with nothing
     /// owed; off the arm every image passes (the control: the same owed session off the arm).

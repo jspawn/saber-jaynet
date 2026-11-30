@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-/// Terminal names of the qwen3 grammar, plus the two engine-level pseudo-terminals.
+/// Terminal names shared by the grammar state machines, plus two pseudo-terminals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Terminal {
     ThinkStart,
@@ -20,6 +20,11 @@ pub enum Terminal {
     ParamStart,
     ParamEnd,
     CloseAngle,
+    MsgModel,
+    TextStart,
+    EndSampling,
+    ToolText,
+    ToolError,
     /// A special token that is not part of the grammar: dropped silently.
     Drop,
     /// Ordinary text.

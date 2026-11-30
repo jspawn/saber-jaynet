@@ -186,6 +186,7 @@ pub const COMPAT_REASONING_PARSERS: &[&str] = &[
 pub enum ReasoningParserKind {
     /// The reference server's `Qwen3ParserReasoningAdapter`, registered as `qwen3` AND `mimo`.
     Qwen3,
+    Inkling,
 }
 
 impl ReasoningParserKind {
@@ -194,6 +195,7 @@ impl ReasoningParserKind {
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "qwen3" | "mimo" => Some(Self::Qwen3),
+            "inkling" => Some(Self::Inkling),
             _ => None,
         }
     }
@@ -202,6 +204,7 @@ impl ReasoningParserKind {
     pub fn class_name(self) -> &'static str {
         match self {
             Self::Qwen3 => "Qwen3ParserReasoningAdapter",
+            Self::Inkling => "InklingParser",
         }
     }
 }
@@ -211,12 +214,14 @@ impl ReasoningParserKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolParserKind {
     Qwen3Coder,
+    Inkling,
 }
 
 impl ToolParserKind {
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "qwen3_coder" | "qwen3_xml" | "mimo" => Some(Self::Qwen3Coder),
+            "inkling" => Some(Self::Inkling),
             _ => None,
         }
     }
@@ -224,6 +229,7 @@ impl ToolParserKind {
     pub fn class_name(self) -> &'static str {
         match self {
             Self::Qwen3Coder => "Qwen3EngineToolParser",
+            Self::Inkling => "InklingParser",
         }
     }
 }
@@ -312,8 +318,7 @@ impl ParserFlags {
             (true, Some(name)) => Some(ToolParserKind::from_name(name).ok_or_else(|| {
                 format!(
                     "--tool-call-parser {name}: registered in the reference 0.27.1 but not implemented by \
-                     Saber, which serves only qwen3_coder (= qwen3_xml = mimo, the reference server's \
-                     Qwen3EngineToolParser)"
+                     Saber, which serves qwen3_coder (= qwen3_xml = mimo) and inkling"
                 )
             })?),
             _ => None,
@@ -322,7 +327,7 @@ impl ParserFlags {
             Some(name) => Some(ReasoningParserKind::from_name(name).ok_or_else(|| {
                 format!(
                     "--reasoning-parser {name}: registered in the reference 0.27.1 but not implemented by \
-                     Saber, which serves only qwen3 (= mimo, the reference server's Qwen3ParserReasoningAdapter)"
+                     Saber, which serves qwen3 (= mimo) and inkling"
                 )
             })?),
             None => None,
@@ -349,7 +354,7 @@ impl ResolvedParsers {
     pub fn banner(&self) -> String {
         let tool = match (&self.tool_call_parser_name, self.tool_parser) {
             (Some(name), Some(kind)) => {
-                let alias = if name == "qwen3_coder" {
+                let alias = if matches!(name.as_str(), "qwen3_coder" | "inkling") {
                     String::new()
                 } else {
                     " -- the same parser as qwen3_coder in prod's image".to_owned()
@@ -364,7 +369,7 @@ impl ResolvedParsers {
         };
         let reasoning = match (&self.reasoning_parser_name, self.reasoning_parser) {
             (Some(name), Some(kind)) => {
-                let alias = if name == "qwen3" {
+                let alias = if matches!(name.as_str(), "qwen3" | "inkling") {
                     String::new()
                 } else {
                     " -- the same parser as qwen3 in prod's image".to_owned()
@@ -414,7 +419,8 @@ pub struct ServerState {
     /// [`ToolArguments::Verbatim`] (the builder's default) is the plane as it always was; the
     /// 27B's plane builder (`saber_sched::build_state_with_vision`) runs
     /// [`ToolArguments::ObjectsStrict`], prod 0.27.1's `_postprocess_messages` (FN27); the
-    /// Flash-Next plane runs [`ToolArguments::Objects`], the reference 0.29's.
+    /// Flash-Next plane runs [`ToolArguments::Objects`], the reference 0.29's; Inkling uses the
+    /// same object law because its template refuses JSON-encoded argument strings.
     pub tool_arguments: ToolArguments,
     /// FN28: which conversation the template renders. [`ConversationForm::AsSent`] (the
     /// builder's default; the Flash-Next plane) renders each message as sent; the 27B's plane

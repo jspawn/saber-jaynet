@@ -50,6 +50,9 @@ struct Toy {
     /// depends on WHERE the chunks started -- the real engine's chunk class (the GDN chunk scan's
     /// cut, the GEMM row band), which the plain toy is blind to.
     chunk_marks: bool,
+    report_cached: Option<u32>,
+    fail_nonfinal: Option<String>,
+    prefill_attempts: BTreeMap<SeqId, u32>,
 }
 
 impl Toy {
@@ -83,6 +86,25 @@ impl StepExecutor for Toy {
     fn execute(&mut self, batch: &StepBatch<'_>) -> StepResult {
         let mut out = Vec::new();
         for slot in batch.slots {
+            if let Some(chunk) = slot.chunk {
+                *self.prefill_attempts.entry(slot.seq_id).or_default() += 1;
+                if !chunk.last {
+                    if let Some(reason) = self.fail_nonfinal.clone() {
+                        return StepResult {
+                            seqs: vec![SeqStep {
+                                seq_id: slot.seq_id,
+                                tokens: Vec::new(),
+                                draft_tokens: 0,
+                                accepted_tokens: 0,
+                                logprobs: None,
+                                prompt_logprobs: None,
+                                cached_tokens: None,
+                            }],
+                            error: Some(reason),
+                        };
+                    }
+                }
+            }
             if self.chunk_marks && slot.chunk.is_some() {
                 let s = self.sessions.get_mut(&slot.seq_id).expect("admitted");
                 s.state = mix(s.state, 0xC0FF_EE00 ^ u64::from(slot.context_len));
@@ -98,11 +120,23 @@ impl StepExecutor for Toy {
                         accepted_tokens: 0,
                         logprobs: None,
                         prompt_logprobs: None,
+                        cached_tokens: if slot.first_step {
+                            self.report_cached
+                        } else {
+                            None
+                        },
                     });
                     continue;
                 }
             }
-            out.push(SeqStep::single(slot.seq_id, (h % 200) as TokenId + 1));
+            let cached = if slot.first_step {
+                self.report_cached
+            } else {
+                None
+            };
+            out.push(
+                SeqStep::single(slot.seq_id, (h % 200) as TokenId + 1).with_cached_tokens(cached),
+            );
         }
         StepResult::new(out)
     }
@@ -456,6 +490,71 @@ async fn the_verify_arm_compares_and_adopts_nothing() {
         (1, 0, 1, 0),
         "{c:?}"
     );
+}
+
+#[tokio::test]
+async fn an_executors_cache_count_is_carried_on_only_the_first_event() {
+    use futures_util::StreamExt;
+
+    let config = config(PrefixCachePolicy::OFF, 8 * GIB);
+    let model = saber_sched::mock_model_info("Inkling", "/m", EOS, config.max_context_tokens);
+    let toy = Toy {
+        report_cached: Some(37),
+        ..Toy::default()
+    };
+    let s = Arc::new(Scheduler::new(config, toy, model, boot_ledger()).expect("boot"));
+    let sub = s
+        .submit(EngineRequest {
+            prompt_token_ids: ids(7, 32),
+            params: SamplingParams {
+                max_tokens: Some(3),
+                ..SamplingParams::default()
+            },
+        })
+        .expect("submit");
+    s.run_steps(20);
+    let events: Vec<StepEvent> = sub.events.collect().await;
+    assert_eq!(events.first().and_then(|e| e.cached_tokens), Some(37));
+    assert!(events.iter().skip(1).all(|e| e.cached_tokens.is_none()));
+}
+
+#[tokio::test]
+async fn a_failed_nonfinal_prefill_aborts_without_advancing_or_snapshotting() {
+    use futures_util::StreamExt;
+
+    let reason = "injected non-final prefill failure";
+    let config = config(on(), 8 * GIB);
+    let model = saber_sched::mock_model_info("Qwen3.8", "/m", EOS, config.max_context_tokens);
+    let toy = Toy {
+        fail_nonfinal: Some(reason.to_owned()),
+        ..Toy::default()
+    };
+    let s = Arc::new(Scheduler::new(config, toy, model, boot_ledger()).expect("boot"));
+    let sub = s
+        .submit(EngineRequest {
+            prompt_token_ids: ids(7, 12_000),
+            params: SamplingParams {
+                max_tokens: Some(8),
+                ..SamplingParams::default()
+            },
+        })
+        .expect("submit");
+
+    s.step();
+    let events: Vec<StepEvent> = sub.events.collect().await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].new_tokens.is_empty());
+    assert_eq!(events[0].error.as_deref(), Some(reason));
+    assert!(!s.has_work(), "the failed sequence was retired");
+    assert_eq!(s.counters().executor_token_count_errors, 0);
+    assert_eq!(s.counters().prefill_steps, 1, "no second chunk ran");
+    let (c, _, _) = s.prefix_counters();
+    assert_eq!((c.saves, c.save_failures), (0, 0), "{c:?}");
+    s.with_executor(|e| {
+        assert_eq!(e.prefill_attempts.values().sum::<u32>(), 1);
+        assert!(e.fed.is_empty(), "the failed chunk was not fed");
+        assert!(e.snaps.is_empty(), "no snapshot was attempted");
+    });
 }
 
 #[test]

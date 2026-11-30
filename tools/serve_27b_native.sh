@@ -15,8 +15,9 @@ Usage: tools/serve_27b_native.sh [--tp 1|2] [--no-build] [saber serve options]
   --tp 2       Two GPUs; uses the 27b packs and HIP_DEVICES (default 0,1).
   --no-build   Reuse target/release/saber instead of building it first.
 
-Common overrides: ROCM_PATH, SABER_PACKS, SABER_BIN, PORT, MAX_CTX, MAX_SEQS,
-BATCHES, WIDTHS, DRAFT_BLOCK, BUDGET_MIB, MODEL, PREBUILT, DEVICE, HIP_DEVICES.
+Common overrides: ROCM_PATH, SABER_PACKS, SABER_BIN, HOST, PORT, MAX_CTX,
+MAX_SEQS, BATCHES, WIDTHS, DRAFT_BLOCK, BUDGET_MIB, MODEL, PREBUILT, DEVICE,
+HIP_DEVICES. HOST defaults to loopback.
 EOF
 }
 
@@ -64,6 +65,7 @@ case "$TP" in
   *) echo "--tp $TP: the 27B launcher serves TP=1 or TP=2" >&2; exit 2 ;;
 esac
 
+HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8080}
 PACKS=${SABER_PACKS:-/mnt/nvme/saber-packs}
 MODEL=${MODEL:-Qwen3.8}
@@ -119,13 +121,13 @@ CMD=(
   --engine-budget-mib "${BUDGET_MIB:-30500}"
   --engine-rectangular-widths
   --served-model-name "$MODEL"
-  --host 0.0.0.0
+  --host "$HOST"
   --port "$PORT"
   "$@"
 )
 
 ulimit -c 0
-echo "== starting native Saber on :$PORT (TP=$TP, HIP_VISIBLE_DEVICES=$HIP_DEVICES, max ctx $MAX_CTX)" >&2
+echo "== starting native Saber on $HOST:$PORT (TP=$TP, HIP_VISIBLE_DEVICES=$HIP_DEVICES, max ctx $MAX_CTX)" >&2
 exec env \
   HIP_VISIBLE_DEVICES="$HIP_DEVICES" \
   GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" \

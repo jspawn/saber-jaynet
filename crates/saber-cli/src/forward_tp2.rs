@@ -282,6 +282,7 @@ fn child_args(args: &ForwardTp2Args, rank_of: u32, port: u16) -> Vec<OsString> {
         both_arms,
         ar_exact,
         dump_layers,
+        dump_op,
         only_ids,
         require_complete,
         prebuilt,
@@ -335,6 +336,10 @@ fn child_args(args: &ForwardTp2Args, rank_of: u32, port: u16) -> Vec<OsString> {
     if let Some(dir) = dump_layers {
         a.push(OsString::from("--dump-layers"));
         a.push(dir.clone().into_os_string());
+    }
+    if let Some(op) = dump_op {
+        a.push(OsString::from("--dump-op"));
+        a.push(OsString::from(op));
     }
     if !only_ids.is_empty() {
         a.push(OsString::from("--only-ids"));
@@ -437,6 +442,8 @@ pub struct ForwardTp2Args {
     /// slices and each tensor is read immediately after the op that wrote it. That is also why
     /// this is not free: 64 syncs per prompt.
     pub dump_layers: Option<PathBuf>,
+    /// Write every arena binding of ops whose name contains this string, per rank.
+    pub dump_op: Option<String>,
     /// Run only these corpus row ids out of the selected list. The per-layer comparison is about
     /// four or five named prompts, not about a count.
     pub only_ids: Vec<u64>,
@@ -549,7 +556,28 @@ fn rank_main(hip: &HipThread, rank: u32, args: &ForwardTp2Args) -> anyhow::Resul
     };
     let peer = Arc::new(RankPeer::new(Arc::new(exchange)));
 
-    let graph = Graph::qwen38_27b(ModelConfig::qwen38_27b(), 2)?;
+    let mut graph = Graph::qwen38_27b(ModelConfig::qwen38_27b(), 2)?;
+    let head_reader = PackReader::open(&pack_file(&args.pack, rank))?;
+    let head_kind = saber_engine::head_share::pack_head_kind(
+        saber_engine::head_share::HeadRecord::of(&head_reader, "lm_head.w").as_ref(),
+        saber_engine::head_share::HeadRecord::of(&head_reader, "lm_head.w8").as_ref(),
+        &args.pack.display().to_string(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    graph = match head_kind {
+        saber_engine::head_share::TargetHead::Bf16 => graph.with_bf16_head()?,
+        saber_engine::head_share::TargetHead::Fp8 => graph.with_fp8_head()?,
+        _ => graph,
+    };
+    if saber_engine::macaq::pack_is_macaq(&args.pack).map_err(anyhow::Error::msg)? {
+        graph = graph.with_macaq_had()?;
+    }
+    let w8 = saber_engine::macaq::pack_w8_ops(&args.pack).map_err(anyhow::Error::msg)?;
+    graph = graph.with_macaq_w8(&w8)?;
+    if let Some(iu8) = saber_engine::macaq::pack_iu8(&args.pack).map_err(anyhow::Error::msg)? {
+        anyhow::ensure!(w8.is_empty(), "the pack mixes e4m3 W8 and iu8 records");
+        graph = graph.with_macaq_iu8(&iu8)?;
+    }
     let mxfp4 = LaunchRules::prod_mxfp4()?;
     let mut saber = SaberRules::prod_saber()?;
     let head_rules = HeadRules::prod_head()?;
@@ -660,12 +688,19 @@ fn rank_main(hip: &HipThread, rank: u32, args: &ForwardTp2Args) -> anyhow::Resul
             .rank(rank)
             .with_collectives(Collectives::Real),
     )?;
+    let probe_head = BlockPlan::with_options(
+        &graph,
+        graph.head_bucket(graph.bucket_for(probe_n, Phase::Prefill)),
+        &[],
+        probe_params,
+        &mxfp4,
+        &saber,
+        PlanOptions::HEAD.rank(rank),
+    )?;
     let mut want = probe_body.weight_keys();
+    want.extend(probe_head.weight_keys());
     want.insert("model.language_model.embed_tokens.weight".to_string());
     want.insert("model.language_model.norm.weight".to_string());
-    for k in ["lm_head.w", "lm_head.ws", "lm_head.wref"] {
-        want.insert(k.to_string());
-    }
     let reader = PackReader::open(&pack_file(&args.pack, rank))?;
     let mut layout_of: BTreeMap<String, u32> = BTreeMap::new();
     let mut idx: Vec<usize> = Vec::new();
@@ -1133,7 +1168,84 @@ fn rank_main(hip: &HipThread, rank: u32, args: &ForwardTp2Args) -> anyhow::Resul
             );
         }
         peer.rendezvous("pass-start")?;
-        let launched = if let Some(dir) = &args.dump_layers {
+        let launched = if let Some(filter) = &args.dump_op {
+            let dir = args.dump_layers.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("--dump-op needs --dump-layers to choose the output directory")
+            })?;
+            std::fs::create_dir_all(dir)?;
+            let mut total = 0u32;
+            let mut found = 0usize;
+            let mut dumped = Vec::new();
+            for step in &body.steps {
+                total += body_exec
+                    .run_steps(
+                        &ctx,
+                        &mut launcher,
+                        &stream,
+                        std::slice::from_ref(step),
+                        &inputs,
+                        false,
+                    )?
+                    .launches;
+                if !step.op.name.contains(filter) {
+                    continue;
+                }
+                tp2::wait_bounded(&ctx, &stream, "an op dump")?;
+                for (binding, source) in &step.bindings {
+                    let saber_exec::Source::Arena {
+                        buffer,
+                        offset,
+                        bytes,
+                    } = source
+                    else {
+                        continue;
+                    };
+                    let b = body
+                        .locate(buffer)
+                        .ok_or_else(|| anyhow::anyhow!("`{buffer}` is not a planned buffer"))?;
+                    let safe: String = binding
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                        .collect();
+                    let file = format!("p{prompt_id}_r{rank}_op{found}_{safe}.bin");
+                    let mut raw = vec![0u8; usize::try_from(*bytes)?];
+                    body_exec.download(hip, *offset, &mut raw, &stream)?;
+                    std::fs::write(dir.join(&file), &raw)?;
+                    dumped.push(serde_json::json!({
+                        "file": file,
+                        "op": step.op.name,
+                        "binding": binding,
+                        "buffer": buffer,
+                        "layout": format!("{:?}", b.layout),
+                        "bytes": bytes,
+                        "rows": b.rows.rows(b.bytes),
+                        "row_bytes": b.rows.bytes(),
+                        "geometry": format!("{:?}", step.op.geometry),
+                    }));
+                }
+                found += 1;
+            }
+            anyhow::ensure!(found > 0, "no op name contains `{filter}`");
+            std::fs::write(
+                dir.join(format!("p{prompt_id}_r{rank}_ops.json")),
+                serde_json::to_vec_pretty(&dumped)?,
+            )?;
+            for edge in &carried {
+                total += row_gather.select(
+                    &ctx,
+                    &mut launcher,
+                    &stream,
+                    addr(&body, body_exec.arena_base(), edge)?,
+                    sel.addr(),
+                    addr(&head, head_exec.arena_base(), edge)?,
+                )?;
+            }
+            total += head_exec
+                .run_steps(&ctx, &mut launcher, &stream, &head.steps, &inputs, false)?
+                .launches;
+            tp2::wait_bounded(&ctx, &stream, "the pass")?;
+            total
+        } else if let Some(dir) = &args.dump_layers {
             // The body in SLICES, reading the residual stream the moment each layer's opening
             // norm has written it. Slot reuse makes every `resid.a` the same buffer, so "after
             // the pass" is too late: at the end it holds layer 63's value 64 times over.
@@ -1516,6 +1628,7 @@ mod tests {
             both_arms: true,
             ar_exact: true,
             dump_layers: Some(PathBuf::from("/tmp/layers")),
+            dump_op: Some("layer.0.gdn.in_proj_qkvz".to_owned()),
             only_ids: vec![54, 86],
             require_complete: true,
             prebuilt: PathBuf::from("/pre"),
@@ -1550,6 +1663,7 @@ mod tests {
             both_arms,
             ar_exact,
             dump_layers,
+            dump_op,
             only_ids,
             compare,
             tokens,
@@ -1592,6 +1706,7 @@ mod tests {
         assert_eq!(both_arms, args.both_arms);
         assert_eq!(ar_exact, args.ar_exact);
         assert_eq!(dump_layers, args.dump_layers);
+        assert_eq!(dump_op, args.dump_op);
         assert_eq!(only_ids, args.only_ids);
         assert_eq!(require_complete, args.require_complete);
         assert_eq!(timing, args.timing);
@@ -1613,6 +1728,7 @@ mod tests {
             both_arms: false,
             ar_exact: false,
             dump_layers: None,
+            dump_op: None,
             only_ids: Vec::new(),
             require_complete: false,
             prebuilt: PathBuf::from("/b"),
@@ -1755,6 +1871,7 @@ mod tests {
             both_arms: true,
             ar_exact: true,
             dump_layers: Some(PathBuf::from("/work/.cache/layers-saber")),
+            dump_op: Some("layer.0.gdn.in_proj_qkvz".to_owned()),
             only_ids: vec![54, 86, 99, 11, 15],
             require_complete: true,
             pack: PathBuf::from("/packs/tier"),
@@ -1810,6 +1927,7 @@ mod tests {
         has("--budget-mib", "24576");
         has("--hip-lib", "/opt/rocm/lib/libamdhip64.so.7");
         has("--dump-layers", "/work/.cache/layers-saber");
+        has("--dump-op", "layer.0.gdn.in_proj_qkvz");
         has("--only-ids", "54,86,99,11,15");
         has("--iters", "11");
         has("--warmup", "2");
@@ -1826,6 +1944,7 @@ mod tests {
             timing: false,
             compare: None,
             dump_layers: None,
+            dump_op: None,
             only_ids: vec![],
             ..args
         };
@@ -1840,6 +1959,7 @@ mod tests {
             "--timing",
             "--compare",
             "--dump-layers",
+            "--dump-op",
             "--only-ids",
         ] {
             assert!(
