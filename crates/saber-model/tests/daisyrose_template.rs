@@ -123,3 +123,71 @@ fn thinking_retry_changes_only_the_generation_suffix() {
         .unwrap();
     assert_eq!(no_thinking_conversation, thinking_conversation);
 }
+
+#[test]
+fn reasoning_effort_none_preserves_prefix_and_disables_thinking_suffix() {
+    let renderer = Renderer::from_source(TEMPLATE).unwrap();
+    let messages = vec![
+        serde_json::json!({"role": "system", "content": "base instructions"}),
+        serde_json::json!({"role": "user", "content": "work"}),
+    ];
+    let mut extra = serde_json::Map::new();
+    extra.insert("reasoning_effort".into(), serde_json::json!("none"));
+    let rendered = renderer
+        .render(&ChatRequest {
+            messages: messages.clone(),
+            tools: None,
+            documents: None,
+            add_generation_prompt: true,
+            extra,
+        })
+        .unwrap();
+    assert_eq!(rendered, render_with_thinking(messages, None, false));
+}
+
+#[test]
+fn reasoning_effort_null_defaults_to_xhigh() {
+    let renderer = Renderer::from_source(TEMPLATE).unwrap();
+    let messages = vec![
+        serde_json::json!({"role": "system", "content": "base instructions"}),
+        serde_json::json!({"role": "user", "content": "work"}),
+    ];
+    let mut extra = serde_json::Map::new();
+    extra.insert("reasoning_effort".into(), serde_json::Value::Null);
+    let rendered = renderer
+        .render(&ChatRequest {
+            messages: messages.clone(),
+            tools: None,
+            documents: None,
+            add_generation_prompt: true,
+            extra,
+        })
+        .unwrap();
+    assert_eq!(rendered, render_with_thinking(messages, None, true));
+}
+
+#[test]
+fn trailing_system_rejects_images_and_leading_tool_opens_user_turn() {
+    let renderer = Renderer::from_source(TEMPLATE).unwrap();
+    let bad = renderer.render(&ChatRequest {
+        messages: vec![
+            serde_json::json!({"role": "user", "content": "hi"}),
+            serde_json::json!({"role": "system", "content": [{"type": "image", "image": "x"}]}),
+        ],
+        tools: None,
+        documents: None,
+        add_generation_prompt: true,
+        extra: serde_json::Map::new(),
+    });
+    assert!(bad.is_err());
+
+    let leading_tool = render(
+        vec![
+            serde_json::json!({"role": "tool", "content": "18 C"}),
+            serde_json::json!({"role": "user", "content": "thanks"}),
+        ],
+        None,
+    );
+    assert!(leading_tool
+        .contains("<|im_start|>user\n<tool_response>\n18 C\n</tool_response><|im_end|>\n"));
+}

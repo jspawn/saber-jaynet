@@ -78,6 +78,11 @@ if [ "$BUILD" = 1 ]; then
 fi
 [ -x "$SABER" ] || { echo "no executable $SABER" >&2; exit 1; }
 
+BUDGET_ARGS=()
+if [ -n "${BUDGET_MIB:-}" ]; then
+  BUDGET_ARGS=(--engine-ledger today --engine-budget-mib "$BUDGET_MIB")
+fi
+
 CMD=(
   "$SABER" serve --engine real
   --engine-tp 2 --engine-device 0 --engine-peer-device 1
@@ -92,7 +97,7 @@ CMD=(
   "${DFLASH_ARGS[@]}"
   --engine-max-seqs "$MAX_SEQS"
   --engine-rectangular-widths
-  --engine-budget-mib "${BUDGET_MIB:-30500}"
+  "${BUDGET_ARGS[@]}"
   --served-model-name "$SERVED_NAME"
   --host "$HOST"
   --port "$PORT"

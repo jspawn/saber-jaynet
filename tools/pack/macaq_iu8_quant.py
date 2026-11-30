@@ -99,8 +99,10 @@ def flip_refine(codes: torch.Tensor, scale: torch.Tensor, target: torch.Tensor,
         selected = codes[active]
         gradient = (reference[:, active] - current[:, active]).T
         step = scale[active, None]
-        delta_up = step.square() * diagonal - 2 * step * gradient
-        delta_down = step.square() * diagonal + 2 * step * gradient
+        quad = scale2[active, None] * diagonal
+        lin = (2 * step) * gradient
+        delta_up = quad - lin
+        delta_down = quad + lin
         delta_up = torch.where(selected < qmax, delta_up, inf)
         delta_down = torch.where(selected > qmin, delta_down, inf)
         choose_up = delta_up <= delta_down
@@ -184,14 +186,16 @@ class SaberIu8Linear(nn.Module):
 
 @torch.no_grad()
 def quantize(weight: torch.Tensor, hessian: torch.Tensor, count: int, transform: torch.Tensor,
-             bits: int, clip_minimum: float, clip_steps: int, flips: int, ridge: float):
+             bits: int, clip_minimum: float, clip_steps: int, flips: int, ridge: float,
+             metric: torch.Tensor | None = None):
     if weight.ndim != 2 or weight.shape[1] % 32 or bits not in (4, 8):
         raise ValueError("quantize needs a 32-aligned matrix and 4 or 8 bits")
     rotated = hadamard32(weight.float() / transform[None, :])
-    metric = rotate_hessian(hessian, transform)
-    if ridge > 0:
-        metric = metric.clone()
-        metric.diagonal().add_(ridge * metric.diagonal().mean())
+    if metric is None:
+        metric = rotate_hessian(hessian, transform)
+        if ridge > 0:
+            metric = metric.clone()
+            metric.diagonal().add_(ridge * metric.diagonal().mean())
     codes, scale = clip_search(rotated, metric.diagonal(), bits, clip_minimum, clip_steps)
     before = weighted_error(rotated, codes, scale, metric.diagonal()).sum()
     sweeps = flip_refine(codes, scale, rotated, metric, bits, flips)

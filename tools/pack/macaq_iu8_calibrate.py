@@ -27,7 +27,7 @@ import torch
 from torch import nn
 from safetensors.torch import load_file, save_file
 
-from macaq_iu8_quant import SaberIu8Linear, quantize, shared_transform
+from macaq_iu8_quant import SaberIu8Linear, quantize, rotate_hessian, shared_transform
 
 PINNED_MACAQ = "a8c6c4756a47aaf05eadddbfb04249a128bc483b"
 
@@ -62,34 +62,46 @@ def projections(block: nn.Module):
 
 def calibrate(stream, block):
     targets = projections(block)
-    hessians = {name: torch.zeros(module.in_features, module.in_features,
-                                  dtype=torch.float32, device=stream.dev)
-                for name, module in targets.items()}
+    site_dims = {}
+    for name, module in targets.items():
+        site = projection_site(name)
+        if site in site_dims and site_dims[site] != module.in_features:
+            raise RuntimeError(f"site {site} input dim mismatch: {site_dims[site]} vs {module.in_features}")
+        site_dims[site] = module.in_features
+    hessians = {site: torch.zeros(dim, dim, dtype=torch.float32, device=stream.dev)
+                for site, dim in site_dims.items()}
     counts = {name: 0 for name in targets}
     handles = []
     shared = {}
+    seen_site = {}
 
-    def capture(name):
+    def capture(name, site):
         def hook(module, args):
             x = args[0].detach().reshape(-1, module.in_features)
             key = (x.data_ptr(), tuple(x.shape), x.stride())
-            if key not in shared:
-                shared[key] = (x, x.float().T @ x.float())
-            hessians[name].add_(shared[key][1])
+            if site not in seen_site:
+                seen_site[site] = key
+                if key not in shared:
+                    shared[key] = (x, x.float().T @ x.float())
+                hessians[site].add_(shared[key][1])
+            elif seen_site[site] != key:
+                raise RuntimeError(f"site {site} received different activations for {name}")
             counts[name] += len(x)
         return hook
 
     for name, module in targets.items():
-        handles.append(module.register_forward_pre_hook(capture(name)))
+        handles.append(module.register_forward_pre_hook(capture(name, projection_site(name))))
     try:
         with torch.inference_mode():
             for args, kwargs in stream.cached:
                 shared.clear()
+                seen_site.clear()
                 block(*stream._args(args), **kwargs)
     finally:
         for handle in handles:
             handle.remove()
         shared.clear()
+        seen_site.clear()
     missing = [name for name, count in counts.items() if not count]
     if missing:
         raise RuntimeError(f"projections received no calibration inputs: {missing}")
@@ -108,7 +120,13 @@ def w8_modules(spec: str) -> set[str]:
     path, variant = spec.rsplit(":", 1)
     value = json.loads(Path(path).read_text())
     table = value[variant]["w8"]
-    roles = {"out": "linear_attn.out_proj", "o": "self_attn.o_proj", "down": "mlp.down_proj"}
+    roles = {
+        "out": "linear_attn.out_proj",
+        "o": "self_attn.o_proj",
+        "down": "mlp.down_proj",
+        "a": "linear_attn.in_proj_a",
+        "b": "linear_attn.in_proj_b",
+    }
     return {f"{layer}.{roles[role]}" for layer, sites in table.items() for role in sites}
 
 
@@ -122,16 +140,22 @@ def quantize_layer(index: int, stream, block, args, promoted: set[str]):
     inventory = []
     for site, names in sorted(grouped.items()):
         first = names[0]
+        site_hessian = hessians.pop(site)
         transform = shared_transform([targets[name].weight for name in names],
-                                     hessians[first], counts[first], args.pre_alpha)
+                                     site_hessian, counts[first], args.pre_alpha)
         tensors[f"{prefix}macaq_had32.{site}_t"] = transform.detach().cpu().contiguous()
+        metric = rotate_hessian(site_hessian, transform)
+        if args.ridge > 0:
+            metric.diagonal().add_(args.ridge * metric.diagonal().mean())
+        del site_hessian
         for name in names:
             old = targets[name]
             bits = 8 if f"{index}.{name}" in promoted else 4
             started = time.perf_counter()
             packed, scale, stats = quantize(
-                old.weight, hessians[name], counts[name], transform, bits,
-                args.clip_minimum, args.clip_steps, args.flips, args.ridge)
+                old.weight, metric, counts[name], transform, bits,
+                args.clip_minimum, args.clip_steps, args.flips, args.ridge,
+                metric=metric)
             suffix = f"weight_i{bits}"
             tensors[prefix + name + "." + suffix] = packed.cpu()
             tensors[prefix + name + "." + suffix + "_scale"] = scale.cpu().contiguous()
@@ -142,7 +166,7 @@ def quantize_layer(index: int, stream, block, args, promoted: set[str]):
             inventory.append(stats)
             print(f"layer {index:02d} {name}: W{bits}, {stats['flip_sweeps']} sweeps, "
                   f"{stats['elapsed_seconds']:.1f}s", flush=True)
-        del transform
+        del transform, metric
     del targets, hessians, counts
     return tensors, inventory
 
@@ -267,6 +291,8 @@ def main(argv=None) -> int:
         block = stream.load_block(index)
         path, report = artifact_paths(output, index)
         if args.resume and path.exists():
+            if not report.exists():
+                raise RuntimeError(f"partial resume artifact: {path} has no report json")
             load_layer(stream, block, output, index, device)
         else:
             if args.resume and report.exists():
