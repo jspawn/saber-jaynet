@@ -67,6 +67,9 @@ struct ToolCallSlot {
     /// the closing tag arrives. `None` means "no schema".
     string_keys: Option<HashSet<String>>,
     streamed_json: String,
+    /// Incremental cache of closed `<parameter=...>` entries already parsed from `args[..closed_end]`.
+    closed_params: Vec<(String, String)>,
+    closed_end: usize,
 }
 
 /// An incremental OpenAI `tool_calls` entry.
@@ -569,14 +572,15 @@ impl Qwen3Parser {
             Ok(idx) if idx < self.slots.len() => idx,
             _ => return,
         };
+        if !self.slots[idx].name_sent && self.slots[idx].name.is_empty() {
+            if let Some(name) = try_extract_name(&self.slots[idx].args) {
+                self.slots[idx].name = name;
+            }
+        }
         let mut remaining = self.flush_arg_converter(idx);
 
         if !self.slots[idx].name_sent {
-            let name = if self.slots[idx].name.is_empty() {
-                try_extract_name(&self.slots[idx].args).unwrap_or_default()
-            } else {
-                self.slots[idx].name.clone()
-            };
+            let name = self.slots[idx].name.clone();
             if self.accept_tool_name(&name) {
                 let string_keys = streamable_string_keys(find_tool_properties(&self.tools, &name));
                 {
@@ -616,13 +620,46 @@ impl Qwen3Parser {
         if !STREAM_ARG_DELTAS || is_raw_json_body(&self.slots[idx].args) {
             return None;
         }
-        let mut current_json = arg_converter(&self.slots[idx].args, true);
+        // Incrementally scan only the unclosed tail for newly closed `<parameter=...>` blocks.
+        {
+            let slot = &mut self.slots[idx];
+            let tail = &slot.args[slot.closed_end..];
+            let mut rel_end = 0usize;
+            for m in PARAM_RE.captures_iter(tail).flatten() {
+                let name = m.get(1).map(|g| g.as_str()).unwrap_or("");
+                let value = m.get(2).map(|g| g.as_str()).unwrap_or("");
+                slot.closed_params
+                    .push((name.to_owned(), trim_wrapping_newlines(value).to_owned()));
+                if let Some(whole) = m.get(0) {
+                    rel_end = whole.end();
+                }
+            }
+            slot.closed_end += rel_end;
+        }
+        let mut params = PyDict::new();
+        for (name, value) in &self.slots[idx].closed_params {
+            params.insert(name, PyVal::Str(value.clone()));
+        }
+        let tail = &self.slots[idx].args[self.slots[idx].closed_end..];
+        if let Ok(Some(m)) = PARTIAL_PARAM_RE.captures(tail) {
+            let name = m.get(1).map(|g| g.as_str()).unwrap_or("");
+            let value = m.get(2).map(|g| g.as_str()).unwrap_or("");
+            if !name.is_empty() {
+                params.insert(name, PyVal::Str(trim_wrapping_newlines(value).to_owned()));
+            }
+        }
+        let mut val = params.into_val();
+        if !self.tools.is_empty() && !self.slots[idx].name.is_empty() {
+            if let (PyVal::Obj(entries), Some(properties)) = (
+                &mut val,
+                find_tool_properties(&self.tools, &self.slots[idx].name),
+            ) {
+                coerce_dict(entries, properties);
+            }
+        }
+        let current_json = val.dumps();
         if current_json.is_empty() {
             return None;
-        }
-        if !self.slots[idx].name.is_empty() {
-            let name = self.slots[idx].name.clone();
-            current_json = self.fix_arg_types(&current_json, &name);
         }
         let prev = self.slots[idx].streamed_json.clone();
         let safe_json = safe_arg_prefix(&current_json, self.slots[idx].string_keys.as_ref());
@@ -802,14 +839,18 @@ fn coalesce_tool_call_deltas(deltas: Vec<DeltaToolCall>) -> Vec<DeltaToolCall> {
 /// strings. `partial` additionally takes the unterminated trailing parameter.
 fn arg_converter(raw_args: &str, partial: bool) -> String {
     let mut params = PyDict::new();
+    let mut last_end = 0usize;
     for m in PARAM_RE.captures_iter(raw_args).flatten() {
         let name = m.get(1).map(|g| g.as_str()).unwrap_or("");
         let value = m.get(2).map(|g| g.as_str()).unwrap_or("");
         params.insert(name, PyVal::Str(trim_wrapping_newlines(value).to_owned()));
+        if let Some(whole) = m.get(0) {
+            last_end = whole.end();
+        }
     }
     if partial {
-        let remaining = PARAM_RE.replace_all(raw_args, "");
-        if let Ok(Some(m)) = PARTIAL_PARAM_RE.captures(&remaining) {
+        let remaining = &raw_args[last_end..];
+        if let Ok(Some(m)) = PARTIAL_PARAM_RE.captures(remaining) {
             let name = m.get(1).map(|g| g.as_str()).unwrap_or("");
             let value = m.get(2).map(|g| g.as_str()).unwrap_or("");
             if !name.is_empty() {
