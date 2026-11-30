@@ -2,10 +2,17 @@ use saber_model::template::{ChatRequest, Renderer};
 
 const TEMPLATE: &str = include_str!("../../../tools/templates/daisyrose_trailing_system.jinja");
 
-fn render(messages: Vec<serde_json::Value>, tools: Option<Vec<serde_json::Value>>) -> String {
+fn render_with_thinking(
+    messages: Vec<serde_json::Value>,
+    tools: Option<Vec<serde_json::Value>>,
+    enable_thinking: bool,
+) -> String {
     let renderer = Renderer::from_source(TEMPLATE).unwrap();
     let mut extra = serde_json::Map::new();
-    extra.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+    extra.insert(
+        "enable_thinking".into(),
+        serde_json::Value::Bool(enable_thinking),
+    );
     renderer
         .render(&ChatRequest {
             messages,
@@ -17,8 +24,12 @@ fn render(messages: Vec<serde_json::Value>, tools: Option<Vec<serde_json::Value>
         .unwrap()
 }
 
+fn render(messages: Vec<serde_json::Value>, tools: Option<Vec<serde_json::Value>>) -> String {
+    render_with_thinking(messages, tools, false)
+}
+
 #[test]
-fn leading_system_rendering_is_unchanged() {
+fn leading_system_rendering_keeps_reasoning_header_when_thinking_disabled() {
     let rendered = render(
         vec![
             serde_json::json!({"role": "system", "content": "base instructions"}),
@@ -28,7 +39,7 @@ fn leading_system_rendering_is_unchanged() {
     );
     assert_eq!(
         rendered,
-        "<|im_start|>system\nbase instructions<|im_end|>\n\
+        "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nbase instructions<|im_end|>\n\
          <|im_start|>user\nwork<|im_end|>\n\
          <|im_start|>assistant\n<think>\n\n</think>\n\n"
     );
@@ -54,7 +65,7 @@ fn trailing_system_messages_render_after_tool_history() {
         None,
     );
     assert!(rendered.starts_with(
-        "<|im_start|>system\nbase instructions<|im_end|>\n\
+        "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.\n\nbase instructions<|im_end|>\n\
          <|im_start|>user\nweather?<|im_end|>\n"
     ));
     assert!(rendered.contains(
@@ -90,4 +101,25 @@ fn tool_prefix_stays_stable_when_only_the_trailing_anchor_changes() {
          <|im_start|>assistant\n<think>\n\n</think>\n\n"
         )
     );
+}
+
+#[test]
+fn thinking_retry_changes_only_the_generation_suffix() {
+    let messages = vec![
+        serde_json::json!({"role": "system", "content": "base instructions"}),
+        serde_json::json!({"role": "user", "content": "work"}),
+    ];
+    let tools = Some(vec![serde_json::json!({
+        "type": "function",
+        "function": {"name": "code.run", "parameters": {"type": "object"}}
+    })]);
+    let thinking = render_with_thinking(messages.clone(), tools.clone(), true);
+    let no_thinking = render_with_thinking(messages, tools, false);
+    let thinking_conversation = thinking
+        .strip_suffix("<|im_start|>assistant\n<think>\n")
+        .unwrap();
+    let no_thinking_conversation = no_thinking
+        .strip_suffix("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        .unwrap();
+    assert_eq!(no_thinking_conversation, thinking_conversation);
 }
