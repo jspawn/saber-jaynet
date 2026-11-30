@@ -28,6 +28,7 @@ MAX_CTX=${MAX_CTX:-262144}
 MAX_REQUESTS=${MAX_REQUESTS:-1}
 SPEC_DEPTH=${SPEC_DEPTH:-1}
 MODEL=${MODEL:-occamy-1.0}
+CHAT_TEMPLATE=${CHAT_TEMPLATE:-}
 ROCM=${ROCM_PATH:-/opt/rocm}
 HIP_LIB=${HIP_LIB:-$ROCM/lib/libamdhip64.so.7}
 PREBUILT=${PREBUILT:-$REPO/prebuilt/gfx1201}
@@ -41,10 +42,14 @@ SABER=${SABER_BIN:-$REPO/target/release/saber}
 for d in "$FP8" "$LAYERS" "$GLOBALS" "$CHECKPOINT" "$PREBUILT"; do
   [ -d "$d" ] || { echo "missing directory $d" >&2; exit 1; }
 done
-for f in "$CHECKPOINT/config.json" "$CHECKPOINT/tokenizer.json" \
-    "$CHECKPOINT/chat_template.jinja" "$HIP_LIB"; do
+for f in "$CHECKPOINT/config.json" "$CHECKPOINT/tokenizer.json" "$HIP_LIB"; do
   [ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
 done
+if [ -n "$CHAT_TEMPLATE" ]; then
+  [ -f "$CHAT_TEMPLATE" ] || { echo "missing chat template $CHAT_TEMPLATE" >&2; exit 1; }
+else
+  [ -f "$CHECKPOINT/chat_template.jinja" ] || { echo "missing $CHECKPOINT/chat_template.jinja" >&2; exit 1; }
+fi
 if [ -n "$MTP" ]; then
   [ -f "$MTP" ] || { echo "missing MTP head $MTP" >&2; exit 1; }
   [ "$MAX_REQUESTS" = 1 ] || { echo "Occamy MTP needs MAX_REQUESTS=1" >&2; exit 1; }
@@ -73,6 +78,9 @@ CMD=(
 )
 if [ -n "$MTP" ]; then
   CMD+=(--mtp "$MTP")
+fi
+if [ -n "$CHAT_TEMPLATE" ]; then
+  CMD+=(--chat-template "$CHAT_TEMPLATE")
 fi
 CMD+=("$@")
 

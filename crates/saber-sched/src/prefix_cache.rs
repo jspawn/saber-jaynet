@@ -252,6 +252,13 @@ impl PrefixCache {
             .then(|| u32::try_from(a).ok())?
     }
 
+    /// The last whole-block boundary inside a chat prompt's leading system block (`CutKind::Sys`),
+    /// so Turn 1 of a fresh session with the same system prompt can adopt it directly.
+    #[must_use]
+    pub fn system_snapshot_point(&self, prompt_len: usize, system_len: usize) -> Option<u32> {
+        self.conversation_snapshot_point(prompt_len, system_len)
+    }
+
     /// The chained keys of `prompt`'s whole blocks below its last token.
     fn keys(&self, prompt: &[TokenId]) -> Vec<u64> {
         let usable = prompt.len().saturating_sub(1);
@@ -293,13 +300,32 @@ impl PrefixCache {
                 continue;
             }
             self.clock += 1;
-            e.last_used = self.clock;
-            return Some(PrefixHit {
+            let now = self.clock;
+            e.last_used = now;
+            let hit = PrefixHit {
                 entry: id,
                 tokens: at as u32,
                 blocks: e.blocks.clone(),
                 cuts: e.cuts.clone(),
-            });
+            };
+            // Root protection: hitting a descendant also refreshes its retained ancestors (e.g.
+            // the shared leading system prompt) so long multi-turn runs evict stale leaves before
+            // evicting the shared root.
+            for &cut in &hit.cuts {
+                let cut_usize = cut as usize;
+                if cut_usize == 0 || cut_usize >= at || cut_usize % bt != 0 {
+                    continue;
+                }
+                let blk_idx = cut_usize / bt - 1;
+                if let Some(&anc_id) = keys.get(blk_idx).and_then(|ak| self.by_key.get(ak)) {
+                    if let Some(anc) = self.entries.get_mut(&anc_id) {
+                        if anc.tokens.len() == cut_usize && anc.tokens[..] == prompt[..cut_usize] {
+                            anc.last_used = now;
+                        }
+                    }
+                }
+            }
+            return Some(hit);
         }
         None
     }
@@ -366,12 +392,15 @@ impl PrefixCache {
     }
 
     /// Drop the least recently used entry other than `keep`.
+    ///
+    /// When two entries share the same `last_used` timestamp (for instance an ancestor refreshed
+    /// alongside a hit descendant), deeper leaves are evicted before shorter shared roots.
     pub fn evict_lru(&mut self, keep: Option<u32>) -> Option<PrefixEntry> {
         let id = self
             .entries
             .values()
             .filter(|e| Some(e.id) != keep)
-            .min_by_key(|e| e.last_used)
+            .min_by_key(|e| (e.last_used, std::cmp::Reverse(e.tokens.len())))
             .map(|e| e.id)?;
         self.remove(id)
     }
@@ -495,5 +524,34 @@ mod tests {
         );
         assert_eq!(c.len(), 2);
         assert_eq!(c.host_bytes(), 1000);
+    }
+
+    #[test]
+    fn hitting_a_descendant_refreshes_its_retained_ancestors_and_evicts_leaves_first() {
+        let mut c = cache();
+        let root = c.reserve_id();
+        assert!(c.insert(root, ids(32), vec![1, 2], 100, vec![]).is_empty());
+        let turn1 = c.reserve_id();
+        assert!(c
+            .insert(turn1, ids(64), vec![1, 2, 3, 4], 100, vec![32])
+            .is_empty());
+        let other = c.reserve_id();
+        let mut alt = ids(48);
+        alt[0] = 900;
+        assert!(c.insert(other, alt, vec![5, 6, 7], 100, vec![]).is_empty());
+        // Hit `turn1` — this must also refresh `root` (its 32-token ancestor in `cuts`).
+        let hit = c.lookup(&ids(80)).expect("hit");
+        assert_eq!(hit.entry, turn1);
+        // Inserting a 4th entry evicts `other`, NOT `root`.
+        let turn2 = c.reserve_id();
+        let ev = c.insert(turn2, ids(80), vec![1, 2, 3, 4, 8], 100, vec![32, 64]);
+        assert_eq!(ev.iter().map(|e| e.id).collect::<Vec<_>>(), vec![other]);
+        assert!(c.get(root).is_some(), "shared ancestor stays resident");
+        // Now `root` and `turn1` share the same `last_used` clock; tie-break evicts the deeper
+        // leaf `turn1` before the shorter shared `root`.
+        let extra = c.reserve_id();
+        let ev2 = c.insert(extra, ids(96), vec![1, 2, 3, 4, 8, 9], 100, vec![32, 64]);
+        assert_eq!(ev2.iter().map(|e| e.id).collect::<Vec<_>>(), vec![turn1]);
+        assert!(c.get(root).is_some(), "root survives tie-break over leaf");
     }
 }

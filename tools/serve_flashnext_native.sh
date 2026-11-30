@@ -19,9 +19,9 @@ Usage: tools/serve_flashnext_native.sh [--no-build] [--record-routes] [saber eng
   --record-routes  Record served expert routes under SABER_NVME/saber-kv/routes.
 
 Common overrides: SABER_NVME, SABER_SHARED, PACK, FN_TRUNK, FN_KV, FN_EXPERTS,
-FN_AGENT_DEFAULTS, FN_OUT, HIP_DEVICES, ROCM_PATH, SABER_BIN, PREBUILT, HOST,
-PORT, MODEL. HOST defaults to loopback. The server uses both GPUs and runs in
-the foreground (stop with Ctrl-C).
+FN_AGENT_DEFAULTS, FN_PREFIX_TREE_CUTS, CHAT_TEMPLATE, FN_OUT, HIP_DEVICES,
+ROCM_PATH, SABER_BIN, PREBUILT, HOST, PORT, MODEL. HOST defaults to loopback.
+The server uses both GPUs and runs in the foreground (stop with Ctrl-C).
 EOF
 }
 
@@ -54,6 +54,8 @@ SABER=${SABER_BIN:-$REPO/target/release/saber}
 FN_OUT=${FN_OUT:-$SHARED/serve-flashnext/run}
 KV_DIR=${FN_KV_DIR:-$NVME/saber-kv}
 MODEL=${MODEL:-Qwen3.8-Flash-Next}
+FN_PREFIX_TREE_CUTS=${FN_PREFIX_TREE_CUTS:-asst}
+CHAT_TEMPLATE=${CHAT_TEMPLATE:-$REPO/tools/templates/daisyrose_trailing_system.jinja}
 
 has_flag() {
   local wanted=$1 arg
@@ -70,6 +72,7 @@ if [ "${FN_AGENT_DEFAULTS:-1}" = 1 ]; then
   DEFAULTS=(
     --fn-kv-lazy 1024
     --fn-prefix-tree-ram-gib 4.5
+    --fn-prefix-tree-cuts "$FN_PREFIX_TREE_CUTS"
     --fn-prefill-yield 1
     --fn-ring-idle ''
     --fn-kv-admit-slab-tokens 338592
@@ -85,6 +88,10 @@ if [ "${FN_AGENT_DEFAULTS:-1}" = 1 ]; then
     ARGS+=("$flag")
     [ -z "$value" ] || ARGS+=("$value")
   done
+fi
+
+if [ -n "$CHAT_TEMPLATE" ] && [ -f "$CHAT_TEMPLATE" ] && ! has_flag --fn-chat-template "${ARGS[@]}"; then
+  ARGS+=(--fn-chat-template "$CHAT_TEMPLATE")
 fi
 
 REC_ARGS=()

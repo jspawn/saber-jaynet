@@ -11,13 +11,18 @@ use saber_exec::{
     ArgBindings, LaunchCounters, LaunchCtx, Launcher, LoadCounters, PluginSet, RankPeer,
     TcpExchange,
 };
-use saber_hip::{DeviceAddr, DevicePtr, HipThread, Job, MallocFlags, Stream, StreamFlags};
+use saber_hip::{
+    DeviceAddr, DevicePtr, Event, EventFlags, GraphExec, HipThread, Job, MallocFlags, MemcpyKind,
+    PinnedBuf, Stream, StreamCaptureMode, StreamFlags,
+};
 use saber_kernels::abi::{self, SigArg};
+use saber_kernels::head::{self, HeadOp, HeadRules, HeadShape, DEVICE_ROW_K};
 use saber_kernels::occamy;
 use saber_kernels::rules::{ArgValue, LaunchDescriptor, Shape as BindingShape, Slot};
 use saber_kernels::saber::{resolve, AttnShape, KvDtype, Op, SaberRules, Shape};
 use saber_mem::pack::PackReader;
 use saber_model::qwen3_5_moe::{LayerKind, Qwen35MoeConfig};
+use saber_serve::sampler::{merge_shards, DeviceRow, SeamShard};
 
 const H: usize = 2048;
 const NQ: usize = 8;
@@ -169,10 +174,142 @@ pub struct ExecArgs {
     pub host: String,
     pub serve: Option<u16>,
     pub served_name: String,
+    pub chat_template: Option<PathBuf>,
+    pub no_capture: bool,
     pub rank: u32,
     pub peer_port: u16,
     pub trace_layers: bool,
     pub quality_reference: Option<PathBuf>,
+}
+
+/// 16-byte-aligned byte offsets inside one pinned host staging buffer for per-step H2D uploads
+/// (`stage_step` and `sample_seam`), eliminating per-token blocking `hipMemcpyAsync` + sync stalls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StepStageLayout {
+    ids: usize,
+    pos3: usize,
+    positions: usize,
+    slots: usize,
+    seqused_k: usize,
+    cu: usize,
+    cache_idx: usize,
+    sidx: usize,
+    has_init: usize,
+    dr_temps: usize,
+    dr_pen_ids: usize,
+    total_bytes: usize,
+}
+
+impl StepStageLayout {
+    fn new(max_rows: usize, penalty_max: usize) -> Self {
+        let align16 = |n: usize| (n + 15) & !15;
+        let mut off = 0usize;
+        let mut alloc = |bytes: usize| -> usize {
+            let start = off;
+            off += align16(bytes.max(1));
+            start
+        };
+        let ids = alloc(max_rows * 4);
+        let pos3 = alloc(3 * max_rows * 8);
+        let positions = alloc(max_rows * 8);
+        let slots = alloc(max_rows * 8);
+        let seqused_k = alloc(4);
+        let cu = alloc(8);
+        let cache_idx = alloc(4);
+        let sidx = alloc(4);
+        let has_init = alloc(1);
+        let dr_temps = alloc(4);
+        let dr_pen_ids = alloc(penalty_max * 4);
+        Self {
+            ids,
+            pos3,
+            positions,
+            slots,
+            seqused_k,
+            cu,
+            cache_idx,
+            sidx,
+            has_init,
+            dr_temps,
+            dr_pen_ids,
+            total_bytes: off.max(64),
+        }
+    }
+}
+
+#[inline]
+fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
+}
+
+#[inline]
+fn bf16_pick_better(my_id: u32, my_bits: u16, other_id: u32, other_bits: u16) -> bool {
+    match bf16_to_f32(my_bits).total_cmp(&bf16_to_f32(other_bits)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => my_id < other_id,
+    }
+}
+
+fn encode_seam_frame(
+    values: &[u8],
+    ids: &[u8],
+    lse: &[u8],
+    pen_values: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() + ids.len() + lse.len() + pen_values.len());
+    out.extend_from_slice(values);
+    out.extend_from_slice(ids);
+    out.extend_from_slice(lse);
+    out.extend_from_slice(pen_values);
+    out
+}
+
+fn decode_seam_shard(
+    frame: &[u8],
+    base: u32,
+    cols: u32,
+    k: usize,
+    has_temp_lse: bool,
+    penalty_ids: &[u32],
+) -> anyhow::Result<SeamShard> {
+    let want = (2 * k + 2 + penalty_ids.len()) * 4;
+    ensure!(
+        frame.len() == want,
+        "peer seam frame length {} != expected {want}",
+        frame.len()
+    );
+    let mut off = 0usize;
+    let read_f32s = |slice: &[u8]| -> Vec<f32> {
+        slice
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    let top_values = read_f32s(&frame[off..off + k * 4]);
+    off += k * 4;
+    let top_cols: Vec<u32> = frame[off..off + k * 4]
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    off += k * 4;
+    let lse = read_f32s(&frame[off..off + 8]);
+    off += 8;
+    let raw_pen = read_f32s(&frame[off..off + penalty_ids.len() * 4]);
+    let penalised = penalty_ids
+        .iter()
+        .zip(raw_pen)
+        .map(|(&id, val)| (id >= base && id < base + cols).then_some(val))
+        .collect();
+    Ok(SeamShard {
+        base,
+        cols,
+        top_values,
+        top_cols,
+        logsumexp: lse[0],
+        logsumexp_at_temperature: has_temp_lse.then_some(lse[1]),
+        penalised,
+    })
 }
 
 fn buffer(name: &str) -> ArgValue {
@@ -315,6 +452,20 @@ impl Buffers {
 
     fn fill(&self, hip: &HipThread, stream: &Stream, name: &str, value: u8) -> anyhow::Result<()> {
         hip.memset(self.get(name)?, value, stream)?;
+        Ok(())
+    }
+
+    fn fill_range(
+        &self,
+        hip: &HipThread,
+        stream: &Stream,
+        name: &str,
+        bytes: u64,
+        value: u8,
+    ) -> anyhow::Result<()> {
+        if bytes > 0 {
+            hip.memset_at(self.get(name)?, 0, bytes, value, stream)?;
+        }
         Ok(())
     }
 
@@ -521,6 +672,14 @@ impl QualityTrace {
 pub(super) struct Model {
     pub(super) rank: u32,
     pub(super) config: Qwen35MoeConfig,
+    // Drop order: destroy captured graphs and sync events BEFORE freeing device buffers!
+    decode_graphs: BTreeMap<usize, GraphExec>,
+    stage_done: Event,
+    step_stage: PinnedBuf,
+    stage_layout: StepStageLayout,
+    stage_recorded: bool,
+    capture_decode: bool,
+    head_rules: HeadRules,
     buffers: Buffers,
     pub(super) max_rows: usize,
     pub(super) max_requests: usize,
@@ -534,6 +693,7 @@ pub(super) struct Model {
     pub(super) mtp: bool,
     spec_depth: usize,
     drafts: BTreeMap<usize, Vec<u32>>,
+    pub(super) prefix_cache_enabled: bool,
     prefix_cache: PrefixCache,
     cache_hits: u64,
     cache_misses: u64,
@@ -585,9 +745,21 @@ impl Model {
             .map(|path| QualityTrace::load(path, config.num_layers() as usize))
             .transpose()?;
         let fp8_experts = args.fp8_experts.is_some();
+        let head_rules = HeadRules::prod_head().map_err(|error| anyhow::anyhow!(error))?;
+        let stage_layout =
+            StepStageLayout::new(max_rows, head_rules.knobs.device_row_penalty_max as usize);
+        let step_stage = hip.host_malloc(stage_layout.total_bytes as u64)?;
+        let stage_done = hip.create_event(EventFlags::DisableTiming)?;
         let mut model = Self {
             rank: args.rank,
             config,
+            decode_graphs: BTreeMap::new(),
+            stage_done,
+            step_stage,
+            stage_layout,
+            stage_recorded: false,
+            capture_decode: !args.no_capture,
+            head_rules,
             buffers: Buffers::new(),
             max_rows,
             max_requests: args.max_requests,
@@ -601,6 +773,7 @@ impl Model {
             mtp: args.mtp.is_some(),
             spec_depth: args.spec_depth,
             drafts: BTreeMap::new(),
+            prefix_cache_enabled: args.prefix_cache_mib > 0,
             prefix_cache: PrefixCache::new(args.prefix_cache_mib << 20),
             cache_hits: 0,
             cache_misses: 0,
@@ -1043,6 +1216,29 @@ impl Model {
             "attn_decode_scratch".into(),
             workspace.capacity_bytes as usize,
         )?;
+        // Constant tables uploaded ONCE instead of blocking H2D every token.
+        let ring_slots = vec![0xffu8; m * 8];
+        self.buffers.upload(hip, stream, "ring_slots", &ring_slots)?;
+        let block_table: Vec<u8> = (0..self.nbs as i32)
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        self.buffers
+            .upload(hip, stream, "block_table", &block_table)?;
+        self.buffers
+            .upload(hip, stream, "naccept", &1i32.to_le_bytes())?;
+        // Device-row top-K sampling seam buffers (total ~3 KiB per rank).
+        let pen_max = self.head_rules.knobs.device_row_penalty_max as usize;
+        let seam_k = DEVICE_ROW_K as usize;
+        for (name, bytes) in [
+            ("dr_temps".into(), 4),
+            ("dr_pen_ids".into(), pen_max * 4),
+            ("dr_top_values".into(), seam_k * 4),
+            ("dr_top_ids".into(), seam_k * 4),
+            ("dr_lse".into(), 2 * 4),
+            ("dr_pen_values".into(), pen_max * 4),
+        ] {
+            self.buffers.zero(hip, stream, name, bytes)?;
+        }
         Ok(())
     }
 
@@ -1100,8 +1296,10 @@ impl Model {
         let cell = occamy::dense_projection(m as u32, n as u32, k as u32)
             .map_err(|error| anyhow::anyhow!(error))?;
         if cell.splits > 1 {
-            self.buffers.fill(hip, stream, "part", 0)?;
-            self.buffers.fill(hip, stream, "cnt", 0)?;
+            self.buffers
+                .fill_range(hip, stream, "part", cell.partial_bytes, 0)?;
+            self.buffers
+                .fill_range(hip, stream, "cnt", cell.counter_bytes, 0)?;
         }
         let mut arguments = vec![
             buffer(input),
@@ -1180,19 +1378,16 @@ impl Model {
 
     fn embed(
         &mut self,
-        hip: &HipThread,
         stream: &Stream,
         ctx: &LaunchCtx<'_>,
         launcher: &mut Launcher,
         collective: &Collective,
-        tokens: &[u32],
+        rows: usize,
     ) -> anyhow::Result<()> {
-        let ids: Vec<u8> = tokens.iter().flat_map(|id| id.to_le_bytes()).collect();
-        self.buffers.upload(hip, stream, "ids", &ids)?;
         let launch = descriptor(
             "head",
             "saber_embed_bf16",
-            [tokens.len() as u32, 1, 1],
+            [rows as u32, 1, 1],
             256,
             abi::SIG_EMBED,
             vec![
@@ -1212,57 +1407,132 @@ impl Model {
             &self.buffers,
             "embed",
             "res0",
-            tokens.len() * H,
+            rows * H,
         )
     }
 
-    fn update_tables(
+    fn stage_step(
         &mut self,
         hip: &HipThread,
         stream: &Stream,
-        rows: usize,
+        tokens: &[u32],
         position: usize,
         decode: bool,
     ) -> anyhow::Result<()> {
-        let pos: Vec<i64> = (0..rows).map(|index| (position + index) as i64).collect();
-        let pos3: Vec<u8> = (0..3)
-            .flat_map(|_| pos.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
-            .collect();
-        let positions: Vec<u8> = pos.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let slots: Vec<u8> = pos.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let ring_slots = vec![0xffu8; rows * 8];
-        for (name, bytes) in [
-            ("pos3", pos3),
-            ("positions", positions),
-            ("slots", slots),
-            ("ring_slots", ring_slots),
-        ] {
-            self.buffers.upload(hip, stream, name, &bytes)?;
+        let rows = tokens.len();
+        if self.stage_recorded {
+            hip.sync_event(&self.stage_done)?;
         }
-        self.buffers.upload(
-            hip,
-            stream,
-            "block_table",
-            &(0..self.nbs as i32)
-                .flat_map(i32::to_le_bytes)
-                .collect::<Vec<_>>(),
-        )?;
-        self.buffers.upload(
-            hip,
-            stream,
-            "seqused_k",
-            &((position + rows) as i32).to_le_bytes(),
-        )?;
-        self.buffers
-            .upload(hip, stream, "cu", &[0, 0, 0, 0, rows as u8, 0, 0, 0])?;
-        self.buffers
-            .upload(hip, stream, "cache_idx", &(i32::from(decode)).to_le_bytes())?;
-        self.buffers
-            .upload(hip, stream, "sidx", &(i32::from(decode)).to_le_bytes())?;
-        self.buffers
-            .upload(hip, stream, "naccept", &1i32.to_le_bytes())?;
-        self.buffers
-            .upload(hip, stream, "has_init", &[u8::from(position > 0)])?;
+        let l = self.stage_layout;
+        let host = self.step_stage.as_mut_slice();
+        for (i, &tok) in tokens.iter().enumerate() {
+            host[l.ids + i * 4..l.ids + (i + 1) * 4].copy_from_slice(&tok.to_le_bytes());
+            let p = (position + i) as i64;
+            let pb = p.to_le_bytes();
+            host[l.positions + i * 8..l.positions + (i + 1) * 8].copy_from_slice(&pb);
+            host[l.slots + i * 8..l.slots + (i + 1) * 8].copy_from_slice(&pb);
+            for axis in 0..3 {
+                let off = l.pos3 + (axis * rows + i) * 8;
+                host[off..off + 8].copy_from_slice(&pb);
+            }
+        }
+        host[l.seqused_k..l.seqused_k + 4]
+            .copy_from_slice(&((position + rows) as i32).to_le_bytes());
+        host[l.cu..l.cu + 4].copy_from_slice(&0i32.to_le_bytes());
+        host[l.cu + 4..l.cu + 8].copy_from_slice(&(rows as i32).to_le_bytes());
+        host[l.cache_idx..l.cache_idx + 4].copy_from_slice(&(i32::from(decode)).to_le_bytes());
+        host[l.sidx..l.sidx + 4].copy_from_slice(&(i32::from(decode)).to_le_bytes());
+        host[l.has_init] = u8::from(position > 0);
+
+        let jobs = [
+            Job::MemcpyPinned {
+                dev: self.buffers.get("ids")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.ids as u64,
+                bytes: (rows * 4) as u64,
+                kind: MemcpyKind::HostToDevice,
+                stream,
+            },
+            Job::MemcpyPinned {
+                dev: self.buffers.get("pos3")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.pos3 as u64,
+                bytes: (3 * rows * 8) as u64,
+                kind: MemcpyKind::HostToDevice,
+                stream,
+            },
+            Job::MemcpyPinned {
+                dev: self.buffers.get("positions")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.positions as u64,
+                bytes: (rows * 8) as u64,
+                kind: MemcpyKind::HostToDevice,
+                stream,
+            },
+            Job::MemcpyPinned {
+                dev: self.buffers.get("slots")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.slots as u64,
+                bytes: (rows * 8) as u64,
+                kind: MemcpyKind::HostToDevice,
+                stream,
+            },
+            Job::MemcpyPinned {
+                dev: self.buffers.get("seqused_k")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.seqused_k as u64,
+                bytes: 4,
+                kind: MemcpyKind::HostToDevice,
+                stream,
+            },
+            Job::MemcpyPinned {
+                dev: self.buffers.get("cu")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.cu as u64,
+                bytes: 8,
+                kind: MemcpyKind::HostToDevice,
+                stream,
+            },
+            Job::MemcpyPinned {
+                dev: self.buffers.get("cache_idx")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.cache_idx as u64,
+                bytes: 4,
+                kind: MemcpyKind::HostToDevice,
+                stream,
+            },
+            Job::MemcpyPinned {
+                dev: self.buffers.get("sidx")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.sidx as u64,
+                bytes: 4,
+                kind: MemcpyKind::HostToDevice,
+                stream,
+            },
+            Job::MemcpyPinned {
+                dev: self.buffers.get("has_init")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.has_init as u64,
+                bytes: 1,
+                kind: MemcpyKind::HostToDevice,
+                stream,
+            },
+            Job::RecordEvent {
+                event: &self.stage_done,
+                stream,
+            },
+        ];
+        hip.run_batch(&jobs)?;
+        self.stage_recorded = true;
         Ok(())
     }
 
@@ -1391,7 +1661,13 @@ impl Model {
                 head_dim: HD as u32,
                 block_size: 16,
                 max_blocks: self.nbs as u32,
-                max_ctx: (active_position + active_rows) as u32,
+                // Single-row decode keeps a constant bucket ceiling so HIP Graph capture is
+                // position-invariant (`splits = 1`; the kernel reads live length from `seqused_k`).
+                max_ctx: if decode && !canonical_verify {
+                    self.max_ctx as u32
+                } else {
+                    (active_position + active_rows) as u32
+                },
                 splits: u32::from(decode),
                 kv_dtype: KvDtype::Bf16,
                 kv_block_stride: block_elements as i64,
@@ -1748,7 +2024,8 @@ impl Model {
             H,
             1,
         )?;
-        self.buffers.fill(hip, stream, "row_tok", 0xff)?;
+        self.buffers
+            .fill_range(hip, stream, "row_tok", (moe_layout(rows).row_cap * 4) as u64, 0xff)?;
         for name in ["expert_cnt", "meta", "blk_cnt", "arrive"] {
             self.buffers.fill(hip, stream, name, 0)?;
         }
@@ -2110,8 +2387,8 @@ impl Model {
     ) -> anyhow::Result<()> {
         let rows = tokens.len();
         ensure!(self.mtp && rows > 0 && rows <= self.max_rows);
-        self.update_tables(hip, stream, rows, position, decode)?;
-        self.embed(hip, stream, ctx, launcher, collective, tokens)?;
+        self.stage_step(hip, stream, tokens, position, decode)?;
+        self.embed(stream, ctx, launcher, collective, rows)?;
         self.add_norm(
             stream,
             ctx,
@@ -2692,9 +2969,41 @@ impl Model {
             rows <= self.max_rows,
             "{rows} rows exceeds the resident scratch"
         );
-        self.update_tables(hip, stream, rows, position, decode)?;
+        self.stage_step(hip, stream, tokens, position, decode)?;
+        if decode
+            && rows == 1
+            && with_head
+            && !self.mtp
+            && !self.trace_layers
+            && self.quality.is_none()
+            && self.capture_decode
+        {
+            if !self.decode_graphs.contains_key(&slot) {
+                hip.sync_stream(stream)?;
+                hip.begin_capture(stream, StreamCaptureMode::ThreadLocal)?;
+                let body_res = self.forward_body(
+                    hip, stream, ctx, launcher, collective, slot, rows, position, true, true,
+                );
+                let graph = match hip.end_capture(stream) {
+                    Ok(graph) => graph,
+                    Err(cap_err) => {
+                        body_res?;
+                        return Err(cap_err.into());
+                    }
+                };
+                body_res?;
+                let exec = hip.instantiate(&graph)?;
+                self.decode_graphs.insert(slot, exec);
+            }
+            let exec = self
+                .decode_graphs
+                .get(&slot)
+                .context("captured decode graph missing")?;
+            hip.graph_launch(exec, stream)?;
+            return Ok(());
+        }
         self.forward_body(
-            hip, stream, ctx, launcher, collective, slot, tokens, position, decode, with_head,
+            hip, stream, ctx, launcher, collective, slot, rows, position, decode, with_head,
         )
     }
 
@@ -2707,13 +3016,12 @@ impl Model {
         launcher: &mut Launcher,
         collective: &Collective,
         slot: usize,
-        tokens: &[u32],
+        rows: usize,
         position: usize,
         decode: bool,
         with_head: bool,
     ) -> anyhow::Result<()> {
-        let rows = tokens.len();
-        self.embed(hip, stream, ctx, launcher, collective, tokens)?;
+        self.embed(stream, ctx, launcher, collective, rows)?;
         self.add_norm(
             stream,
             ctx,
@@ -2873,11 +3181,14 @@ impl Model {
         hip.sync_stream(stream)?;
         let local = self.buffers.download(hip, stream, "local_pick", 4)?;
         let local = u32::from_le_bytes(local.try_into().unwrap());
-        let logits =
-            self.buffers
-                .download(hip, stream, "head_logits", self.config.vocab_size as usize)?;
-        let offset = local as usize * 2;
-        let logit = u16::from_le_bytes([logits[offset], logits[offset + 1]]);
+        let mut logit_bytes = [0u8; 2];
+        hip.memcpy_d2h_at_blocking(
+            &mut logit_bytes,
+            self.buffers.get("head_logits")?,
+            u64::from(local) * 2,
+            stream,
+        )?;
+        let logit = u16::from_le_bytes(logit_bytes);
         let id = local + self.rank * (self.config.vocab_size / 2);
         let mine = [
             id.to_le_bytes().as_slice(),
@@ -2891,8 +3202,128 @@ impl Model {
         ensure!(theirs.len() == 8, "peer pick frame");
         let other_id = u32::from_le_bytes(theirs[0..4].try_into().unwrap());
         let other_logit = u16::from_le_bytes([theirs[4], theirs[5]]);
-        let mine_better = logit > other_logit || (logit == other_logit && id < other_id);
+        let mine_better = bf16_pick_better(id, logit, other_id, other_logit);
         Ok(if mine_better { id } else { other_id })
+    }
+
+    pub(super) fn seam_penalty_max(&self) -> usize {
+        self.head_rules.knobs.device_row_penalty_max as usize
+    }
+
+    /// Run `saber_device_row_bf16` over this rank's `head_logits` shard, exchange the ~520-byte
+    /// top-K + logsumexp + penalty gather over TCP, and merge both ranks on rank 0 into a
+    /// [`DeviceRow`] for [`saber_serve::sampler::Sampler::sample`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sample_seam(
+        &mut self,
+        hip: &HipThread,
+        stream: &Stream,
+        ctx: &LaunchCtx<'_>,
+        launcher: &mut Launcher,
+        peer: &RankPeer,
+        step: u32,
+        temp: f32,
+        penalty_ids: &[u32],
+    ) -> anyhow::Result<Option<DeviceRow>> {
+        let half = self.config.vocab_size / 2;
+        let base = self.rank * half;
+        let penalties = penalty_ids.len();
+        ensure!(
+            penalties <= self.seam_penalty_max(),
+            "penalty_ids length {penalties} exceeds device_row_penalty_max {}",
+            self.seam_penalty_max()
+        );
+        if self.stage_recorded {
+            hip.sync_event(&self.stage_done)?;
+        }
+        let l = self.stage_layout;
+        let host = self.step_stage.as_mut_slice();
+        host[l.dr_temps..l.dr_temps + 4].copy_from_slice(&temp.to_le_bytes());
+        for (i, &id) in penalty_ids.iter().enumerate() {
+            let local_col: i32 = if id >= base && id < base + half {
+                (id - base) as i32
+            } else {
+                -1
+            };
+            host[l.dr_pen_ids + i * 4..l.dr_pen_ids + (i + 1) * 4]
+                .copy_from_slice(&local_col.to_le_bytes());
+        }
+        let mut jobs = Vec::with_capacity(3);
+        jobs.push(Job::MemcpyPinned {
+            dev: self.buffers.get("dr_temps")?,
+            dev_offset: 0,
+            host: &self.step_stage,
+            host_offset: l.dr_temps as u64,
+            bytes: 4,
+            kind: MemcpyKind::HostToDevice,
+            stream,
+        });
+        if penalties > 0 {
+            jobs.push(Job::MemcpyPinned {
+                dev: self.buffers.get("dr_pen_ids")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.dr_pen_ids as u64,
+                bytes: (penalties * 4) as u64,
+                kind: MemcpyKind::HostToDevice,
+                stream,
+            });
+        }
+        jobs.push(Job::RecordEvent {
+            event: &self.stage_done,
+            stream,
+        });
+        hip.run_batch(&jobs)?;
+        self.stage_recorded = true;
+
+        let shape = HeadShape {
+            rows: 1,
+            cols: half,
+            src_stride: i64::from(half),
+            vocab: (0, 0),
+        };
+        let desc = head::resolve(
+            HeadOp::DeviceRow {
+                penalties: penalties as u32,
+            },
+            shape,
+            &self.head_rules,
+        )
+        .map_err(|error| anyhow::anyhow!(error))?;
+        let mut binds = ArgBindings::new(BindingShape::new(0, 0, 0));
+        binds.bind("logits", self.buffers.addr("head_logits")?);
+        binds.bind("temps", self.buffers.addr("dr_temps")?);
+        binds.bind("pen_ids", self.buffers.addr("dr_pen_ids")?);
+        binds.bind("top_values", self.buffers.addr("dr_top_values")?);
+        binds.bind("top_ids", self.buffers.addr("dr_top_ids")?);
+        binds.bind("lse", self.buffers.addr("dr_lse")?);
+        binds.bind("pen_values", self.buffers.addr("dr_pen_values")?);
+        launcher.dispatch_one(ctx, &desc, &binds, stream)?;
+
+        let k = DEVICE_ROW_K as usize;
+        hip.sync_stream(stream)?;
+        let vals = self.buffers.download(hip, stream, "dr_top_values", k * 4)?;
+        let ids = self.buffers.download(hip, stream, "dr_top_ids", k * 4)?;
+        let lse = self.buffers.download(hip, stream, "dr_lse", 8)?;
+        let pen_vals = if penalties > 0 {
+            self.buffers
+                .download(hip, stream, "dr_pen_values", penalties * 4)?
+        } else {
+            Vec::new()
+        };
+        let mine = encode_seam_frame(&vals, &ids, &lse, &pen_vals);
+        let theirs = peer
+            .exchange()
+            .xchg_bytes(&format!("occamy.seam.{step}"), &mine)?;
+        if self.rank != 0 {
+            return Ok(None);
+        }
+        let has_temp_lse = temp > 0.0;
+        let s0 = decode_seam_shard(&mine, 0, half, k, has_temp_lse, penalty_ids)?;
+        let s1 = decode_seam_shard(&theirs, half, half, k, has_temp_lse, penalty_ids)?;
+        let row = merge_shards(&[s0, s1], penalty_ids, k, self.config.vocab_size as usize)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        Ok(Some(row))
     }
 
     pub(super) fn logits(
@@ -3245,5 +3676,74 @@ mod tests {
             forwarded_rank_args(args),
             ["occamy-exec", "--host", "127.0.0.1", "--serve", "8090"]
         );
+    }
+
+    #[test]
+    fn step_stage_layout_aligns_and_keeps_ranges_disjoint() {
+        let l = StepStageLayout::new(64, 256);
+        let spans = [
+            (l.ids, 64 * 4),
+            (l.pos3, 3 * 64 * 8),
+            (l.positions, 64 * 8),
+            (l.slots, 64 * 8),
+            (l.seqused_k, 4),
+            (l.cu, 8),
+            (l.cache_idx, 4),
+            (l.sidx, 4),
+            (l.has_init, 1),
+            (l.dr_temps, 4),
+            (l.dr_pen_ids, 256 * 4),
+        ];
+        for (i, &(off, len)) in spans.iter().enumerate() {
+            assert_eq!(off % 16, 0, "span {i} misaligned");
+            assert!(off + len <= l.total_bytes);
+            if let Some(&(next_off, _)) = spans.get(i + 1) {
+                assert!(off + len <= next_off, "span {i} overlaps next");
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_pick_orders_negative_and_positive_logits_and_ties_by_lower_id() {
+        let f2b = |v: f32| (v.to_bits() >> 16) as u16;
+        // Positive beats negative (raw u16 compare would invert this because sign bit is 0x8000).
+        assert!(bf16_pick_better(100, f2b(1.5), 5, f2b(-0.5)));
+        assert!(!bf16_pick_better(5, f2b(-0.5), 100, f2b(1.5)));
+        // Less-negative beats more-negative.
+        assert!(bf16_pick_better(200, f2b(-1.0), 1, f2b(-2.0)));
+        assert!(!bf16_pick_better(1, f2b(-2.0), 200, f2b(-1.0)));
+        // Exact tie prefers lower global token id.
+        assert!(bf16_pick_better(5, f2b(3.25), 9, f2b(3.25)));
+        assert!(!bf16_pick_better(9, f2b(3.25), 5, f2b(3.25)));
+    }
+
+    #[test]
+    fn seam_frame_round_trips_and_merges_two_shards() {
+        let to_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let to_u32_bytes = |vals: &[u32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let f0 = encode_seam_frame(
+            &to_bytes(&[4.0, 2.0]),
+            &to_u32_bytes(&[1, 3]),
+            &to_bytes(&[5.0, 6.0]),
+            &to_bytes(&[2.0, 0.0]),
+        );
+        let f1 = encode_seam_frame(
+            &to_bytes(&[5.0, 1.0]),
+            &to_u32_bytes(&[0, 2]),
+            &to_bytes(&[5.5, 6.5]),
+            &to_bytes(&[0.0, 5.0]),
+        );
+        let pen = [3u32, 4u32];
+        let s0 = decode_seam_shard(&f0, 0, 4, 2, true, &pen).unwrap();
+        let s1 = decode_seam_shard(&f1, 4, 4, 2, true, &pen).unwrap();
+        let row = merge_shards(&[s0, s1], &pen, 2, 8).unwrap();
+        assert_eq!(row.top_ids, vec![4, 1]);
+        assert_eq!(row.top_values, vec![5.0, 4.0]);
+        assert_eq!(row.penalised, vec![(3, 2.0), (4, 5.0)]);
+        assert!(row.logsumexp_at_temperature.is_some());
     }
 }

@@ -569,3 +569,124 @@ fn an_executor_that_cannot_snapshot_is_refused_at_boot() {
     );
     assert!(matches!(r, Err(SchedulerError::PrefixCacheUnsupported)));
 }
+
+async fn chat_turn_with_boundaries(
+    s: &Arc<Scheduler<Toy>>,
+    prompt: &[TokenId],
+    system_len: Option<usize>,
+    conversation_len: Option<usize>,
+    max_tokens: usize,
+) -> (Vec<TokenId>, Option<u32>) {
+    use futures_util::StreamExt;
+    let sub = s
+        .submit_with_boundaries(
+            EngineRequest {
+                prompt_token_ids: prompt.to_vec(),
+                params: SamplingParams {
+                    max_tokens: Some(max_tokens),
+                    ..SamplingParams::default()
+                },
+            },
+            system_len,
+            conversation_len,
+        )
+        .expect("submit");
+    s.run_steps(4000);
+    let events: Vec<StepEvent> = sub.events.collect().await;
+    let cached = events.first().and_then(|e| e.cached_tokens);
+    let toks = events.into_iter().flat_map(|e| e.new_tokens).collect();
+    (toks, cached)
+}
+
+#[tokio::test]
+async fn leading_system_snapshot_enables_cross_session_turn_one_hits_and_verify_parity() {
+    let sys = ids(11, 600);
+    let suffix = ids(99, 13);
+
+    // Session A Turn 1: saves BOTH the system prefix (592) and the conversation end.
+    let mut s1 = sys.clone();
+    s1.extend(ids(21, 200));
+    let s1_conv = s1.len();
+    s1.extend(&suffix);
+
+    // Session B Turn 1: identical system prompt, completely different user message.
+    let mut s2 = sys.clone();
+    s2.extend(ids(42, 220));
+    let s2_conv = s2.len();
+    s2.extend(&suffix);
+
+    let sys_cut = (sys.len() / BT * BT) as u32;
+
+    let cached = sched_with(on(), 8 * GIB, true);
+    let (a1, c1) = chat_turn_with_boundaries(&cached, &s1, Some(sys.len()), Some(s1_conv), 8).await;
+    assert_eq!(c1, Some(0));
+    let (c, entries, _) = cached.prefix_counters();
+    assert_eq!((c.saves, entries), (2, 2), "saved Sys + conversation");
+
+    let (a2, c2) = chat_turn_with_boundaries(&cached, &s2, Some(sys.len()), Some(s2_conv), 8).await;
+    assert_eq!(c2, Some(sys_cut), "fresh session Turn 1 adopts Sys prefix");
+
+    // Session A Turn 2 continues after Turn 1: hits Turn 1's conversation snapshot (whose
+    // lineage includes `sys_cut`), and verifies byte-for-byte under `chunk_marks = true`.
+    let mut s1_t2 = s1[..s1_conv].to_vec();
+    s1_t2.extend(&a1);
+    s1_t2.extend(ids(77, 180));
+    let s1_t2_conv = s1_t2.len();
+    s1_t2.extend(&suffix);
+    let (a1_t2, c1_t2) =
+        chat_turn_with_boundaries(&cached, &s1_t2, Some(sys.len()), Some(s1_t2_conv), 8).await;
+    assert_eq!(c1_t2, Some((s1_conv / BT * BT) as u32));
+
+    let verify = sched_with(
+        PrefixCachePolicy {
+            verify: true,
+            ..on()
+        },
+        8 * GIB,
+        true,
+    );
+    let (v1, _) = chat_turn_with_boundaries(&verify, &s1, Some(sys.len()), Some(s1_conv), 8).await;
+    let (v2, _) = chat_turn_with_boundaries(&verify, &s2, Some(sys.len()), Some(s2_conv), 8).await;
+    let (v1_t2, _) =
+        chat_turn_with_boundaries(&verify, &s1_t2, Some(sys.len()), Some(s1_t2_conv), 8).await;
+    assert_eq!((a1, a2, a1_t2), (v1, v2, v1_t2));
+    let (vc, _, _) = verify.prefix_counters();
+    assert_eq!(
+        (vc.hits, vc.verify_match, vc.verify_mismatch, vc.verify_skipped),
+        (2, 2, 0, 0),
+        "both Sys hit and dual-cut Turn 2 verify byte-for-byte: {vc:?}"
+    );
+}
+
+#[tokio::test]
+async fn shared_system_root_survives_multi_turn_cap_eviction() {
+    let policy = PrefixCachePolicy {
+        max_entries: 4,
+        ..on()
+    };
+    let s = sched(policy, 8 * GIB);
+    let sys = ids(15, 600);
+    let suffix = ids(99, 10);
+    let mut conv = sys.clone();
+    // Run 6 turns (> max_entries = 4); every turn hits its parent and refreshes the shared root.
+    for t in 0..6u32 {
+        conv.extend(ids(200 + t, 100));
+        let mut full = conv.clone();
+        full.extend(&suffix);
+        let (ans, _) =
+            chat_turn_with_boundaries(&s, &full, Some(sys.len()), Some(conv.len()), 4).await;
+        conv.extend(ans);
+    }
+    // A brand-new session with the same system prompt must STILL hit the Sys root!
+    let mut fresh = sys.clone();
+    fresh.extend(ids(999, 120));
+    let fresh_conv = fresh.len();
+    fresh.extend(&suffix);
+    let (_, cached) =
+        chat_turn_with_boundaries(&s, &fresh, Some(sys.len()), Some(fresh_conv), 4).await;
+    assert_eq!(
+        cached,
+        Some((sys.len() / BT * BT) as u32),
+        "shared system root survived cap evictions"
+    );
+}

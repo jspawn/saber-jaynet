@@ -14594,6 +14594,9 @@ fn prefill_cached(
     if st.pc.as_ref().is_some_and(|pc| pc.tree.is_some()) {
         return prefill_tree(rk, em, ple, ph, recs, f, st, lv, ids, req, last);
     }
+    if lv.len == 0 {
+        lv.pt_req = pcache::PtReq::default();
+    }
     loop {
         let pc = st.pc.as_mut().context("pc")?;
         let Some((t, k)) = pcache::probe(rk, pc, lv, ids, last)? else {
@@ -14619,6 +14622,7 @@ fn prefill_cached(
             )?;
             lv.key = k;
         } else if pcache::reload(rk, pc, lv, &ids[..n], k, st.fn_chunk)? {
+            lv.pt_req.hit += n as u32;
             if lv
                 .img
                 .as_ref()
@@ -18197,6 +18201,11 @@ fn run_batch(
             let (t, lp) = tok.context("sampled")?;
             // FN119f: the card's walk is checked against this draw when `Cmd::First` is sent
             rk.first_chk = fdev.then_some((t, host_dense));
+            let cached = st
+                .pc
+                .is_some()
+                .then(|| st.slots[slot as usize].as_ref().map(|lv| lv.pt_req.hit))
+                .flatten();
             let to = st.ready as u32;
             lead(
                 rk,
@@ -18226,7 +18235,7 @@ fn run_batch(
                     redo: false,
                 });
             }
-            res.push(serve::seq_step(s.seq, Some(t), lp));
+            res.push(serve::seq_step_cached(s.seq, Some(t), lp, cached));
         } else {
             res.push(serve::seq_step(s.seq, None, None));
         }
@@ -19056,12 +19065,14 @@ fn serve_rank(
         if rk.pools.kv_mtp_dt != rk.pools.kv_dt {
             model.push_str(&format!("|kv mtp {}", rk.pools.kv_mtp_dt.name()));
         }
-        // FN113: the tree's nodes are cut by its law (never mixed with FN45c's entries)
+        // FN113: the tree's nodes are cut by its law (never mixed with FN45c's entries or across cut rules)
         let tree = f.prefix_tree_opts();
         if let Some(t) = tree.as_ref() {
-            model.push_str(&format!(
-                "|ptree113 gap {} sys {}|ix {}",
-                t.min_gap, t.sys_min, rk.pools.ix_paged
+            model.push_str(&pcache_tree_tag(
+                t.min_gap,
+                t.sys_min,
+                t.cuts,
+                rk.pools.ix_paged,
             ));
         }
         let pc = pcache::Pcache::open(
@@ -19993,6 +20004,27 @@ fn hand_xchg(rk: &mut Rank<'_, '_>, mine: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(theirs)
 }
 
+/// FN113: drive-cache model-identity suffix for tiered prefix-tree mode.
+///
+/// The default `today` cut rule preserves the existing `|ptree113 gap ... sys ...|ix ...` tag so
+/// previously written NVMe nodes remain valid; non-default cut rules (`asst`, `grid<N>`) isolate
+/// their own cache namespace so differently cut nodes are never mixed.
+fn pcache_tree_tag(
+    min_gap: u32,
+    sys_min: u32,
+    cuts: saber_mem::prefix_tree::CutRule,
+    ix_paged: bool,
+) -> String {
+    if cuts == saber_mem::prefix_tree::CutRule::default() {
+        format!("|ptree113 gap {min_gap} sys {sys_min}|ix {ix_paged}")
+    } else {
+        format!(
+            "|ptree113 gap {min_gap} sys {sys_min} cuts {}|ix {ix_paged}",
+            cuts.name()
+        )
+    }
+}
+
 fn tier_end_line(rk: &Rank<'_, '_>) {
     f116_line(rk);
     println!("{}", rk.dev.wait_line());
@@ -20653,5 +20685,22 @@ mod pick_tests {
             let got = row_lse(&r, mx as f32, t);
             assert!((f64::from(got) - want).abs() < 1e-5, "{got} vs {want}");
         }
+    }
+
+    #[test]
+    fn pcache_tree_tag_keeps_today_compat_and_isolates_asst_and_grid() {
+        use saber_mem::prefix_tree::CutRule;
+        assert_eq!(
+            pcache_tree_tag(512, 256, CutRule::parse("today").unwrap(), true),
+            "|ptree113 gap 512 sys 256|ix true"
+        );
+        assert_eq!(
+            pcache_tree_tag(512, 256, CutRule::parse("asst").unwrap(), true),
+            "|ptree113 gap 512 sys 256 cuts asst|ix true"
+        );
+        assert_eq!(
+            pcache_tree_tag(512, 256, CutRule::parse("grid1024").unwrap(), false),
+            "|ptree113 gap 512 sys 256 cuts grid1024|ix false"
+        );
     }
 }

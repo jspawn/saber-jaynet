@@ -1510,6 +1510,12 @@ enum Cmd {
         serve: Option<u16>,
         #[arg(long, default_value = "occamy-1.0")]
         served_name: String,
+        /// Optional Jinja chat template path (defaults to `<checkpoint>/chat_template.jinja`).
+        #[arg(long)]
+        chat_template: Option<PathBuf>,
+        /// Disable HIP Graph capture for M=1 decode (diagnostic fallback to eager launches).
+        #[arg(long)]
+        no_capture: bool,
         #[arg(long, default_value_t = 0, hide = true)]
         rank: u32,
         #[arg(long, default_value_t = 0, hide = true)]
@@ -4913,6 +4919,8 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             host,
             serve,
             served_name,
+            chat_template,
+            no_capture,
             rank,
             peer_port,
             trace_layers,
@@ -4944,6 +4952,8 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                     host,
                     serve,
                     served_name,
+                    chat_template,
+                    no_capture,
                     rank,
                     peer_port,
                     trace_layers,

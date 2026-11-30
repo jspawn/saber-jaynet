@@ -302,6 +302,22 @@ pub trait Engine: Send + Sync + std::fmt::Debug + 'static {
         let _ = conversation_len;
         self.submit(request)
     }
+    /// A chat prompt carrying both its leading system-block length (for cross-session Turn-1
+    /// prefix reuse) and its conversation-only length (before any generation suffix).
+    /// Default implementation delegates to [`Engine::submit_with_conversation_len`] /
+    /// [`Engine::submit`] so engines without multi-boundary support stay unchanged.
+    fn submit_with_boundaries(
+        &self,
+        request: EngineRequest,
+        system_len: Option<usize>,
+        conversation_len: Option<usize>,
+    ) -> Result<Submission, EngineError> {
+        let _ = system_len;
+        match conversation_len {
+            Some(len) => self.submit_with_conversation_len(request, len),
+            None => self.submit(request),
+        }
+    }
     /// A request with images (D3). The default is the text-only engine's refusal, by name.
     fn submit_with_images(
         &self,

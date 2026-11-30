@@ -137,6 +137,7 @@ struct RequestState {
     params: saber_serve::sampling::SamplingParams,
     events: tokio::sync::mpsc::Sender<StepEvent>,
     prefilled: usize,
+    cached_tokens: Option<u32>,
     generated: Vec<u32>,
     next: Option<u32>,
     logprobs: Option<SampledLogprobs>,
@@ -158,12 +159,39 @@ impl RequestState {
             params: job.request.params,
             events: job.events,
             prefilled: 0,
+            cached_tokens: None,
             generated: Vec::new(),
             next: None,
             logprobs: None,
             max_tokens,
         }
     }
+}
+
+const CMD_SEAM_PREFILL: u8 = 192;
+const CMD_SEAM_DECODE: u8 = 193;
+const CMD_READ_LOGITS: u8 = 194;
+
+fn encode_seam_args(temp: f32, penalty_ids: &[u32]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(4 + penalty_ids.len() * 4);
+    frame.extend_from_slice(&temp.to_le_bytes());
+    for &id in penalty_ids {
+        frame.extend_from_slice(&id.to_le_bytes());
+    }
+    frame
+}
+
+fn decode_seam_args(frame: &[u8]) -> anyhow::Result<(f32, Vec<u32>)> {
+    ensure!(
+        frame.len() >= 4 && (frame.len() - 4) % 4 == 0,
+        "invalid seam args frame"
+    );
+    let temp = f32::from_le_bytes(frame[0..4].try_into().unwrap());
+    let penalty_ids = frame[4..]
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    Ok((temp, penalty_ids))
 }
 
 impl Leader<'_, '_> {
@@ -227,6 +255,117 @@ impl Leader<'_, '_> {
         };
         self.step += 1;
         Ok(logits)
+    }
+
+    fn forward_and_sample(
+        &mut self,
+        state: &RequestState,
+        tokens: &[u32],
+        position: usize,
+        decode: bool,
+    ) -> anyhow::Result<(u32, Option<SampledLogprobs>)> {
+        let vocab_size = self.model.config.vocab_size as usize;
+        let row_params = RowParams::resolve(&state.params, vocab_size);
+        // Fast path 1: pure greedy without penalties or logprobs -> 6-byte pick().
+        if row_params.is_greedy() && row_params.no_penalties() && row_params.logprobs.is_none() {
+            let flags = u8::from(decode) | 2 | 32;
+            self.rpc(state.slot, flags, tokens, position)?;
+            self.model.forward_slot(
+                self.hip,
+                self.stream,
+                self.ctx,
+                self.launcher,
+                self.collective,
+                state.slot,
+                tokens,
+                position,
+                decode,
+                true,
+            )?;
+            let token = self
+                .model
+                .pick(self.hip, self.stream, self.peer, self.step)?;
+            self.step += 1;
+            return Ok((token, None));
+        }
+
+        let context = PenaltyContext {
+            prompt: &state.prompt,
+            output: &state.generated,
+        };
+        let penalty_ids = row_params.penalty_ids(&context);
+        // Fast path 2: device-row top-64 seam (~520 B D2H + TCP), with dense fallback on the
+        // already-computed `head_logits` buffer if K is too narrow for the row's truncation.
+        if penalty_ids.len() <= self.model.seam_penalty_max() {
+            let flags = if decode {
+                CMD_SEAM_DECODE
+            } else {
+                CMD_SEAM_PREFILL
+            };
+            let temp = if row_params.is_greedy() {
+                0.0
+            } else {
+                row_params.temperature
+            };
+            self.rpc(state.slot, flags, tokens, position)?;
+            let seam_args = encode_seam_args(temp, &penalty_ids);
+            self.peer
+                .exchange()
+                .xchg_bytes("occamy.serve.seam_args", &seam_args)?;
+            self.model.forward_slot(
+                self.hip,
+                self.stream,
+                self.ctx,
+                self.launcher,
+                self.collective,
+                state.slot,
+                tokens,
+                position,
+                decode,
+                true,
+            )?;
+            let device_row = self
+                .model
+                .sample_seam(
+                    self.hip,
+                    self.stream,
+                    self.ctx,
+                    self.launcher,
+                    self.peer,
+                    self.step,
+                    temp,
+                    &penalty_ids,
+                )?
+                .context("rank 0 expected merged DeviceRow")?;
+            self.step += 1;
+            let mut noise: Box<dyn NoiseSource> = match state.params.seed {
+                Some(seed) => Box::new(SeededNoise::new(seed, state.generated.len() as u64, 0)),
+                None => Box::new(EntropyNoise::new()),
+            };
+            if let Ok(sampled) = Sampler::new().sample(
+                &device_row,
+                &row_params,
+                &context,
+                noise.as_mut(),
+            ) {
+                return Ok((sampled.token_id, sampled.logprobs));
+            }
+            // Rare fallback: read the already-computed dense `head_logits` without re-running the
+            // forward pass.
+            self.rpc(state.slot, CMD_READ_LOGITS, &[], position)?;
+            let logits = self
+                .model
+                .logits(self.hip, self.stream, self.peer, self.step)?;
+            self.step += 1;
+            return self.sample(logits, &state.params, &state.prompt, &state.generated);
+        }
+
+        // Oversized penalty list (> device_row_penalty_max): dense logits directly.
+        let flags = u8::from(decode) | 2;
+        let logits = self
+            .command(state.slot, flags, tokens, position)?
+            .context("forward_and_sample produced no logits")?;
+        self.sample(logits, &state.params, &state.prompt, &state.generated)
     }
 
     fn mtp_prefill(
@@ -417,7 +556,7 @@ impl Leader<'_, '_> {
             logprobs: state.logprobs.clone().map(|logprobs| vec![logprobs]),
             prompt_logprobs: None,
             error: None,
-            cached_tokens: None,
+            cached_tokens: state.cached_tokens.take(),
         });
         Ok(send.is_err() || finished.is_some())
     }
@@ -431,15 +570,16 @@ impl Leader<'_, '_> {
                 end -= 1;
             }
             let last = end == state.prompt.len();
-            let flags = if last && state.max_tokens > 0 { 2 } else { 0 };
-            let logits = self.command(state.slot, flags, &state.prompt[start..end], start)?;
-            state.prefilled = end;
-            if let Some(logits) = logits {
+            if last && state.max_tokens > 0 {
                 let (token, logprobs) =
-                    self.sample(logits, &state.params, &state.prompt, &state.generated)?;
+                    self.forward_and_sample(state, &state.prompt[start..end], start, false)?;
+                state.prefilled = end;
                 state.next = Some(token);
                 state.logprobs = logprobs;
                 state.generated.push(token);
+            } else {
+                self.command(state.slot, 0, &state.prompt[start..end], start)?;
+                state.prefilled = end;
             }
             if self.use_mtp(&state.params) && (!last || state.next.is_some()) {
                 let mut shifted = state.prompt[start + 1..end].to_vec();
@@ -475,11 +615,7 @@ impl Leader<'_, '_> {
                 }
             }
         } else {
-            let logits = self
-                .command(state.slot, 3, &[token], position)?
-                .context("decode produced no logits")?;
-            let (token, logprobs) =
-                self.sample(logits, &state.params, &state.prompt, &state.generated)?;
+            let (token, logprobs) = self.forward_and_sample(state, &[token], position, true)?;
             state.next = Some(token);
             state.logprobs = logprobs;
             state.generated.push(token);
@@ -516,6 +652,37 @@ fn follower(
             .chunks_exact(4)
             .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
             .collect();
+        if flags == CMD_READ_LOGITS {
+            model.logits(hip, stream, peer, step)?;
+            continue;
+        }
+        if flags == CMD_SEAM_PREFILL || flags == CMD_SEAM_DECODE {
+            let seam_frame = peer.exchange().xchg_bytes("occamy.serve.seam_args", &[])?;
+            let (temp, penalty_ids) = decode_seam_args(&seam_frame)?;
+            model.forward_slot(
+                hip,
+                stream,
+                ctx,
+                launcher,
+                collective,
+                slot,
+                &tokens,
+                position,
+                flags == CMD_SEAM_DECODE,
+                true,
+            )?;
+            model.sample_seam(
+                hip,
+                stream,
+                ctx,
+                launcher,
+                peer,
+                step,
+                temp,
+                &penalty_ids,
+            )?;
+            continue;
+        }
         if flags & 4 != 0 {
             model.reset_slot(hip, stream, slot)?;
             continue;
@@ -581,7 +748,11 @@ fn follower(
             flags & 2 != 0,
         )?;
         if flags & 2 != 0 {
-            model.logits(hip, stream, peer, step)?;
+            if flags & 32 != 0 {
+                model.pick(hip, stream, peer, step)?;
+            } else {
+                model.logits(hip, stream, peer, step)?;
+            }
         }
     }
 }
@@ -638,8 +809,11 @@ pub(super) fn run(
             .map_err(|error| anyhow::anyhow!(error))?,
     );
     let renderer = Arc::new(
-        TemplateRenderer::from_file(chat_template(&args.checkpoint))
-            .map_err(|error| anyhow::anyhow!(error))?,
+        TemplateRenderer::from_file(chat_template(
+            &args.checkpoint,
+            args.chat_template.as_deref(),
+        ))
+        .map_err(|error| anyhow::anyhow!(error))?,
     );
     // config.json names <|endoftext|>; chat generation actually ends with the tokenizer's <|im_end|>.
     let im_end = tokenizer
@@ -713,6 +887,10 @@ pub(super) fn run(
             let id = job.id;
             let mut state = RequestState::new(job, slot, leader.max_ctx);
             state.prefilled = prefilled;
+            state.cached_tokens = leader
+                .model
+                .prefix_cache_enabled
+                .then_some(prefilled as u32);
             active.insert(id, state);
         }
         if active.is_empty() {
@@ -749,8 +927,11 @@ pub(super) fn run(
     Ok(())
 }
 
-fn chat_template(checkpoint: &Path) -> std::path::PathBuf {
-    checkpoint.join("chat_template.jinja")
+fn chat_template(checkpoint: &Path, override_path: Option<&Path>) -> std::path::PathBuf {
+    override_path.map_or_else(
+        || checkpoint.join("chat_template.jinja"),
+        Path::to_path_buf,
+    )
 }
 
 #[cfg(test)]
@@ -825,5 +1006,21 @@ mod tests {
         assert_eq!(token, ordinary[2]);
         assert_eq!(logprobs, rows[1].2);
         assert_ne!(token, rejected[1]);
+    }
+
+    #[test]
+    fn seam_args_frame_round_trips_and_chat_template_override_wins() {
+        let frame = encode_seam_args(0.75, &[10, 42, 248_000]);
+        let (temp, ids) = decode_seam_args(&frame).unwrap();
+        assert!((temp - 0.75).abs() < 1e-6);
+        assert_eq!(ids, vec![10, 42, 248_000]);
+
+        let ckpt = Path::new("/models/occamy");
+        assert_eq!(
+            chat_template(ckpt, None),
+            Path::new("/models/occamy/chat_template.jinja")
+        );
+        let custom = Path::new("/tmp/custom.jinja");
+        assert_eq!(chat_template(ckpt, Some(custom)), custom);
     }
 }

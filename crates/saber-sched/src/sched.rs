@@ -789,8 +789,9 @@ struct Seq {
     /// snapshot point -- the adopted (or verified) hit's [`crate::PrefixHit::lineage`]; an entry
     /// saved by this session keeps it.
     lineage: Vec<u32>,
-    /// FN52: snapshot the state here (a whole-block boundary) and retain the prefix.
-    snap_at: Option<u32>,
+    /// FN52: ascending whole-block positions at which to snapshot and retain the prefix (e.g.
+    /// leading system block `CutKind::Sys` followed by end of conversation).
+    snap_points: Vec<u32>,
     /// FN52, the verify arm: `(entry, tokens, entry's blocks)` to compare against at `tokens`.
     verify_at: Option<(u32, u32, Vec<u32>)>,
     /// Prompt tokens adopted from the prefix cache (0 = looked, missed; `None`
@@ -952,6 +953,8 @@ struct Waiting {
     params: SamplingParams,
     prompt: Vec<TokenId>,
     prompt_len: usize,
+    /// Leading system-block token count (`CutKind::Sys`), when present in a chat prompt.
+    system_len: Option<usize>,
     /// Chat conversation tokens before the generation suffix; the prefix snapshot's boundary.
     conversation_len: Option<usize>,
     max_tokens: usize,
@@ -1157,8 +1160,8 @@ struct PrefixPlan {
     looked: bool,
     /// Adopt this hit's blocks and restore its snapshot.
     adopt: Option<crate::prefix_cache::PrefixHit>,
-    /// Snapshot at this position.
-    snap_at: Option<u32>,
+    /// Ascending positions to snapshot (`Sys` and/or conversation boundary).
+    snap_points: Vec<u32>,
     /// The verify arm's compare point.
     verify_at: Option<(u32, u32, Vec<u32>)>,
     /// the hit's cut lineage (adopted or verified; empty on a miss).
@@ -1905,6 +1908,7 @@ impl Core {
             params: seq.params.clone(),
             prompt: seq.tokens.clone(),
             prompt_len: seq.tokens.len(),
+            system_len: None,
             conversation_len: None,
             max_tokens: seq.max_tokens - seq.generated.min(seq.max_tokens),
             n: 1,
@@ -2230,19 +2234,31 @@ impl Core {
         let prompt = head.prompt.clone();
         let prompt_len = head.prompt_len;
         let hit = self.prefix.lookup(&prompt);
-        let snap_at = head.conversation_len.map_or_else(
+        let conv_snap = head.conversation_len.map_or_else(
             || self.prefix.snapshot_point(prompt_len),
             |len| self.prefix.conversation_snapshot_point(prompt_len, len),
         );
-        let snap_at = snap_at
-            .filter(|a| !self.prefix.holds(&prompt, *a))
-            .filter(|a| hit.as_ref().is_none_or(|h| *a > h.tokens));
+        let sys_snap = head
+            .system_len
+            .and_then(|len| self.prefix.system_snapshot_point(prompt_len, len));
+        let mut snap_points = Vec::with_capacity(2);
+        if let Some(a) = sys_snap {
+            snap_points.push(a);
+        }
+        if let Some(a) = conv_snap {
+            snap_points.push(a);
+        }
+        snap_points.sort_unstable();
+        snap_points.dedup();
+        snap_points.retain(|a| {
+            !self.prefix.holds(&prompt, *a) && hit.as_ref().is_none_or(|h| *a > h.tokens)
+        });
         let lineage = hit.as_ref().map(|h| h.lineage()).unwrap_or_default();
         if self.prefix.policy().verify {
             PrefixPlan {
                 looked: true,
                 adopt: None,
-                snap_at,
+                snap_points,
                 verify_at: hit.map(|h| (h.entry, h.tokens, h.blocks)),
                 lineage,
             }
@@ -2250,7 +2266,7 @@ impl Core {
             PrefixPlan {
                 looked: true,
                 adopt: hit,
-                snap_at,
+                snap_points,
                 verify_at: None,
                 lineage,
             }
@@ -2315,12 +2331,13 @@ impl Core {
                 }
             }
         }
-        if self.running[pos].snap_at != Some(at) {
+        if self.running[pos].snap_points.first().copied() != Some(at) {
             return;
         }
-        self.running[pos].snap_at = None;
+        self.running[pos].snap_points.remove(0);
         let seq = &self.running[pos];
         if self.prefix.holds(&seq.tokens, at) {
+            self.running[pos].lineage.push(at);
             return;
         }
         let nblocks = (at / self.config.kv.block_tokens.max(1)) as usize;
@@ -2335,6 +2352,10 @@ impl Core {
             Ok(bytes) => {
                 self.arenas.retain_kv(&blocks);
                 let evicted = self.prefix.insert(id, tokens, blocks, bytes, lineage);
+                // Record this cut in the sequence's lineage so a later snapshot in the same
+                // prefill (e.g. conversation end after `CutKind::Sys`) carries the exact chunk
+                // boundaries its prefill actually ran.
+                self.running[pos].lineage.push(at);
                 tracing::info!(
                     seq = %seq_id, entry = id, tokens = at, host_bytes = bytes,
                     entries = self.prefix.len(), held = self.prefix.host_bytes(),
@@ -2347,6 +2368,7 @@ impl Core {
                 }
             }
             Err(why) => {
+                self.running[pos].lineage.push(at);
                 self.prefix.counters.save_failures += 1;
                 tracing::warn!(seq = %seq_id, error = %why, "prefix cache: snapshot refused");
             }
@@ -2701,8 +2723,9 @@ impl Core {
                 // the verify arm's fresh prefill restarts its chunks at the compared
                 // entry's whole lineage (an adopted session starts past it: nothing to cut).
                 cuts: prefix
-                    .snap_at
-                    .into_iter()
+                    .snap_points
+                    .iter()
+                    .copied()
                     .chain(prefix.verify_at.as_ref().map(|v| v.1))
                     .chain(
                         prefix
@@ -2714,7 +2737,7 @@ impl Core {
                     )
                     .collect(),
                 lineage: prefix.lineage.clone(),
-                snap_at: prefix.snap_at,
+                snap_points: prefix.snap_points.clone(),
                 verify_at: prefix.verify_at.clone(),
             });
             admitted.push(seq_admitted);
@@ -2759,6 +2782,7 @@ impl Core {
                             params: parked.params.clone(),
                             prompt,
                             prompt_len: parked.prompt_len,
+                            system_len: None,
                             conversation_len: None,
                             max_tokens: parked.max_tokens,
                             n,
@@ -3623,6 +3647,7 @@ impl Core {
             params: parked.params.clone(),
             prompt,
             prompt_len: parked.prompt_len,
+            system_len: None,
             conversation_len: None,
             max_tokens: parked.max_tokens,
             n,
@@ -4949,7 +4974,7 @@ fn emit_owned(
 
 impl<E: StepExecutor> Engine for Scheduler<E> {
     fn submit(&self, request: EngineRequest) -> Result<Submission, EngineError> {
-        self.submit_inner(request, None, None)
+        self.submit_inner(request, None, None, None)
     }
 
     fn submit_with_conversation_len(
@@ -4957,7 +4982,16 @@ impl<E: StepExecutor> Engine for Scheduler<E> {
         request: EngineRequest,
         conversation_len: usize,
     ) -> Result<Submission, EngineError> {
-        self.submit_inner(request, None, Some(conversation_len))
+        self.submit_inner(request, None, None, Some(conversation_len))
+    }
+
+    fn submit_with_boundaries(
+        &self,
+        request: EngineRequest,
+        system_len: Option<usize>,
+        conversation_len: Option<usize>,
+    ) -> Result<Submission, EngineError> {
+        self.submit_inner(request, None, system_len, conversation_len)
     }
 
     /// D3: an image request is queued like a text one, carrying its processed images; the tower
@@ -4979,7 +5013,7 @@ impl<E: StepExecutor> Engine for Scheduler<E> {
                 message: saber_serve::engine::TEXT_ONLY_REFUSAL.to_owned(),
             });
         }
-        self.submit_inner(request, Some(images), None)
+        self.submit_inner(request, Some(images), None, None)
     }
 
     fn abort(&self, id: RequestId) {
@@ -5000,6 +5034,7 @@ impl<E: StepExecutor> Scheduler<E> {
         &self,
         request: EngineRequest,
         images: Option<saber_serve::engine::ImageBatch>,
+        system_len: Option<usize>,
         conversation_len: Option<usize>,
     ) -> Result<Submission, EngineError> {
         let prompt_len = request.prompt_token_ids.len();
@@ -5129,6 +5164,7 @@ impl<E: StepExecutor> Scheduler<E> {
             params,
             prompt: request.prompt_token_ids,
             prompt_len,
+            system_len,
             conversation_len,
             max_tokens,
             n,

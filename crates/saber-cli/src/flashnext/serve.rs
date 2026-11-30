@@ -848,8 +848,21 @@ pub fn seq_step_k(
 /// A step's result for one sequence.
 #[must_use]
 pub fn seq_step(seq: SeqId, tok: Option<TokenId>, lp: Option<SampledLogprobs>) -> SeqStep {
+    seq_step_cached(seq, tok, lp, None)
+}
+
+/// A step's result for one sequence, carrying an optional executor-reported prefix cache hit count.
+#[must_use]
+pub fn seq_step_cached(
+    seq: SeqId,
+    tok: Option<TokenId>,
+    lp: Option<SampledLogprobs>,
+    cached_tokens: Option<u32>,
+) -> SeqStep {
     match tok {
-        Some(t) => SeqStep::single(seq, t).with_logprobs(lp.map(|x| vec![x])),
+        Some(t) => SeqStep::single(seq, t)
+            .with_logprobs(lp.map(|x| vec![x]))
+            .with_cached_tokens(cached_tokens),
         None => SeqStep {
             seq_id: seq,
             tokens: Vec::new(),
@@ -857,7 +870,7 @@ pub fn seq_step(seq: SeqId, tok: Option<TokenId>, lp: Option<SampledLogprobs>) -
             accepted_tokens: 0,
             logprobs: None,
             prompt_logprobs: None,
-            cached_tokens: None,
+            cached_tokens,
         },
     }
 }
@@ -1055,5 +1068,13 @@ mod tests {
         s.params.top_k = 20;
         let (_, _, rq) = row_req(&s);
         assert!((rq.temp - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn seq_step_cached_carries_hit_count_on_first_token() {
+        let step = seq_step_cached(SeqId(1), Some(42), None, Some(1536));
+        assert_eq!(step.tokens, vec![42]);
+        assert_eq!(step.cached_tokens, Some(1536));
+        assert_eq!(seq_step(SeqId(1), Some(42), None).cached_tokens, None);
     }
 }

@@ -952,7 +952,39 @@ pub(crate) fn render_chat_ids(
     req: &ChatCompletionRequest,
     kwargs: &Map<String, Value>,
 ) -> Result<Vec<TokenId>, ApiError> {
-    render_chat_ids_with_conversation(state, messages, req, kwargs, false).map(|(ids, _)| ids)
+    render_chat_ids_with_conversation(state, messages, req, kwargs, false).map(|(ids, _, _)| ids)
+}
+
+/// Detect the token length of a leading ChatML system message (`<|im_start|>system\n...<|im_end|>\n`)
+/// inside `prompt_ids` without re-tokenizing the system text. Returns `None` if the prompt does not
+/// start with a system block followed by another `<|im_start|>` turn.
+fn detect_leading_system_len(
+    codec: &dyn crate::detok::TextCodec,
+    prompt: &str,
+    prompt_ids: &[TokenId],
+) -> Option<usize> {
+    const SYS_OPEN: &str = "<|im_start|>system\n";
+    const SYS_CLOSE: &str = "<|im_end|>\n<|im_start|>";
+    const IM_START: &str = "<|im_start|>";
+    if !prompt.starts_with(SYS_OPEN) || !prompt.contains(SYS_CLOSE) {
+        return None;
+    }
+    let open_ids = codec.encode(SYS_OPEN).ok()?;
+    let close_ids = codec.encode(SYS_CLOSE).ok()?;
+    let im_start_ids = codec.encode(IM_START).ok()?;
+    if open_ids.is_empty()
+        || close_ids.len() <= im_start_ids.len()
+        || !close_ids.ends_with(&im_start_ids)
+        || !prompt_ids.starts_with(&open_ids)
+    {
+        return None;
+    }
+    let tail = &prompt_ids[open_ids.len()..];
+    let rel = tail
+        .windows(close_ids.len())
+        .position(|w| w == close_ids.as_slice())?;
+    let sys_len = open_ids.len() + rel + close_ids.len() - im_start_ids.len();
+    (sys_len > open_ids.len() && sys_len < prompt_ids.len()).then_some(sys_len)
 }
 
 fn render_chat_ids_unguarded(
@@ -961,7 +993,7 @@ fn render_chat_ids_unguarded(
     req: &ChatCompletionRequest,
     kwargs: &Map<String, Value>,
     want_conversation_len: bool,
-) -> Result<(Vec<TokenId>, Option<usize>), ApiError> {
+) -> Result<(Vec<TokenId>, Option<usize>, Option<usize>), ApiError> {
     // FN25/FN27: the tool-call `arguments` law. `Verbatim` renders the messages as sent; the 27B's
     // plane (`ObjectsStrict`) renders prod 0.27.1's post-processed conversation, the Flash-Next
     // plane (`Objects`) the reference 0.29's; a request with no assistant `tool_calls` list is the same
@@ -1016,7 +1048,10 @@ fn render_chat_ids_unguarded(
     } else {
         None
     };
-    Ok((prompt_ids, conversation_len))
+    let system_len = want_conversation_len
+        .then(|| detect_leading_system_len(state.codec.as_ref(), &prompt, &prompt_ids))
+        .flatten();
+    Ok((prompt_ids, system_len, conversation_len))
 }
 
 fn render_chat_ids_with_conversation(
@@ -1025,7 +1060,7 @@ fn render_chat_ids_with_conversation(
     req: &ChatCompletionRequest,
     kwargs: &Map<String, Value>,
     want_conversation_len: bool,
-) -> Result<(Vec<TokenId>, Option<usize>), ApiError> {
+) -> Result<(Vec<TokenId>, Option<usize>, Option<usize>), ApiError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         render_chat_ids_unguarded(state, messages, req, kwargs, want_conversation_len)
     }))
@@ -1095,7 +1130,7 @@ async fn chat_completions(
         }
     };
     let messages = extracted.as_ref().map_or(&req.messages, |e| &e.messages);
-    let (mut prompt_ids, conversation_len) =
+    let (mut prompt_ids, system_len, conversation_len) =
         render_chat_ids_with_conversation(&state, messages, &req, &kwargs, images.is_none())?;
     if let Some((_, tokens)) = &images {
         // The reference server's prompt update: each `<|image_pad|>` becomes the image's token run.
@@ -1115,11 +1150,11 @@ async fn chat_completions(
     };
     let image_count = images.as_ref().map_or(0, |(b, _)| b.grids.len() as u32);
     let submission = match images {
-        None => match conversation_len {
-            Some(len) => state
+        None => match (system_len, conversation_len) {
+            (None, None) => state.engine.submit(engine_request)?,
+            (sys, conv) => state
                 .engine
-                .submit_with_conversation_len(engine_request, len)?,
-            None => state.engine.submit(engine_request)?,
+                .submit_with_boundaries(engine_request, sys, conv)?,
         },
         Some((batch, _)) => {
             let (count, patches) = (batch.grids.len() as u64, batch.patches());
@@ -2203,4 +2238,27 @@ fn completion_stream(
         _guard: guard,
     };
     Sse::new(stream).into_response()
+}
+
+#[cfg(test)]
+mod system_boundary_tests {
+    use super::*;
+    use crate::detok::{ByteCodec, TextCodec};
+
+    #[test]
+    fn detects_leading_system_block_and_ignores_prompts_without_one() {
+        let codec = ByteCodec;
+        let sys = "<|im_start|>system\nYou are helpful.<|im_end|>\n";
+        let rest = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+        let prompt = format!("{sys}{rest}");
+        let ids = codec.encode(&prompt).unwrap();
+        assert_eq!(
+            detect_leading_system_len(&codec, &prompt, &ids),
+            Some(sys.len())
+        );
+
+        let no_sys = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+        let no_sys_ids = codec.encode(no_sys).unwrap();
+        assert_eq!(detect_leading_system_len(&codec, no_sys, &no_sys_ids), None);
+    }
 }
