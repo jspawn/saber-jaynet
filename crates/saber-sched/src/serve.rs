@@ -609,28 +609,20 @@ pub fn stop_with_deadline<T: Send + 'static>(
     steps: StepLoopHandle,
     deadline: std::time::Duration,
 ) -> Result<u64, StopTimeout> {
-    // The loop first: it holds an `Arc` of the scheduler, and it is the one thing guaranteed to
-    // stop, because its own check is a flag it reads between steps.
-    let ran = steps.stop();
-    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-    // Detached on purpose: if it never finishes, joining it here would be the very hang this
-    // function exists to bound.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<u64>(1);
+    // Detached on purpose: if `steps.stop()` (blocked inside a wedged `execute()`) or `drop(owned)`
+    // never finishes, joining it here would be the very hang this function exists to bound.
     std::thread::Builder::new()
         .name("saber-teardown".to_owned())
         .spawn(move || {
+            let ran = steps.stop();
             drop(owned);
-            let _ = tx.send(());
+            let _ = tx.send(ran);
         })
-        .map_err(|_| StopTimeout {
-            deadline,
-            steps: ran,
-        })?;
+        .map_err(|_| StopTimeout { deadline, steps: 0 })?;
     match rx.recv_timeout(deadline) {
-        Ok(()) => Ok(ran),
-        Err(_) => Err(StopTimeout {
-            deadline,
-            steps: ran,
-        }),
+        Ok(ran) => Ok(ran),
+        Err(_) => Err(StopTimeout { deadline, steps: 0 }),
     }
 }
 

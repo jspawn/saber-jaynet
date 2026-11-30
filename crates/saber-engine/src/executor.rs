@@ -2344,6 +2344,10 @@ impl<R: ForwardRunner> StepExecutor for RealExecutor<R> {
         }
     }
 
+    fn is_admitted(&self, seq: SeqId) -> bool {
+        self.live.contains_key(&seq)
+    }
+
     fn release(&mut self, seq: SeqId) {
         // P27-3: an owed prompt store is collected before anything else reaches the runner.
         self.settle_deferred();

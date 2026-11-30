@@ -9613,9 +9613,16 @@ fn run(
                                         base + per
                                     );
                                 }
-                                drafter
+                                let clear_res = drafter
                                     .as_ref()
-                                    .map_or(Ok(()), |d| d.clear_pages(hip, &stream, base, per))
+                                    .map_or(Ok(()), |d| d.clear_pages(hip, &stream, base, per));
+                                if clear_res.is_err() {
+                                    t.release(seq);
+                                    if let Some(sess) = sessions.remove(&seq) {
+                                        free_slots.push(sess.slot);
+                                    }
+                                }
+                                clear_res
                             }
                             Err(e) => {
                                 // The target's half is already in. Undo it, or the next admission
@@ -9861,6 +9868,7 @@ fn run(
             } => {
                 // C5: THE CHUNK'S OWN TABLE. Every sample from here to the reply is a prefill
                 // one, and `Step` brackets the whole chunk as the engine thread runs it.
+                let before_serial = link.as_ref().map(|l| l.serial());
                 let kind = host_trace.scope(StepKind::Prefill);
                 let t_step = host_trace.start();
                 let r = prefill_step(
@@ -9921,7 +9929,24 @@ fn run(
                     plan_rows: out.rows.rows,
                     live: chunk.len() as u32,
                 });
+                let desync = match (&r, before_serial, link.as_ref().map(|l| l.serial())) {
+                    (Err(e), Some(before), Some(after))
+                        if after != before || matches!(e, ForwardError::Peer(_)) =>
+                    {
+                        Some(e.to_string())
+                    }
+                    _ => None,
+                };
                 let _ = reply.send(r);
+                if let Some(why) = desync {
+                    if !saber_serve::fatal::stopping() {
+                        saber_serve::fatal::set(
+                            0,
+                            format!("TP2 leader desync after prefill error: {why}"),
+                        );
+                    }
+                    break;
+                }
             }
             Req::DraftPageClear { on, reply } => {
                 clear_draft_pages = on;
@@ -10598,6 +10623,7 @@ fn run(
                 probe_rows,
                 reply,
             } => {
+                let before_serial = link.as_ref().map(|l| l.serial());
                 let r = decode_step(
                     hip,
                     &ctx,
@@ -10637,7 +10663,24 @@ fn run(
                 if r.is_ok() {
                     last_head = LastHead::Decode(band.unwrap_or(batch * width.max(1)));
                 }
+                let desync = match (&r, before_serial, link.as_ref().map(|l| l.serial())) {
+                    (Err(e), Some(before), Some(after))
+                        if after != before || matches!(e, ForwardError::Peer(_)) =>
+                    {
+                        Some(e.to_string())
+                    }
+                    _ => None,
+                };
                 let _ = reply.send(r);
+                if let Some(why) = desync {
+                    if !saber_serve::fatal::stopping() {
+                        saber_serve::fatal::set(
+                            0,
+                            format!("TP2 leader desync after decode error: {why}"),
+                        );
+                    }
+                    break;
+                }
             }
             Req::AuxTap {
                 slots,
@@ -10745,6 +10788,7 @@ fn run(
                     }),
                     _ => None,
                 };
+                let before_serial = link.as_ref().map(|l| l.serial());
                 let r = collect_proposal(
                     hip,
                     &ctx,
@@ -10763,7 +10807,24 @@ fn run(
                 if r.is_ok() {
                     fork_tail = tail;
                 }
+                let desync = match (&r, before_serial, link.as_ref().map(|l| l.serial())) {
+                    (Err(e), Some(before), Some(after))
+                        if after != before || matches!(e, ForwardError::Peer(_)) =>
+                    {
+                        Some(e.to_string())
+                    }
+                    _ => None,
+                };
                 let _ = reply.send(r);
+                if let Some(why) = desync {
+                    if !saber_serve::fatal::stopping() {
+                        saber_serve::fatal::set(
+                            0,
+                            format!("TP2 leader desync after proposal error: {why}"),
+                        );
+                    }
+                    break;
+                }
             }
             Req::ProposeFork {
                 leader,
@@ -16696,15 +16757,6 @@ fn leader_prefix(
                     replay.poison == PrefixReplayPoison::Leader,
                 )?;
             }
-            let img = prefix_image_save(
-                hip,
-                stream,
-                state_bufs,
-                session.slot,
-                session.committed,
-                draft,
-            )?;
-            let bytes = img.bytes();
             if let Some(l) = link {
                 l.lead(
                     Command::Prefix {
@@ -16719,6 +16771,15 @@ fn leader_prefix(
                     &[],
                 )?;
             }
+            let img = prefix_image_save(
+                hip,
+                stream,
+                state_bufs,
+                session.slot,
+                session.committed,
+                draft,
+            )?;
+            let bytes = img.bytes();
             store.insert(entry, img);
             Ok((bytes, false))
         }
@@ -16740,7 +16801,6 @@ fn leader_prefix(
             let img = store.get(&entry).ok_or_else(|| {
                 ForwardError::Device(format!("prefix cache: no snapshot for entry {entry}"))
             })?;
-            prefix_image_load(hip, stream, state_bufs, session.slot, img, draft)?;
             if let Some(l) = link {
                 l.lead(
                     Command::Prefix {
@@ -16755,6 +16815,7 @@ fn leader_prefix(
                     &[],
                 )?;
             }
+            prefix_image_load(hip, stream, state_bufs, session.slot, img, draft)?;
             if let Some(s) = sessions.get_mut(&seq) {
                 s.done = tokens;
                 s.committed = 1;
@@ -19885,7 +19946,7 @@ fn prefill_step(
         }
     } else {
         let t = trace.start();
-        hip.sync_stream(stream).map_err(device_err("sync"))?;
+        wait_bounded_local(hip, stream, "a body-only prefill chunk")?;
         trace.stop(HostPhase::Wait, t);
     }
 

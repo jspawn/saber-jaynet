@@ -10200,7 +10200,7 @@ pub fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     // WHICH BRANCH DECIDED THE TOKENS, WHICH ROUTE THE PROPOSAL TOOK and WHETHER ANYTHING WAS EVER
     // PARKED are all in it: a serve that sampled every row and one that fell back to the argmax on
     // all of them print the same everything else (`CLAUDE.md` rule 5).
-    {
+    if saber_serve::fatal::get().is_none() {
         let sc = scheduler.counters();
         let ac = scheduler.admission_counters();
         let (ec, dc) = scheduler.with_executor(|e| {
@@ -10683,6 +10683,24 @@ impl Worker {
         // FN73: rank 1's stderr comes through the leader (forwarded line by line), so its own
         // `saber: FATAL rank 1:` line is the reason of the leader's fatal
         cmd.stderr(std::process::Stdio::piped());
+        // If rank 0 exits abruptly (e.g., fatal watchdog `_exit(86)` or SIGKILL), make the kernel
+        // terminate rank 1 immediately so GPU 1 is never orphaned.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = unsafe { libc::getpid() };
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning rank 1 ({})", exe.display()))?;

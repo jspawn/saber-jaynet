@@ -2598,6 +2598,23 @@ impl Core {
                 self.counters.forks_pending += 1;
             } else {
                 exec.admit(&seq_admitted);
+                if !exec.is_admitted(seq_id) {
+                    tracing::error!(
+                        request = %w.request_id,
+                        seq = %seq_id,
+                        "executor admission failed; refusing request without evicting prefix cache"
+                    );
+                    exec.release(seq_id);
+                    self.arenas.free(kv, gdn);
+                    emit_error(
+                        &w.events,
+                        w.request_id,
+                        0,
+                        0,
+                        "engine could not admit sequence",
+                    );
+                    return Ok(());
+                }
             }
             // FN52: the adopted prefix's state, into this sequence's own slots.
             if let Some(hit) = prefix.adopt.as_ref() {

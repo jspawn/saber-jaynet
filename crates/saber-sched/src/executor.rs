@@ -589,6 +589,13 @@ pub trait StepExecutor: Send + fmt::Debug + 'static {
     /// initialised from the prompt. Called once, before the sequence's first step.
     fn admit(&mut self, _seq: &AdmittedSeq) {}
 
+    /// Whether [`admit`](Self::admit) succeeded for `seq`. Executors that swallow admission errors
+    /// override this so the scheduler can fail the request without treating a missing sequence as
+    /// prefix-cache snapshot corruption.
+    fn is_admitted(&self, _seq: SeqId) -> bool {
+        true
+    }
+
     /// D3: whether this executor has a vision tower resident. `false` (the default) makes the
     /// scheduler refuse an image request by name at submit.
     fn serves_images(&self) -> bool {
