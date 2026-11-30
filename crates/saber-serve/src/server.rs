@@ -508,8 +508,11 @@ impl ChoiceRunner {
         skip_special_tokens: bool,
         shape: LogprobShape,
     ) -> Self {
-        let mut stop_token_ids: HashSet<TokenId> =
-            state.engine.model().eos_token_ids.iter().copied().collect();
+        let mut stop_token_ids: HashSet<TokenId> = if params.ignore_eos {
+            HashSet::new()
+        } else {
+            state.engine.model().eos_token_ids.iter().copied().collect()
+        };
         stop_token_ids.extend(params.stop_token_ids.iter().copied());
         let user_stop_token_ids: HashSet<TokenId> = params.stop_token_ids.iter().copied().collect();
         Self {
@@ -606,11 +609,6 @@ impl ChoiceRunner {
             self.budget_overruns += 1;
             finished = Some(FinishReason::Length);
         }
-        let logprobs = self.take_logprobs(event_logprobs, tokens.len());
-        self.completion_tokens += tokens.len() as u64;
-        if finished.is_none() && self.completion_tokens as usize >= self.max_tokens {
-            finished = Some(FinishReason::Length);
-        }
 
         // A STOP TOKEN ENDS THE REQUEST. It had only ever been filtered out of the text, which is
         // half a stop rule: the token vanished from the reply and generation carried on to
@@ -628,21 +626,23 @@ impl ChoiceRunner {
             Some(at) => tokens[..=at].to_vec(),
             None => tokens.clone(),
         };
+        let logprobs = self.take_logprobs(event_logprobs, emitted.len());
+        self.completion_tokens += emitted.len() as u64;
         self.token_ids.extend_from_slice(&emitted);
         if let Some(at) = stop_at {
             // `include_stop_str_in_output` is about the stop STRING; a stop token is a control
             // token and prod never shows it, so the text stops before it either way. What the
             // client is owed is the reason.
             tokens.truncate(at + usize::from(self.include_stop_str));
-            if finished.is_none() {
-                finished = Some(FinishReason::Stop);
-            }
+            finished = Some(FinishReason::Stop);
             // Null for the model's own end-of-turn, the id for a stop the caller asked for.
             if let Some(id) = tokens.get(at).copied().or(stop_id) {
                 if self.user_stop_token_ids.contains(&id) && self.stop_reason.is_none() {
                     self.stop_reason = Some(id.to_string());
                 }
             }
+        } else if finished.is_none() && self.completion_tokens as usize >= self.max_tokens {
+            finished = Some(FinishReason::Length);
         }
         let visible: Vec<TokenId> = tokens
             .iter()
@@ -746,41 +746,40 @@ impl ChoiceRunner {
             return delta;
         }
         let longest = self.stop.iter().map(String::len).max().unwrap_or(0);
-        let combined = format!("{}{}", self.text, delta);
+        let old_len = self.text.len();
+        self.text.push_str(&delta);
         // Start far enough back to catch a stop string split across two steps, and
         // walk to a character boundary: slicing mid-character would silently find
         // nothing rather than fail.
-        let mut search_from = self.text.len().saturating_sub(longest.saturating_sub(1));
-        while search_from > 0 && !combined.is_char_boundary(search_from) {
+        let mut search_from = old_len.saturating_sub(longest.saturating_sub(1));
+        while search_from > 0 && !self.text.is_char_boundary(search_from) {
             search_from -= 1;
         }
-        let mut hit: Option<(usize, &str)> = None;
-        for stop in &self.stop {
-            if let Some(pos) = combined
+        let mut hit: Option<(usize, usize)> = None;
+        for (i, stop) in self.stop.iter().enumerate() {
+            if let Some(pos) = self
+                .text
                 .get(search_from..)
                 .and_then(|tail| tail.find(stop.as_str()))
             {
                 let pos = search_from + pos;
                 if hit.is_none_or(|(best, _)| pos < best) {
-                    hit = Some((pos, stop.as_str()));
+                    hit = Some((pos, i));
                 }
             }
         }
         match hit {
-            None => {
-                self.text = combined;
-                delta
-            }
-            Some((pos, stop)) => {
+            None => delta,
+            Some((pos, idx)) => {
+                let stop = self.stop[idx].clone();
                 let end = if self.include_stop_str {
                     pos + stop.len()
                 } else {
                     pos
                 };
-                let truncated = combined[..end].to_owned();
-                let emitted = truncated[self.text.len().min(truncated.len())..].to_owned();
-                self.stop_reason = Some(stop.to_owned());
-                self.text = truncated;
+                self.text.truncate(end);
+                let emitted = self.text[old_len.min(self.text.len())..].to_owned();
+                self.stop_reason = Some(stop);
                 *finished = Some(FinishReason::Stop);
                 emitted
             }
@@ -953,18 +952,7 @@ pub(crate) fn render_chat_ids(
     req: &ChatCompletionRequest,
     kwargs: &Map<String, Value>,
 ) -> Result<Vec<TokenId>, ApiError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        render_chat_ids_unguarded(state, messages, req, kwargs)
-    }))
-    .unwrap_or_else(|p| {
-        Err(ApiError::bad_request(
-            format!(
-                "chat template: render failed: {}",
-                saber_model::template::panic_text(&*p)
-            ),
-            None,
-        ))
-    })
+    render_chat_ids_with_conversation(state, messages, req, kwargs, false).map(|(ids, _)| ids)
 }
 
 fn render_chat_ids_unguarded(
@@ -972,7 +960,8 @@ fn render_chat_ids_unguarded(
     messages: &[Value],
     req: &ChatCompletionRequest,
     kwargs: &Map<String, Value>,
-) -> Result<Vec<TokenId>, ApiError> {
+    want_conversation_len: bool,
+) -> Result<(Vec<TokenId>, Option<usize>), ApiError> {
     // FN25/FN27: the tool-call `arguments` law. `Verbatim` renders the messages as sent; the 27B's
     // plane (`ObjectsStrict`) renders prod 0.27.1's post-processed conversation, the Flash-Next
     // plane (`Objects`) the reference 0.29's; a request with no assistant `tool_calls` list is the same
@@ -997,13 +986,58 @@ fn render_chat_ids_unguarded(
         }
     };
     let messages = rebuilt.as_ref().map_or(messages, Vec::as_slice);
-    let prompt = state.renderer.render(
-        messages,
-        req.tools.as_deref(),
-        req.add_generation_prompt.unwrap_or(true),
-        kwargs,
-    )?;
-    state.codec.encode(&prompt)
+    let add_gen = req
+        .add_generation_prompt
+        .or_else(|| kwargs.get("add_generation_prompt").and_then(Value::as_bool))
+        .unwrap_or(true);
+    let prompt = state
+        .renderer
+        .render(messages, req.tools.as_deref(), add_gen, kwargs)?;
+    let prompt_ids = state.codec.encode(&prompt)?;
+    let conversation_len = if want_conversation_len && add_gen {
+        let conv = state
+            .renderer
+            .render(messages, req.tools.as_deref(), false, kwargs)?;
+        if conv.len() < prompt.len()
+            && prompt.starts_with(&conv)
+            && prompt[conv.len()..].starts_with("<|")
+        {
+            // Fast path: generation suffix begins with a special-token delimiter (`<|...`),
+            // which cannot BPE-merge across the boundary. Encode only the tiny suffix (~13 tokens)
+            // instead of re-tokenizing a 128K-256K prompt.
+            let suffix_ids = state.codec.encode(&prompt[conv.len()..])?;
+            (suffix_ids.len() < prompt_ids.len() && prompt_ids.ends_with(&suffix_ids))
+                .then_some(prompt_ids.len() - suffix_ids.len())
+        } else {
+            let conversation_ids = state.codec.encode(&conv)?;
+            (conversation_ids.len() < prompt_ids.len() && prompt_ids.starts_with(&conversation_ids))
+                .then_some(conversation_ids.len())
+        }
+    } else {
+        None
+    };
+    Ok((prompt_ids, conversation_len))
+}
+
+fn render_chat_ids_with_conversation(
+    state: &ServerState,
+    messages: &[Value],
+    req: &ChatCompletionRequest,
+    kwargs: &Map<String, Value>,
+    want_conversation_len: bool,
+) -> Result<(Vec<TokenId>, Option<usize>), ApiError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        render_chat_ids_unguarded(state, messages, req, kwargs, want_conversation_len)
+    }))
+    .unwrap_or_else(|p| {
+        Err(ApiError::bad_request(
+            format!(
+                "chat template: render failed: {}",
+                saber_model::template::panic_text(&*p)
+            ),
+            None,
+        ))
+    })
 }
 
 async fn chat_completions(
@@ -1061,21 +1095,13 @@ async fn chat_completions(
         }
     };
     let messages = extracted.as_ref().map_or(&req.messages, |e| &e.messages);
-    let mut prompt_ids = render_chat_ids(&state, messages, &req, &kwargs)?;
+    let (mut prompt_ids, conversation_len) =
+        render_chat_ids_with_conversation(&state, messages, &req, &kwargs, images.is_none())?;
     if let Some((_, tokens)) = &images {
         // The reference server's prompt update: each `<|image_pad|>` becomes the image's token run.
         prompt_ids = saber_vision_input::expand_image_pads(&prompt_ids, tokens)
             .map_err(|e| refuse(e.into()))?;
     }
-    let conversation_len = if images.is_none() && req.add_generation_prompt.unwrap_or(true) {
-        let mut conversation_req = req.clone();
-        conversation_req.add_generation_prompt = Some(false);
-        let conversation_ids = render_chat_ids(&state, messages, &conversation_req, &kwargs)?;
-        (conversation_ids.len() < prompt_ids.len() && prompt_ids.starts_with(&conversation_ids))
-            .then_some(conversation_ids.len())
-    } else {
-        None
-    };
     let params = sampling_from_chat(&req, &state)?;
     params.check_context(prompt_ids.len(), state.limits)?;
 
@@ -1211,6 +1237,7 @@ async fn chat_blocking(
     let (_guard, done) = blocking_guard(&state, submission.id);
     let mut events = submission.events;
     let mut live = n;
+    let mut engine_live = n;
     while live > 0 {
         let Some(event) = events.next().await else {
             break;
@@ -1224,14 +1251,23 @@ async fn chat_blocking(
             );
             continue;
         }
-        track.on_event(event.new_tokens.len(), event.cached_tokens);
+        if event.finished.is_some() {
+            engine_live = engine_live.saturating_sub(1);
+        }
+        if runners[index].finished.is_some() {
+            continue;
+        }
         let step = runners[index].on_step(&event);
+        track.on_event(step.ids.len(), event.cached_tokens);
         logprob_entries[index].extend(step.logprobs);
         if step.finished.is_some() {
             live -= 1;
         }
     }
 
+    if engine_live > 0 {
+        state.engine.abort(submission.id);
+    }
     done.store(true, Ordering::Release); // finished: the guard's drop is ordinary teardown
 
     // THE ENGINE ENDED A CHOICE WITH A REASON (ws-k18), or aborted before producing anything:
@@ -1264,10 +1300,10 @@ async fn chat_blocking(
             Some(mut parser) => parser.parse(&runner.text),
             None => (None, Some(runner.text.clone()), Vec::new()),
         };
-        let finish_reason = if tool_calls.is_empty() {
-            finish
-        } else {
+        let finish_reason = if !tool_calls.is_empty() && finish == FinishReason::Stop {
             FinishReason::ToolCalls
+        } else {
+            finish
         };
         state.metrics.record_finish(finish_reason);
         first_finish.get_or_insert(finish_reason);
@@ -1399,8 +1435,13 @@ fn chat_stream(
         // `choices[i]`; an out-of-range one is the engine breaking its contract, and is
         // dropped loudly rather than written into someone else's choice.
         let mut events = submission.events;
+        let mut live = n;
+        let mut engine_live = n;
 
-        while let Some(event) = events.next().await {
+        while live > 0 {
+            let Some(event) = events.next().await else {
+                break;
+            };
             let index = event.choice_index as usize;
             if index >= n {
                 tracing::error!(
@@ -1410,8 +1451,14 @@ fn chat_stream(
                 );
                 continue;
             }
-            track.on_event(event.new_tokens.len(), event.cached_tokens);
+            if event.finished.is_some() {
+                engine_live = engine_live.saturating_sub(1);
+            }
+            if runners[index].finished.is_some() {
+                continue;
+            }
             let step = runners[index].on_step(&event);
+            track.on_event(step.ids.len(), event.cached_tokens);
             let delta = match parsers[index].as_mut() {
                 Some(parser) => parser
                     .parse_delta(&step.text, step.finished.is_some())
@@ -1426,7 +1473,8 @@ fn chat_stream(
                 },
             };
             let finish_reason = step.finished.map(|reason| {
-                let reason = if saw_tool_call[index] {
+                live = live.saturating_sub(1);
+                let reason = if saw_tool_call[index] && reason == FinishReason::Stop {
                     FinishReason::ToolCalls
                 } else {
                     reason
@@ -1462,7 +1510,7 @@ fn chat_stream(
                 prompt_token_ids: None,
             };
             if send_chunk(&tx, &chunk).await.is_err() {
-                abort_all(&state, &request_ids);
+                abort_on_write_failure(&state, &request_ids, &generator_once);
                 return;
             }
             // AND THE ENGINE'S REASON, when it ended the choice with one (ws-k18): prod's stream
@@ -1477,11 +1525,14 @@ fn chat_stream(
                 };
                 if let Ok(json) = serde_json::to_string(&body) {
                     if tx.send(Event::default().data(json)).await.is_err() {
-                        abort_all(&state, &request_ids);
+                        abort_on_write_failure(&state, &request_ids, &generator_once);
                         return;
                     }
                 }
             }
+        }
+        if engine_live > 0 {
+            abort_all(&state, &request_ids);
         }
 
         // The engine contract says exactly one event carries `finished`. If a stream
@@ -1547,10 +1598,11 @@ fn chat_stream(
                 return;
             }
         }
-        let _ = tx.send(Event::default().data("[DONE]")).await;
-        // Everything this request had to say has been said: the body's drop from here on is the
-        // ordinary teardown, not a disconnect.
+        // Everything this request had to say has been said: disarm the disconnect guard before
+        // sending `[DONE]` so a client closing immediately after reading `[DONE]` is not treated
+        // as an abort.
         done.store(true, Ordering::Release);
+        let _ = tx.send(Event::default().data("[DONE]")).await;
     });
 
     let stream = GuardedStream {
@@ -1790,6 +1842,7 @@ async fn completions(
     let (_guard, done) = blocking_guard(&state, submission.id);
     let mut events = submission.events;
     let mut live = n;
+    let mut engine_live = n;
     while live > 0 {
         let Some(event) = events.next().await else {
             break;
@@ -1803,10 +1856,16 @@ async fn completions(
             );
             continue;
         }
-        track.on_event(event.new_tokens.len(), event.cached_tokens);
+        if event.finished.is_some() {
+            engine_live = engine_live.saturating_sub(1);
+        }
+        if runners[index].finished.is_some() {
+            continue;
+        }
         let runner = &mut runners[index];
         let logprobs = &mut all_logprobs[index];
         let step = runner.on_step(&event);
+        track.on_event(step.ids.len(), event.cached_tokens);
         for entry in step.logprobs {
             logprobs.text_offset.push(runner.text.len());
             logprobs.token_logprobs.push(entry.logprob);
@@ -1822,12 +1881,20 @@ async fn completions(
         }
     }
 
+    if engine_live > 0 {
+        state.engine.abort(submission.id);
+    }
     done.store(true, Ordering::Release);
 
-    if let Some(error) = empty_abort_error(&runners) {
+    if let Some(error) = runners
+        .iter()
+        .find_map(|r| r.error.clone())
+        .or_else(|| empty_abort_error(&runners))
+    {
         state.metrics.record_finish(FinishReason::Abort);
         state.metrics.record_engine_error(&error);
-        track.finish(0, Some(FinishReason::Abort), 500);
+        let delivered: u64 = runners.iter().map(|r| r.completion_tokens).sum();
+        track.finish(delivered, Some(FinishReason::Abort), 500);
         return Err(ApiError::engine_ended(error));
     }
 
@@ -1957,7 +2024,12 @@ fn completion_stream(
                 system_fingerprint: fingerprint,
             };
         let mut events = submission.events;
-        while let Some(event) = events.next().await {
+        let mut live = n;
+        let mut engine_live = n;
+        while live > 0 {
+            let Some(event) = events.next().await else {
+                break;
+            };
             let index = event.choice_index as usize;
             if index >= n {
                 tracing::error!(
@@ -1967,8 +2039,14 @@ fn completion_stream(
                 );
                 continue;
             }
-            track.on_event(event.new_tokens.len(), event.cached_tokens);
+            if event.finished.is_some() {
+                engine_live = engine_live.saturating_sub(1);
+            }
+            if runners[index].finished.is_some() {
+                continue;
+            }
             let step = runners[index].on_step(&event);
+            track.on_event(step.ids.len(), event.cached_tokens);
             let mut prompt_back = None;
             let text = if opts.echo && !has_echoed[index] {
                 has_echoed[index] = true;
@@ -1985,6 +2063,9 @@ fn completion_stream(
                     has_echoed[index] = true;
                 }
                 if step.text.is_empty() && step.ids.is_empty() && produced[index] == 0 {
+                    if step.finished.is_some() {
+                        live = live.saturating_sub(1);
+                    }
                     continue; // the reference server: a chunked prefill's empty output is not a chunk
                 }
                 step.text.clone()
@@ -2013,6 +2094,7 @@ fn completion_stream(
             text_chars[index] += step.text.chars().count();
             produced[index] += step.ids.len();
             let finish_reason = step.finished.map(|reason| {
+                live = live.saturating_sub(1);
                 state.metrics.record_finish(reason);
                 first_finish.get_or_insert(reason);
                 reason.as_str().to_owned()
@@ -2038,7 +2120,7 @@ fn completion_stream(
             );
             chunk.timings = response_timings;
             if send_chunk(&tx, &chunk).await.is_err() {
-                abort_all(&state, &request_ids);
+                abort_on_write_failure(&state, &request_ids, &generator_once);
                 return;
             }
             if let Some(error) = event.error.as_ref() {
@@ -2049,11 +2131,14 @@ fn completion_stream(
                 };
                 if let Ok(json) = serde_json::to_string(&body) {
                     if tx.send(Event::default().data(json)).await.is_err() {
-                        abort_all(&state, &request_ids);
+                        abort_on_write_failure(&state, &request_ids, &generator_once);
                         return;
                     }
                 }
             }
+        }
+        if engine_live > 0 {
+            abort_all(&state, &request_ids);
         }
 
         for (index, runner) in runners.iter().enumerate() {
@@ -2109,8 +2194,8 @@ fn completion_stream(
                 return;
             }
         }
-        let _ = tx.send(Event::default().data("[DONE]")).await;
         done.store(true, Ordering::Release);
+        let _ = tx.send(Event::default().data("[DONE]")).await;
     });
 
     let stream = GuardedStream {

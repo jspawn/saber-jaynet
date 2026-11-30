@@ -2562,3 +2562,188 @@ async fn concurrent_requests_keep_their_own_token_counts_and_timings() {
         );
     }
 }
+
+#[tokio::test]
+async fn forced_and_required_tool_choice_keep_parsed_tool_calls() {
+    let reply = "<tool_call>\n<function=get_weather>\n<parameter=city>\nBerlin\n</parameter>\n</function>\n</tool_call>";
+    let tools = json!([{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+        }
+    }]);
+    for choice in [
+        json!("required"),
+        json!({"type": "function", "function": {"name": "get_weather"}}),
+    ] {
+        // Non-streaming
+        let (base, _) = spawn_with(
+            vec![MockScript::in_steps_of(
+                bytes_of(reply),
+                8,
+                FinishReason::Stop,
+            )],
+            Duration::from_millis(1),
+        )
+        .await;
+        let resp: Value = reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&chat_body(json!({
+                "tools": tools,
+                "tool_choice": choice,
+                "chat_template_kwargs": {"enable_thinking": false}
+            })))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp["choices"][0]["finish_reason"],
+            json!("tool_calls"),
+            "{resp}"
+        );
+        let calls = resp["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("parsed tool_calls");
+        assert_eq!(calls.len(), 1, "{resp}");
+        assert_eq!(calls[0]["function"]["name"], json!("get_weather"));
+
+        // Streaming
+        let (base, _) = spawn_with(
+            vec![MockScript::in_steps_of(
+                bytes_of(reply),
+                8,
+                FinishReason::Stop,
+            )],
+            Duration::from_millis(1),
+        )
+        .await;
+        let body = reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&chat_body(json!({
+                "stream": true,
+                "tools": tools,
+                "tool_choice": choice,
+                "chat_template_kwargs": {"enable_thinking": false}
+            })))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let chunks: Vec<Value> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|d| *d != "[DONE]")
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect();
+        let saw_name = chunks.iter().any(|c| {
+            c["choices"][0]["delta"]["tool_calls"]
+                .as_array()
+                .is_some_and(|a| {
+                    a.iter()
+                        .any(|tc| tc["function"]["name"] == json!("get_weather"))
+                })
+        });
+        assert!(
+            saw_name,
+            "streamed tool_calls missing for {choice}: {chunks:?}"
+        );
+        assert_eq!(
+            chunks.last().unwrap()["choices"][0]["finish_reason"],
+            json!("tool_calls")
+        );
+    }
+}
+
+#[tokio::test]
+async fn stop_string_aborts_engine_and_stops_streaming_immediately() {
+    let long_tail = format!("hello STOP{}", " extra".repeat(40));
+    for stream in [false, true] {
+        let (base, engine) = spawn_with(
+            vec![MockScript::in_steps_of(
+                bytes_of(&long_tail),
+                2,
+                FinishReason::Length,
+            )],
+            Duration::from_millis(2),
+        )
+        .await;
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&chat_body(json!({
+                "stream": stream,
+                "stop": ["STOP"],
+                "max_tokens": 500,
+                "chat_template_kwargs": {"enable_thinking": false}
+            })))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let text = resp.text().await.unwrap();
+        if stream {
+            let chunks: Vec<Value> = text
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter(|d| *d != "[DONE]")
+                .map(|d| serde_json::from_str(d).unwrap())
+                .collect();
+            let finish_chunks: Vec<_> = chunks
+                .iter()
+                .filter(|c| c["choices"][0]["finish_reason"].is_string())
+                .collect();
+            assert_eq!(finish_chunks.len(), 1, "{chunks:?}");
+            assert_eq!(
+                finish_chunks[0]["choices"][0]["finish_reason"],
+                json!("stop")
+            );
+            // No post-stop empty chunks emitted after the terminal chunk.
+            assert_eq!(
+                chunks.last().unwrap()["choices"][0]["finish_reason"],
+                json!("stop")
+            );
+        } else {
+            let body: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(body["choices"][0]["message"]["content"], json!("hello "));
+            assert_eq!(body["choices"][0]["finish_reason"], json!("stop"));
+        }
+        assert_eq!(
+            engine.aborted().len(),
+            1,
+            "stream={stream}: engine must be aborted on early stop-string termination"
+        );
+    }
+}
+
+#[tokio::test]
+async fn multi_token_step_hitting_eos_counts_only_up_to_eos() {
+    let mut step = bytes_of("ok");
+    step.push(255); // EOS
+    step.extend_from_slice(&bytes_of("EXTRA"));
+    let step_len = step.len();
+    let (base, _) = spawn_with(
+        vec![MockScript::in_steps_of(step, step_len, FinishReason::Stop)],
+        Duration::from_millis(1),
+    )
+    .await;
+    let body: Value = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&chat_body(json!({
+            "max_tokens": 4,
+            "chat_template_kwargs": {"enable_thinking": false}
+        })))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], json!("ok"));
+    assert_eq!(body["choices"][0]["finish_reason"], json!("stop"), "{body}");
+    assert_eq!(body["usage"]["completion_tokens"], json!(3), "{body}");
+}

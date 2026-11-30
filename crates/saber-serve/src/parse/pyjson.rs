@@ -318,16 +318,16 @@ impl Parser<'_> {
     }
 
     fn lit(&mut self, word: &str, value: PyVal) -> Option<PyVal> {
-        if self.s[self.i..]
-            .iter()
-            .collect::<String>()
-            .starts_with(word)
-        {
-            self.i += word.chars().count();
-            Some(value)
-        } else {
-            None
+        let rem = &self.s[self.i..];
+        let mut n = 0usize;
+        for ch in word.chars() {
+            if rem.get(n) != Some(&ch) {
+                return None;
+            }
+            n += 1;
         }
+        self.i += n;
+        Some(value)
     }
 
     /// Record the FIRST failure and give up. Every `return None` in this parser goes through

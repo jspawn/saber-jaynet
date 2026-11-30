@@ -158,6 +158,9 @@ pub fn py_rsplit(s: &str, sep: Option<&str>, maxsplit: i64) -> Result<Vec<String
 
 /// Resolve Python's `start`/`end` slice arguments to a byte range of `s`.
 fn py_slice_bounds(s: &str, start: Option<i64>, end: Option<i64>) -> (usize, usize, usize) {
+    if start.is_none() && end.is_none() {
+        return (0, s.len(), 0);
+    }
     let idx: Vec<usize> = s.char_indices().map(|(i, _)| i).chain([s.len()]).collect();
     let n = idx.len() - 1; // number of code points
     let clamp = |v: i64| -> usize {
