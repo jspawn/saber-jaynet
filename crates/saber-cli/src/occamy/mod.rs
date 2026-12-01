@@ -7,3 +7,4 @@ pub mod probe;
 pub mod quality;
 pub mod reference;
 pub mod serve;
+pub mod w4a8_pack;

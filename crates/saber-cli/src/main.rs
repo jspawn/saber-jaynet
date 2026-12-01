@@ -1477,6 +1477,9 @@ enum Cmd {
         /// Optional additive official FP8 routed-expert pack; dense/shared weights stay BF16.
         #[arg(long)]
         fp8_experts: Option<PathBuf>,
+        /// Optional self-contained MXFP4 W4A8 TP2 pack (replaces --layers and --globals).
+        #[arg(long)]
+        w4a8_pack: Option<PathBuf>,
         /// Optional separate BF16 MTP drafter for greedy speculative decoding.
         #[arg(long)]
         mtp: Option<PathBuf>,
@@ -1552,6 +1555,24 @@ enum Cmd {
         dry_run: bool,
         #[arg(long)]
         all_layers: bool,
+    },
+
+    /// Build Occamy's self-contained MXFP4 W4A8 TP2 pack (experts + trunk + optional lm_head). No GPU.
+    OccamyW4a8Pack {
+        #[arg(long, default_value = "/srv/models/radconv/occamy-1.0")]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        all_layers: bool,
+        /// Precision for lm_head: w4 (fastest) or bf16.
+        #[arg(long, default_value = "w4")]
+        lm_head: occamy::w4a8_pack::LmHeadMode,
+        /// MXFP4 exponent rule: mse (default) or ocp.
+        #[arg(long, default_value = "mse")]
+        rule: flashnext::trunk4::Rule,
     },
 
     /// FN50: add Qwen's first-party fp8 MTP experts to a Flash-Next pack as an ADDITIONAL file per
@@ -4904,6 +4925,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             layers,
             globals,
             fp8_experts,
+            w4a8_pack,
             mtp,
             spec_depth,
             checkpoint,
@@ -4931,6 +4953,12 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                 Some(end) => (1..=end).collect(),
                 None => tokens,
             };
+            let checkpoint = match &w4a8_pack {
+                Some(pack) if !checkpoint.join("config.json").is_file() && pack.join("config.json").is_file() => {
+                    pack.clone()
+                }
+                _ => checkpoint,
+            };
             let hip = open_hip(&hip_lib)?;
             let result = occamy::exec::run(
                 &hip,
@@ -4938,6 +4966,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                     layers,
                     globals,
                     fp8_experts,
+                    w4a8_pack,
                     mtp,
                     spec_depth,
                     checkpoint,
@@ -4977,6 +5006,14 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             dry_run,
             all_layers,
         } => occamy::fp8_pack::run(&checkpoint, &out, dry_run, all_layers),
+        Cmd::OccamyW4a8Pack {
+            checkpoint,
+            out,
+            dry_run,
+            all_layers,
+            lm_head,
+            rule,
+        } => occamy::w4a8_pack::run(&checkpoint, &out, dry_run, all_layers, lm_head, rule),
         Cmd::FlashnextPack {
             pack,
             fp8_ckpt,

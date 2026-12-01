@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Serve Occamy FP8 experts + BF16 dense/shared/KV on two consecutive GPUs.
+# Serve Occamy (self-contained MXFP4 W4A8 pack or FP8 experts + BF16 dense/shared/KV)
+# on two consecutive GPUs.
 # JayNet's saber-serve.sh supplies the environment and handles graceful TP2 stop.
 set -euo pipefail
 
@@ -17,14 +18,20 @@ done
 
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8090}
-FP8=${OCCAMY_FP8:?set OCCAMY_FP8 to the FP8 routed-expert pack}
-LAYERS=${OCCAMY_LAYERS:?set OCCAMY_LAYERS to the BF16 all-layer pack}
-GLOBALS=${OCCAMY_GLOBALS:?set OCCAMY_GLOBALS to the BF16 globals pack}
-CHECKPOINT=${OCCAMY_CHECKPOINT:?set OCCAMY_CHECKPOINT to the BF16 checkpoint}
+W4A8_PACK=${OCCAMY_W4A8_PACK:-}
+if [ -n "$W4A8_PACK" ]; then
+  CHECKPOINT=${OCCAMY_CHECKPOINT:-$W4A8_PACK}
+else
+  FP8=${OCCAMY_FP8:?set OCCAMY_W4A8_PACK or OCCAMY_FP8 to the Occamy pack}
+  LAYERS=${OCCAMY_LAYERS:?set OCCAMY_LAYERS to the BF16 all-layer pack}
+  GLOBALS=${OCCAMY_GLOBALS:?set OCCAMY_GLOBALS to the BF16 globals pack}
+  CHECKPOINT=${OCCAMY_CHECKPOINT:?set OCCAMY_CHECKPOINT to the BF16 checkpoint}
+fi
 MTP=${OCCAMY_MTP:-}
 HIP_DEVICES=${HIP_DEVICES:-0,1}
 DEVICE=${DEVICE:-0}
 MAX_CTX=${MAX_CTX:-262144}
+MAX_ROWS=${MAX_ROWS:-64}
 MAX_REQUESTS=${MAX_REQUESTS:-1}
 SPEC_DEPTH=${SPEC_DEPTH:-1}
 MODEL=${MODEL:-occamy-1.0}
@@ -39,9 +46,19 @@ SABER=${SABER_BIN:-$REPO/target/release/saber}
 [[ "$DEVICE" =~ ^[0-9]+$ ]] || { echo "Occamy rank-0 DEVICE must be numeric" >&2; exit 2; }
 [ "$DEVICE" = "${HIP_DEVICES%,*}" ] \
   || { echo "DEVICE must be the first HIP_DEVICES card" >&2; exit 2; }
-for d in "$FP8" "$LAYERS" "$GLOBALS" "$CHECKPOINT" "$PREBUILT"; do
-  [ -d "$d" ] || { echo "missing directory $d" >&2; exit 1; }
-done
+if [ -n "$W4A8_PACK" ]; then
+  for d in "$W4A8_PACK" "$CHECKPOINT" "$PREBUILT"; do
+    [ -d "$d" ] || { echo "missing directory $d" >&2; exit 1; }
+  done
+  for f in "$W4A8_PACK/manifest.json" "$W4A8_PACK/rank0/dense.pack" \
+           "$W4A8_PACK/rank1/dense.pack" "$W4A8_PACK/shared/dense.pack"; do
+    [ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
+  done
+else
+  for d in "$FP8" "$LAYERS" "$GLOBALS" "$CHECKPOINT" "$PREBUILT"; do
+    [ -d "$d" ] || { echo "missing directory $d" >&2; exit 1; }
+  done
+fi
 for f in "$CHECKPOINT/config.json" "$CHECKPOINT/tokenizer.json" "$HIP_LIB"; do
   [ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
 done
@@ -61,14 +78,20 @@ fi
 
 CMD=(
   "$SABER" occamy-exec
-  --layers "$LAYERS"
-  --globals "$GLOBALS"
-  --fp8-experts "$FP8"
+)
+if [ -n "$W4A8_PACK" ]; then
+  CMD+=(--w4a8-pack "$W4A8_PACK")
+  MODE="W4A8"
+else
+  CMD+=(--layers "$LAYERS" --globals "$GLOBALS" --fp8-experts "$FP8")
+  MODE="FP8"
+fi
+CMD+=(
   --checkpoint "$CHECKPOINT"
   --prebuilt "$PREBUILT"
   --device "$DEVICE"
   --max-ctx "$MAX_CTX"
-  --max-rows 64
+  --max-rows "$MAX_ROWS"
   --max-requests "$MAX_REQUESTS"
   --spec-depth "$SPEC_DEPTH"
   --host "$HOST"
@@ -85,7 +108,7 @@ fi
 CMD+=("$@")
 
 ulimit -c 0
-echo "== starting Occamy FP8 on $HOST:$PORT (TP=2, HIP_VISIBLE_DEVICES=$HIP_DEVICES, max ctx $MAX_CTX)" >&2
+echo "== starting Occamy $MODE on $HOST:$PORT (TP=2, HIP_VISIBLE_DEVICES=$HIP_DEVICES, max ctx $MAX_CTX)" >&2
 exec env \
   HIP_VISIBLE_DEVICES="$HIP_DEVICES" \
   GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" \

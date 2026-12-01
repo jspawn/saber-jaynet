@@ -160,6 +160,7 @@ pub struct ExecArgs {
     pub layers: PathBuf,
     pub globals: PathBuf,
     pub fp8_experts: Option<PathBuf>,
+    pub w4a8_pack: Option<PathBuf>,
     pub mtp: Option<PathBuf>,
     pub spec_depth: usize,
     pub checkpoint: PathBuf,
@@ -679,6 +680,7 @@ pub(super) struct Model {
     stage_layout: StepStageLayout,
     stage_recorded: bool,
     capture_decode: bool,
+    decode_warmed: bool,
     head_rules: HeadRules,
     buffers: Buffers,
     pub(super) max_rows: usize,
@@ -690,6 +692,8 @@ pub(super) struct Model {
     trace_layers: bool,
     quality: Option<QualityTrace>,
     fp8_experts: bool,
+    w4a8_pack: bool,
+    lm_head_w4: bool,
     pub(super) mtp: bool,
     spec_depth: usize,
     drafts: BTreeMap<usize, Vec<u32>>,
@@ -745,6 +749,11 @@ impl Model {
             .map(|path| QualityTrace::load(path, config.num_layers() as usize))
             .transpose()?;
         let fp8_experts = args.fp8_experts.is_some();
+        let w4a8_pack = args.w4a8_pack.is_some();
+        ensure!(
+            !(fp8_experts && w4a8_pack),
+            "--fp8-experts and --w4a8-pack are mutually exclusive"
+        );
         let head_rules = HeadRules::prod_head().map_err(|error| anyhow::anyhow!(error))?;
         let stage_layout =
             StepStageLayout::new(max_rows, head_rules.knobs.device_row_penalty_max as usize);
@@ -759,6 +768,7 @@ impl Model {
             stage_layout,
             stage_recorded: false,
             capture_decode: !args.no_capture,
+            decode_warmed: false,
             head_rules,
             buffers: Buffers::new(),
             max_rows,
@@ -770,6 +780,8 @@ impl Model {
             trace_layers: args.trace_layers,
             quality,
             fp8_experts,
+            w4a8_pack,
+            lm_head_w4: false,
             mtp: args.mtp.is_some(),
             spec_depth: args.spec_depth,
             drafts: BTreeMap::new(),
@@ -780,7 +792,7 @@ impl Model {
         };
         let started = Instant::now();
         let mut records = 0usize;
-        for (root, globals) in [(&args.layers, false), (&args.globals, true)] {
+        if let Some(root) = &args.w4a8_pack {
             for shard in ["rank", "shared"] {
                 let path = if shard == "rank" {
                     root.join(format!("rank{}/dense.pack", args.rank))
@@ -790,44 +802,67 @@ impl Model {
                 let reader = PackReader::open(&path)?;
                 for index in 0..reader.records().len() {
                     let name = reader.name(index).to_string();
-                    let routed = name.contains(".mlp.experts.") || name.contains(".expert.");
-                    if (fp8_experts && routed)
-                        || (args.rank == 1 && name.contains(".mlp.shared_expert."))
-                    {
+                    if args.rank == 1 && name.contains(".mlp.shared_expert.") {
                         continue;
                     }
                     let bytes = reader.read_record(index)?;
                     reader.check_hash(index, &bytes)?;
-                    if !fp8_experts
-                        && (matches!(
-                            name.as_str(),
-                            "model.language_model.embed_tokens.weight" | "lm_head.weight"
-                        ) || name.contains(".mlp.shared_expert."))
-                    {
-                        model.buffers.pinned_bytes(hip, name, &bytes)?;
-                    } else {
-                        model.buffers.bytes(hip, stream, name, &bytes)?;
-                    }
+                    model.buffers.bytes(hip, stream, name, &bytes)?;
                     records += 1;
                 }
             }
-            if globals {
-                ensure!(records > 0, "empty global pack");
+            ensure!(records > 0, "empty W4A8 pack");
+            model.lm_head_w4 = model.buffers.get("lm_head.w4.w").is_ok();
+        } else {
+            for (root, globals) in [(&args.layers, false), (&args.globals, true)] {
+                for shard in ["rank", "shared"] {
+                    let path = if shard == "rank" {
+                        root.join(format!("rank{}/dense.pack", args.rank))
+                    } else {
+                        root.join("shared/dense.pack")
+                    };
+                    let reader = PackReader::open(&path)?;
+                    for index in 0..reader.records().len() {
+                        let name = reader.name(index).to_string();
+                        let routed = name.contains(".mlp.experts.") || name.contains(".expert.");
+                        if (fp8_experts && routed)
+                            || (args.rank == 1 && name.contains(".mlp.shared_expert."))
+                        {
+                            continue;
+                        }
+                        let bytes = reader.read_record(index)?;
+                        reader.check_hash(index, &bytes)?;
+                        if !fp8_experts
+                            && (matches!(
+                                name.as_str(),
+                                "model.language_model.embed_tokens.weight" | "lm_head.weight"
+                            ) || name.contains(".mlp.shared_expert."))
+                        {
+                            model.buffers.pinned_bytes(hip, name, &bytes)?;
+                        } else {
+                            model.buffers.bytes(hip, stream, name, &bytes)?;
+                        }
+                        records += 1;
+                    }
+                }
+                if globals {
+                    ensure!(records > 0, "empty global pack");
+                }
             }
-        }
-        if let Some(root) = &args.fp8_experts {
-            let path = root.join(format!("rank{}/dense.pack", args.rank));
-            let reader = PackReader::open(&path)?;
-            for index in 0..reader.records().len() {
-                let name = reader.name(index).to_string();
-                ensure!(
-                    name.ends_with(".w8") || name.ends_with(".s8"),
-                    "{name}: unexpected FP8 expert record"
-                );
-                let bytes = reader.read_record(index)?;
-                reader.check_hash(index, &bytes)?;
-                model.buffers.bytes(hip, stream, name, &bytes)?;
-                records += 1;
+            if let Some(root) = &args.fp8_experts {
+                let path = root.join(format!("rank{}/dense.pack", args.rank));
+                let reader = PackReader::open(&path)?;
+                for index in 0..reader.records().len() {
+                    let name = reader.name(index).to_string();
+                    ensure!(
+                        name.ends_with(".w8") || name.ends_with(".s8"),
+                        "{name}: unexpected FP8 expert record"
+                    );
+                    let bytes = reader.read_record(index)?;
+                    reader.check_hash(index, &bytes)?;
+                    model.buffers.bytes(hip, stream, name, &bytes)?;
+                    records += 1;
+                }
             }
         }
         if let Some(path) = &args.mtp {
@@ -842,7 +877,13 @@ impl Model {
             records,
             model.buffers.bytes_total() as f64 / (1u64 << 30) as f64,
             started.elapsed().as_secs_f64(),
-            if fp8_experts {
+            if w4a8_pack {
+                if model.lm_head_w4 {
+                    "MXFP4 W4A8 experts+trunk+lm_head; BF16 KV; fully VRAM resident"
+                } else {
+                    "MXFP4 W4A8 experts+trunk; BF16 lm_head/KV; fully VRAM resident"
+                }
+            } else if fp8_experts {
                 "FP8 routed W8A8; BF16 dense/shared/KV; fully VRAM resident"
             } else {
                 "BF16"
@@ -989,10 +1030,32 @@ impl Model {
 
     fn make_expert_tables(&mut self, hip: &HipThread, stream: &Stream) -> anyhow::Result<()> {
         for layer in 0..self.config.num_layers() + u32::from(self.mtp) {
+            let w4_layer = self.w4a8_pack && layer < self.config.num_layers();
             for down in [false, true] {
                 let mut addresses = Vec::new();
                 for local in 0..LOCAL_EXPERTS + usize::from(self.rank == 0) {
                     let global = self.rank as usize * LOCAL_EXPERTS + local;
+                    if w4_layer {
+                        let stem = if local == LOCAL_EXPERTS {
+                            if down {
+                                format!(
+                                    "model.language_model.layers.{layer}.mlp.shared_expert.down_proj.w4"
+                                )
+                            } else {
+                                format!("layer.{layer}.mlp.shared_expert.gate_up.w4")
+                            }
+                        } else if down {
+                            format!(
+                                "model.language_model.layers.{layer}.mlp.experts.{global}.down_proj.w4"
+                            )
+                        } else {
+                            format!("layer.{layer}.expert.{global}.gate_up.w4")
+                        };
+                        addresses.push(self.buffers.addr(&format!("{stem}.w"))?.as_u64());
+                        addresses.push(self.buffers.addr(&format!("{stem}.ws"))?.as_u64());
+                        addresses.push(self.buffers.addr(&format!("{stem}.wref"))?.as_u64());
+                        continue;
+                    }
                     let (weight, scales) = if local == LOCAL_EXPERTS {
                         if down {
                             (
@@ -1127,6 +1190,24 @@ impl Model {
                 ("moe_s".into(), m * (H / 128) * 4),
                 ("act_q".into(), row_cap * INTERMEDIATE),
                 ("act_s".into(), row_cap * (INTERMEDIATE / 128) * 4),
+            ] {
+                self.buffers.zero(hip, stream, name, bytes)?;
+            }
+        }
+        if self.w4a8_pack {
+            for (name, bytes) in [
+                ("normed_q".into(), m * H),
+                ("normed_s".into(), m * 4),
+                ("moe_q".into(), m * H),
+                ("moe_s".into(), m * 4),
+                ("gated_q".into(), m * NQ * HD),
+                ("gated_s".into(), m * 4),
+                ("act_q".into(), row_cap * INTERMEDIATE),
+                ("act_s".into(), row_cap * 4),
+                ("ba_proj".into(), bf16(m, 2 * HV)),
+                ("w4_cnt".into(), 64 * 4),
+                ("moe_part".into(), 4 * row_cap * H * 4),
+                ("moe_cnt".into(), tile_cap * (H / 128) * 4),
             ] {
                 self.buffers.zero(hip, stream, name, bytes)?;
             }
@@ -1376,6 +1457,110 @@ impl Model {
         self.launch(stream, ctx, launcher, &launch)
     }
 
+    fn add_rms_quant(
+        &self,
+        stream: &Stream,
+        ctx: &LaunchCtx<'_>,
+        launcher: &mut Launcher,
+        y: &str,
+        residual: &str,
+        weight: &str,
+        q_out: &str,
+        scale_out: &str,
+        residual_out: &str,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        let launch = descriptor(
+            "mxfp4_quant",
+            "add_rms_quant_t256_tiled0",
+            [rows as u32, 1, 1],
+            256,
+            abi::SIG_ADD_RMS_QUANT,
+            vec![
+                buffer(y),
+                buffer(residual),
+                buffer(weight),
+                buffer(q_out),
+                buffer(scale_out),
+                buffer(residual_out),
+                scalar(H as i64),
+                ArgValue::F32 {
+                    fval: self.config.rms_norm_eps as f32,
+                },
+            ],
+        )?;
+        self.launch(stream, ctx, launcher, &launch)
+    }
+
+    fn dense_w4a8(
+        &self,
+        stream: &Stream,
+        ctx: &LaunchCtx<'_>,
+        launcher: &mut Launcher,
+        a_q: &str,
+        a_s: &str,
+        stem: &str,
+        output: &str,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            (1..=64).contains(&m) && n % 128 == 0 && k % 128 == 0,
+            "W4A8 dense GEMM requires M in 1..=64 and N/K multiples of 128, got {m}x{n}x{k}"
+        );
+        let tm = m.div_ceil(16);
+        let ks: u32 = if n > 36_864 {
+            1
+        } else if tm == 1 {
+            if n <= 2048 {
+                4
+            } else if n <= 6144 {
+                2
+            } else {
+                1
+            }
+        } else if tm == 2 && n <= 2048 {
+            2
+        } else {
+            1
+        };
+        let ks = ks.min((k / 128) as u32).max(1);
+        let symbol = format!("mxfp4_gemm_decode_bk128_ks{ks}_tm{tm}_wperm1_nt1");
+        let launch = descriptor(
+            "mxfp4_gemm_decode",
+            &symbol,
+            [(n / 128) as u32, 1, ks],
+            256,
+            abi::SIG_GEMM_DECODE,
+            vec![
+                buffer(a_q),
+                buffer(&format!("{stem}.w")),
+                buffer(&format!("{stem}.ws")),
+                buffer(&format!("{stem}.wref")),
+                buffer(a_s),
+                if ks > 1 {
+                    buffer("part")
+                } else {
+                    null_buffer("part")
+                },
+                if ks > 1 {
+                    buffer("w4_cnt")
+                } else {
+                    null_buffer("w4_cnt")
+                },
+                buffer(output),
+                scalar(m as i64),
+                scalar(n as i64),
+                scalar(k as i64),
+                scalar(1 << 30),
+                scalar(1 << 30),
+                wide(0),
+            ],
+        )?;
+        self.launch(stream, ctx, launcher, &launch)
+    }
+
     fn embed(
         &mut self,
         stream: &Stream,
@@ -1549,21 +1734,38 @@ impl Model {
         decode: bool,
     ) -> anyhow::Result<()> {
         let prefix = format!("model.language_model.layers.{layer}.self_attn");
-        for (projection, n, offset) in [("q_proj", Q, 0), ("k_proj", KV, Q), ("v_proj", KV, Q + KV)]
-        {
-            self.dense(
-                hip,
+        let w4_layer = self.w4a8_pack && layer < self.config.num_layers();
+        if w4_layer {
+            self.dense_w4a8(
                 stream,
                 ctx,
                 launcher,
-                "normed",
-                &format!("{prefix}.{projection}.weight"),
-                &format!("proj@{}", offset * 2),
+                "normed_q",
+                "normed_s",
+                &format!("layer.{layer}.self_attn.qkv.w4"),
+                "proj",
                 rows,
-                n,
-                H,
                 QKV,
+                H,
             )?;
+        } else {
+            for (projection, n, offset) in
+                [("q_proj", Q, 0), ("k_proj", KV, Q), ("v_proj", KV, Q + KV)]
+            {
+                self.dense(
+                    hip,
+                    stream,
+                    ctx,
+                    launcher,
+                    "normed",
+                    &format!("{prefix}.{projection}.weight"),
+                    &format!("proj@{}", offset * 2),
+                    rows,
+                    n,
+                    H,
+                    QKV,
+                )?;
+            }
         }
         if self.trace_layers {
             hip.sync_stream(stream)?;
@@ -1709,6 +1911,37 @@ impl Model {
                 self.rank
             );
         }
+        if w4_layer {
+            let gate = descriptor(
+                "attn_glue",
+                "attn_gate_quant_t256_tiled0",
+                [rows as u32, 1, 1],
+                256,
+                abi::SIG_ATTN_GATE_QUANT,
+                vec![
+                    buffer("core"),
+                    buffer("proj"),
+                    buffer("gated_q"),
+                    buffer("gated_s"),
+                    scalar((NQ * HD) as i64),
+                    scalar(HD as i64),
+                    scalar(QKV as i64),
+                ],
+            )?;
+            self.launch(stream, ctx, launcher, &gate)?;
+            return self.dense_w4a8(
+                stream,
+                ctx,
+                launcher,
+                "gated_q",
+                "gated_s",
+                &format!("{prefix}.o_proj.w4"),
+                "mixer",
+                rows,
+                H,
+                NQ * HD,
+            );
+        }
         let gate = descriptor(
             "flashnext_hc",
             "fn_attn_gate_bf16_t256",
@@ -1774,24 +2007,54 @@ impl Model {
         decode: bool,
     ) -> anyhow::Result<()> {
         let prefix = format!("model.language_model.layers.{layer}.linear_attn");
-        for (weight, n, offset) in [
-            (format!("layer.{layer}.gdn.in_proj_qkvz.w"), CONV + Z, 0),
-            (format!("layer.{layer}.gdn.in_proj_ba.w"), 2 * HV, CONV + Z),
-        ] {
+        let (qkvz_stride, ba_buf, ba_stride, ba_base_off) = if self.w4a8_pack {
+            self.dense_w4a8(
+                stream,
+                ctx,
+                launcher,
+                "normed_q",
+                "normed_s",
+                &format!("layer.{layer}.gdn.in_proj_qkvz.w4"),
+                "proj",
+                rows,
+                CONV + Z,
+                H,
+            )?;
             self.dense(
                 hip,
                 stream,
                 ctx,
                 launcher,
                 "normed",
-                &weight,
-                &format!("proj@{}", offset * 2),
+                &format!("layer.{layer}.gdn.in_proj_ba.w"),
+                "ba_proj",
                 rows,
-                n,
+                2 * HV,
                 H,
-                GN,
+                2 * HV,
             )?;
-        }
+            (CONV + Z, "ba_proj", 2 * HV, 0usize)
+        } else {
+            for (weight, n, offset) in [
+                (format!("layer.{layer}.gdn.in_proj_qkvz.w"), CONV + Z, 0),
+                (format!("layer.{layer}.gdn.in_proj_ba.w"), 2 * HV, CONV + Z),
+            ] {
+                self.dense(
+                    hip,
+                    stream,
+                    ctx,
+                    launcher,
+                    "normed",
+                    &weight,
+                    &format!("proj@{}", offset * 2),
+                    rows,
+                    n,
+                    H,
+                    GN,
+                )?;
+            }
+            (GN, "proj", GN, CONV + Z)
+        };
         let conv_state = if decode {
             format!("state.{slot}.{layer}.conv")
         } else {
@@ -1809,7 +2072,8 @@ impl Model {
                     self.buffers
                         .upload(hip, stream, "cu", &[0, 0, 0, 0, 1, 0, 0, 0])?;
                 }
-                let projection = row * GN * 2;
+                let projection = row * qkvz_stride * 2;
+                let ba_row = row * ba_stride * 2;
                 let activations = row * NQ * HD * 2;
                 let fused = descriptor(
                     "saber_gdn_fused_update",
@@ -1819,7 +2083,7 @@ impl Model {
                     abi::SIG_SABER_GDN_FUSED_UPDATE,
                     vec![
                         buffer(&format!("proj@{projection}")),
-                        wide(GN as i64),
+                        wide(qkvz_stride as i64),
                         buffer(&format!("{prefix}.conv1d.weight")),
                         null_buffer("bias"),
                         buffer(&conv_state),
@@ -1838,9 +2102,9 @@ impl Model {
                         buffer(&format!("q@{activations}")),
                         buffer(&format!("k@{activations}")),
                         buffer(&format!("v@{activations}")),
-                        buffer(&format!("proj@{}", projection + (CONV + Z + HV) * 2)),
-                        buffer(&format!("proj@{}", projection + (CONV + Z) * 2)),
-                        wide(GN as i64),
+                        buffer(&format!("{ba_buf}@{}", ba_row + (ba_base_off + HV) * 2)),
+                        buffer(&format!("{ba_buf}@{}", ba_row + ba_base_off * 2)),
+                        wide(ba_stride as i64),
                         buffer(&format!("{prefix}.A_log")),
                         buffer(&format!("{prefix}.dt_bias")),
                         buffer(&state),
@@ -1872,7 +2136,7 @@ impl Model {
                 abi::SIG_SABER_GDN_CONV_PREP,
                 vec![
                     buffer("proj"),
-                    wide(GN as i64),
+                    wide(qkvz_stride as i64),
                     buffer(&format!("{prefix}.conv1d.weight")),
                     null_buffer("bias"),
                     buffer(&conv_state),
@@ -1882,9 +2146,9 @@ impl Model {
                     buffer("cache_idx"),
                     wide(1),
                     buffer("has_init"),
-                    buffer(&format!("proj@{}", (CONV + Z + HV) * 2)),
-                    buffer(&format!("proj@{}", (CONV + Z) * 2)),
-                    wide(GN as i64),
+                    buffer(&format!("{ba_buf}@{}", (ba_base_off + HV) * 2)),
+                    buffer(&format!("{ba_buf}@{}", ba_base_off * 2)),
+                    wide(ba_stride as i64),
                     buffer(&format!("{prefix}.A_log")),
                     buffer(&format!("{prefix}.dt_bias")),
                     buffer("q"),
@@ -1954,6 +2218,40 @@ impl Model {
                 self.state_bytes as u64,
             )?;
         }
+        if self.w4a8_pack {
+            let norm = descriptor(
+                "mxfp4_quant",
+                "gdn_norm_quant_t256",
+                [rows as u32, 1, 1],
+                256,
+                abi::SIG_GDN_NORM_QUANT,
+                vec![
+                    buffer("core"),
+                    buffer(&format!("proj@{}", CONV * 2)),
+                    wide(qkvz_stride as i64),
+                    buffer(&format!("{prefix}.norm.weight")),
+                    buffer("gated_q"),
+                    buffer("gated_s"),
+                    scalar(Z as i64),
+                    ArgValue::F32 {
+                        fval: self.config.rms_norm_eps as f32,
+                    },
+                ],
+            )?;
+            self.launch(stream, ctx, launcher, &norm)?;
+            return self.dense_w4a8(
+                stream,
+                ctx,
+                launcher,
+                "gated_q",
+                "gated_s",
+                &format!("{prefix}.out_proj.w4"),
+                "mixer",
+                rows,
+                H,
+                Z,
+            );
+        }
         let norm = descriptor(
             "flashnext_hc",
             "fn_gdn_norm_bf16_t256",
@@ -1963,7 +2261,7 @@ impl Model {
             vec![
                 buffer("core"),
                 buffer(&format!("proj@{}", CONV * 2)),
-                wide(GN as i64),
+                wide(qkvz_stride as i64),
                 buffer(&format!("{prefix}.norm.weight")),
                 buffer("gated"),
                 scalar(Z as i64),
@@ -2058,6 +2356,9 @@ impl Model {
             ],
         )?;
         self.launch(stream, ctx, launcher, &route)?;
+        if self.w4a8_pack && layer < self.config.num_layers() {
+            return self.moe_w4a8_after_route(stream, ctx, launcher, layer, rows);
+        }
         if self.fp8_experts && layer < self.config.num_layers() {
             return self.moe_fp8_after_route(stream, ctx, launcher, layer, rows);
         }
@@ -2322,6 +2623,118 @@ impl Model {
         Ok(())
     }
 
+    fn moe_w4a8_after_route(
+        &self,
+        stream: &Stream,
+        ctx: &LaunchCtx<'_>,
+        launcher: &mut Launcher,
+        layer: u32,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        let MoeLayout {
+            row_cap, tile_cap, ..
+        } = moe_layout(rows);
+        let gu_ks: u32 = if rows == 1 { 4 } else { 1 };
+        let dn_ks: u32 = if rows == 1 { 2 } else { 1 };
+        let gate_up = descriptor(
+            "moe_grouped",
+            &format!("moe_grouped_w4a8_bk128_ks{gu_ks}_tm1_g1_p1"),
+            [(2 * INTERMEDIATE / 128) as u32, tile_cap as u32, gu_ks],
+            256,
+            abi::SIG_MOE_GROUPED,
+            vec![
+                buffer("moe_q"),
+                buffer(&format!("layer.{layer}.xgu")),
+                buffer("tile_expert"),
+                buffer("tile_row0"),
+                buffer("tile_rows"),
+                buffer("row_tok"),
+                buffer("meta"),
+                buffer("moe_s"),
+                if gu_ks > 1 {
+                    buffer("moe_part")
+                } else {
+                    null_buffer("moe_part")
+                },
+                if gu_ks > 1 {
+                    buffer("moe_cnt")
+                } else {
+                    null_buffer("moe_cnt")
+                },
+                buffer("gu"),
+                scalar((2 * INTERMEDIATE) as i64),
+                scalar(H as i64),
+                scalar(row_cap as i64),
+            ],
+        )?;
+        let silu = descriptor(
+            "moe_grouped",
+            "moe_silu_mul_quant_t256",
+            [row_cap as u32, 1, 1],
+            256,
+            abi::SIG_MOE_SILU,
+            vec![
+                buffer("gu"),
+                buffer("act_q"),
+                buffer("act_s"),
+                scalar(INTERMEDIATE as i64),
+                buffer("row_tok"),
+                buffer("meta"),
+            ],
+        )?;
+        let down = descriptor(
+            "moe_grouped",
+            &format!("moe_grouped_w4a8_bk128_ks{dn_ks}_tm1_g0_p1"),
+            [(H / 128) as u32, tile_cap as u32, dn_ks],
+            256,
+            abi::SIG_MOE_GROUPED,
+            vec![
+                buffer("act_q"),
+                buffer(&format!("layer.{layer}.xdn")),
+                buffer("tile_expert"),
+                buffer("tile_row0"),
+                buffer("tile_rows"),
+                buffer("row_tok"),
+                buffer("meta"),
+                buffer("act_s"),
+                if dn_ks > 1 {
+                    buffer("moe_part")
+                } else {
+                    null_buffer("moe_part")
+                },
+                if dn_ks > 1 {
+                    buffer("moe_cnt")
+                } else {
+                    null_buffer("moe_cnt")
+                },
+                buffer("y"),
+                scalar(H as i64),
+                scalar(INTERMEDIATE as i64),
+                scalar(row_cap as i64),
+            ],
+        )?;
+        let combine = descriptor(
+            "occamy_moe",
+            occamy::COMBINE_SYMBOL,
+            [rows as u32, 1, 1],
+            256,
+            abi::SIG_MOE_COMBINE,
+            vec![
+                buffer("y"),
+                buffer("route_weights"),
+                buffer("route_pos"),
+                buffer("shared_gate"),
+                buffer("meta"),
+                buffer("moe"),
+                scalar(H as i64),
+            ],
+        )?;
+        for launch in [&gate_up, &silu, &down, &combine] {
+            self.launch(stream, ctx, launcher, launch)?;
+        }
+        Ok(())
+    }
+
     fn head(
         &mut self,
         hip: &HipThread,
@@ -2341,19 +2754,34 @@ impl Model {
         launcher: &mut Launcher,
         row: usize,
     ) -> anyhow::Result<()> {
-        self.dense(
-            hip,
-            stream,
-            ctx,
-            launcher,
-            &format!("normed@{}", row * H * 2),
-            "lm_head.weight",
-            "head_logits",
-            1,
-            self.config.vocab_size as usize / 2,
-            H,
-            self.config.vocab_size as usize / 2,
-        )?;
+        if self.lm_head_w4 {
+            self.dense_w4a8(
+                stream,
+                ctx,
+                launcher,
+                &format!("normed_q@{}", row * H),
+                &format!("normed_s@{}", row * 4),
+                "lm_head.w4",
+                "head_logits",
+                1,
+                self.config.vocab_size as usize / 2,
+                H,
+            )?;
+        } else {
+            self.dense(
+                hip,
+                stream,
+                ctx,
+                launcher,
+                &format!("normed@{}", row * H * 2),
+                "lm_head.weight",
+                "head_logits",
+                1,
+                self.config.vocab_size as usize / 2,
+                H,
+                self.config.vocab_size as usize / 2,
+            )?;
+        }
         let launch = descriptor(
             "head",
             "saber_argmax_bf16",
@@ -2486,6 +2914,20 @@ impl Model {
             &format!("mtp.{slot}.hidden"),
             rows,
         )?;
+        if with_head && self.lm_head_w4 {
+            self.add_rms_quant(
+                stream,
+                ctx,
+                launcher,
+                "reduced",
+                "mtp_mid",
+                "mtp.norm.weight",
+                "normed_q",
+                "normed_s",
+                &format!("mtp.{slot}.hidden"),
+                rows,
+            )?;
+        }
         if with_head {
             self.head(hip, stream, ctx, launcher, rows)?;
         }
@@ -2978,6 +3420,15 @@ impl Model {
             && self.quality.is_none()
             && self.capture_decode
         {
+            if !self.decode_warmed {
+                // Warm lazy Launcher workspaces (e.g. attn_decode_scratch) eagerly once
+                // before stream capture so ROCm never sees hipMalloc during capture.
+                self.forward_body(
+                    hip, stream, ctx, launcher, collective, slot, rows, position, true, true,
+                )?;
+                self.decode_warmed = true;
+                return Ok(());
+            }
             if !self.decode_graphs.contains_key(&slot) {
                 hip.sync_stream(stream)?;
                 hip.begin_capture(stream, StreamCaptureMode::ThreadLocal)?;
@@ -3022,17 +3473,33 @@ impl Model {
         with_head: bool,
     ) -> anyhow::Result<()> {
         self.embed(stream, ctx, launcher, collective, rows)?;
-        self.add_norm(
-            stream,
-            ctx,
-            launcher,
-            "zeros",
-            "res0",
-            "model.language_model.layers.0.input_layernorm.weight",
-            "normed",
-            "mid",
-            rows,
-        )?;
+        if !self.w4a8_pack || self.config.layers[0] == LayerKind::Gdn {
+            self.add_norm(
+                stream,
+                ctx,
+                launcher,
+                "zeros",
+                "res0",
+                "model.language_model.layers.0.input_layernorm.weight",
+                "normed",
+                "mid",
+                rows,
+            )?;
+        }
+        if self.w4a8_pack {
+            self.add_rms_quant(
+                stream,
+                ctx,
+                launcher,
+                "zeros",
+                "res0",
+                "model.language_model.layers.0.input_layernorm.weight",
+                "normed_q",
+                "normed_s",
+                "mid",
+                rows,
+            )?;
+        }
         if with_head && !decode && self.quality.is_some() {
             self.compare_quality(hip, stream, "embed", "res0", rows)?;
             self.compare_quality(hip, stream, "layer00.input_norm", "normed", rows)?;
@@ -3064,17 +3531,32 @@ impl Model {
             if layer == 0 && with_head && !decode && self.quality.is_some() {
                 self.compare_quality(hip, stream, "layer00.mixer", "reduced", rows)?;
             }
+            let post_norm = format!("model.language_model.layers.{layer}.post_attention_layernorm.weight");
             self.add_norm(
                 stream,
                 ctx,
                 launcher,
                 "reduced",
                 current,
-                &format!("model.language_model.layers.{layer}.post_attention_layernorm.weight"),
+                &post_norm,
                 "moe_in",
                 "mid",
                 rows,
             )?;
+            if self.w4a8_pack {
+                self.add_rms_quant(
+                    stream,
+                    ctx,
+                    launcher,
+                    "reduced",
+                    current,
+                    &post_norm,
+                    "moe_q",
+                    "moe_s",
+                    "mid",
+                    rows,
+                )?;
+            }
             if layer == 0 && with_head && !decode && self.quality.is_some() {
                 self.compare_quality(hip, stream, "layer00.mixer_residual", "mid", rows)?;
                 self.compare_quality(hip, stream, "layer00.moe_input", "moe_in", rows)?;
@@ -3092,7 +3574,8 @@ impl Model {
             if layer == 0 && with_head && !decode && self.quality.is_some() {
                 self.compare_quality(hip, stream, "layer00.moe", "reduced", rows)?;
             }
-            let next_weight = if layer + 1 < self.config.num_layers() {
+            let is_last = layer + 1 == self.config.num_layers();
+            let next_weight = if !is_last {
                 format!(
                     "model.language_model.layers.{}.input_layernorm.weight",
                     layer + 1
@@ -3100,17 +3583,37 @@ impl Model {
             } else {
                 "model.language_model.norm.weight".into()
             };
-            self.add_norm(
-                stream,
-                ctx,
-                launcher,
-                "reduced",
-                "mid",
-                &next_weight,
-                "normed",
-                next,
-                rows,
-            )?;
+            let need_bf16_norm = !self.w4a8_pack
+                || (!is_last && self.config.layers[(layer + 1) as usize] == LayerKind::Gdn)
+                || (is_last && (self.mtp || !self.lm_head_w4));
+            let need_w4_norm = self.w4a8_pack && (!is_last || self.lm_head_w4);
+            if need_bf16_norm {
+                self.add_norm(
+                    stream,
+                    ctx,
+                    launcher,
+                    "reduced",
+                    "mid",
+                    &next_weight,
+                    "normed",
+                    next,
+                    rows,
+                )?;
+            }
+            if need_w4_norm {
+                self.add_rms_quant(
+                    stream,
+                    ctx,
+                    launcher,
+                    "reduced",
+                    "mid",
+                    &next_weight,
+                    "normed_q",
+                    "normed_s",
+                    next,
+                    rows,
+                )?;
+            }
             std::mem::swap(&mut current, &mut next);
             if with_head && !decode && self.quality.is_some() {
                 self.compare_quality(hip, stream, &format!("layer{layer:02}"), current, rows)?;
