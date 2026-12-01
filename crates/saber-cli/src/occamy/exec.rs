@@ -1953,14 +1953,19 @@ impl Model {
             head_dim: HD as u32,
             block_size: 16,
             max_blocks: self.nbs as u32,
-            // Decode (M=1 and fixed-width MTP verify) keeps a constant bucket ceiling so HIP
-            // Graph capture is position-invariant (`splits = 1`; kernel reads `seqused_k`).
+            // Decode (M=1 and fixed-width MTP verify) keeps a constant bucket ceiling and
+            // fixed split count (`splits = 64`) so HIP Graph capture is position-invariant
+            // while long contexts scan KV tiles across all CUs (`combine` reads `seqused_k`).
             max_ctx: if decode {
                 self.max_ctx as u32
             } else {
                 (position + rows) as u32
             },
-            splits: u32::from(decode),
+            splits: if decode {
+                64.min((self.max_ctx as u32).div_ceil(16)).max(1)
+            } else {
+                0
+            },
             kv_dtype: KvDtype::Bf16,
             kv_block_stride: block_elements as i64,
             kv_head_stride: (16 * 2 * HD) as i64,
