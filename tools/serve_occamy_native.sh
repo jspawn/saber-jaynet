@@ -68,7 +68,15 @@ else
   [ -f "$CHECKPOINT/chat_template.jinja" ] || { echo "missing $CHECKPOINT/chat_template.jinja" >&2; exit 1; }
 fi
 if [ -n "$MTP" ]; then
-  [ -f "$MTP" ] || { echo "missing MTP head $MTP" >&2; exit 1; }
+  if [ -d "$MTP" ]; then
+    for f in "$MTP/manifest.json" "$MTP/rank0/dense.pack" \
+             "$MTP/rank1/dense.pack" "$MTP/shared/dense.pack"; do
+      [ -f "$f" ] || { echo "missing MTP pack file $f" >&2; exit 1; }
+    done
+  elif [ ! -f "$MTP" ]; then
+    echo "missing MTP head $MTP" >&2
+    exit 1
+  fi
   [ "$MAX_REQUESTS" = 1 ] || { echo "Occamy MTP needs MAX_REQUESTS=1" >&2; exit 1; }
 fi
 if [ "$BUILD" = 1 ]; then

@@ -1575,6 +1575,19 @@ enum Cmd {
         rule: flashnext::trunk4::Rule,
     },
 
+    /// Build Occamy's MXFP4 W4A8 TP2 MTP drafter pack from `mtp-trained.safetensors`. No GPU.
+    OccamyMtpW4a8Pack {
+        #[arg(long, default_value = "/srv/models/radconv/mtp/mtp-trained.safetensors")]
+        mtp: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        /// MXFP4 exponent rule: mse (default) or ocp.
+        #[arg(long, default_value = "mse")]
+        rule: flashnext::trunk4::Rule,
+    },
+
     /// FN50: add Qwen's first-party fp8 MTP experts to a Flash-Next pack as an ADDITIONAL file per
     /// rank (`rank<r>/mtp_fp8.{pack,json}`; the pack's existing files are never rewritten). No GPU.
     FlashnextPack {
@@ -5014,6 +5027,12 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             lm_head,
             rule,
         } => occamy::w4a8_pack::run(&checkpoint, &out, dry_run, all_layers, lm_head, rule),
+        Cmd::OccamyMtpW4a8Pack {
+            mtp,
+            out,
+            dry_run,
+            rule,
+        } => occamy::w4a8_pack::run_mtp(&mtp, &out, dry_run, rule),
         Cmd::FlashnextPack {
             pack,
             fp8_ckpt,

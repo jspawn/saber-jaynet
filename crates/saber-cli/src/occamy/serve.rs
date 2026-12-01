@@ -19,7 +19,7 @@ use saber_serve::state::{
     ReasoningParserKind, ServerState, TemplateRenderer, ToolArguments, ToolParserKind,
 };
 
-use super::exec::{Collective, ExecArgs, Model};
+use super::exec::{Collective, ExecArgs, Model, SpecSample};
 
 #[derive(Debug)]
 struct Job {
@@ -171,6 +171,8 @@ impl RequestState {
 const CMD_SEAM_PREFILL: u8 = 192;
 const CMD_SEAM_DECODE: u8 = 193;
 const CMD_READ_LOGITS: u8 = 194;
+const CMD_SPEC_SEAM: u8 = 195;
+const CMD_SPEC_SEAM_PEN: u8 = 196;
 
 fn encode_seam_args(temp: f32, penalty_ids: &[u32]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(4 + penalty_ids.len() * 4);
@@ -404,15 +406,38 @@ impl Leader<'_, '_> {
         let row_params = RowParams::resolve(&state.params, vocab_size);
         let sample_target =
             !row_params.is_greedy() || !row_params.no_penalties() || row_params.logprobs.is_some();
-        self.rpc(
-            state.slot,
-            8 | if sample_target { 32 } else { 0 },
-            &[next],
-            position,
-        )?;
         let output_position = state.generated.len();
-        let mut decide = |row: usize, drafts: &[u32], logits: Vec<f32>| {
-            let history = if row_params.no_penalties() {
+
+        if !sample_target {
+            self.rpc(state.slot, 8, &[next], position)?;
+            let committed = self.model.speculative_round(
+                self.hip,
+                self.stream,
+                self.ctx,
+                self.launcher,
+                self.collective,
+                self.peer,
+                state.slot,
+                next,
+                position,
+                self.step * 256,
+                SpecSample::Greedy,
+            )?;
+            self.step += 1;
+            return Ok(committed);
+        }
+
+        let base_context = PenaltyContext {
+            prompt: &state.prompt,
+            output: &state.generated,
+        };
+        let base_penalties = row_params.penalty_ids(&base_context);
+        let apply_penalties = !row_params.no_penalties();
+        let can_seam = !row_params.is_greedy()
+            && base_penalties.len() + self.model.spec_depth <= self.model.seam_penalty_max();
+
+        let mut decide_dense = |row: usize, drafts: &[u32], logits: Vec<f32>| {
+            let history = if !apply_penalties {
                 None
             } else {
                 let mut history = Vec::with_capacity(output_position + row);
@@ -431,6 +456,72 @@ impl Leader<'_, '_> {
             )?;
             Ok(super::exec::SpeculativeToken { token, logprobs })
         };
+
+        if can_seam {
+            let temp = row_params.temperature;
+            let flags = if apply_penalties {
+                CMD_SPEC_SEAM_PEN
+            } else {
+                CMD_SPEC_SEAM
+            };
+            self.rpc(state.slot, flags, &[next], position)?;
+            let seam_args = encode_seam_args(temp, &base_penalties);
+            self.peer
+                .exchange()
+                .xchg_bytes("occamy.serve.seam_args", &seam_args)?;
+            let mut decide_seam =
+                |row: usize, drafts: &[u32], device_row: &saber_serve::sampler::DeviceRow| {
+                    let history = if !apply_penalties {
+                        None
+                    } else {
+                        let mut history = Vec::with_capacity(output_position + row);
+                        history.extend_from_slice(&state.generated);
+                        history.extend_from_slice(&drafts[..row]);
+                        Some(history)
+                    };
+                    let output = history.as_deref().unwrap_or(&state.generated);
+                    let context = PenaltyContext {
+                        prompt: &state.prompt,
+                        output,
+                    };
+                    let mut noise: Box<dyn NoiseSource> = match state.params.seed {
+                        Some(seed) => {
+                            Box::new(SeededNoise::new(seed, (output_position + row) as u64, 0))
+                        }
+                        None => Box::new(EntropyNoise::new()),
+                    };
+                    match Sampler::new().sample(device_row, &row_params, &context, noise.as_mut()) {
+                        Ok(sampled) => Ok(Some(super::exec::SpeculativeToken {
+                            token: sampled.token_id,
+                            logprobs: sampled.logprobs,
+                        })),
+                        Err(_) => Ok(None),
+                    }
+                };
+            let committed = self.model.speculative_round(
+                self.hip,
+                self.stream,
+                self.ctx,
+                self.launcher,
+                self.collective,
+                self.peer,
+                state.slot,
+                next,
+                position,
+                self.step * 256,
+                SpecSample::Seam {
+                    temp,
+                    base_penalties,
+                    apply_penalties,
+                    decide_seam: &mut decide_seam,
+                    decide_dense: &mut decide_dense,
+                },
+            )?;
+            self.step += 1;
+            return Ok(committed);
+        }
+
+        self.rpc(state.slot, 8 | 32, &[next], position)?;
         let committed = self.model.speculative_round(
             self.hip,
             self.stream,
@@ -442,8 +533,7 @@ impl Leader<'_, '_> {
             next,
             position,
             self.step * 256,
-            sample_target,
-            &mut decide,
+            SpecSample::Dense(&mut decide_dense),
         )?;
         self.step += 1;
         Ok(committed)
@@ -683,6 +773,41 @@ fn follower(
             )?;
             continue;
         }
+        if flags == CMD_SPEC_SEAM || flags == CMD_SPEC_SEAM_PEN {
+            ensure!(
+                tokens.len() == 1,
+                "speculative seam command needs one root token"
+            );
+            let seam_frame = peer.exchange().xchg_bytes("occamy.serve.seam_args", &[])?;
+            let (temp, base_penalties) = decode_seam_args(&seam_frame)?;
+            let mut decide_seam =
+                |_: usize, _: &[u32], _: &saber_serve::sampler::DeviceRow| {
+                    unreachable!("rank 1 waits for rank 0's seam decision")
+                };
+            let mut decide_dense = |_: usize, _: &[u32], _: Vec<f32>| {
+                unreachable!("rank 1 waits for rank 0's dense decision")
+            };
+            model.speculative_round(
+                hip,
+                stream,
+                ctx,
+                launcher,
+                collective,
+                peer,
+                slot,
+                tokens[0],
+                position,
+                step * 256,
+                SpecSample::Seam {
+                    temp,
+                    base_penalties,
+                    apply_penalties: flags == CMD_SPEC_SEAM_PEN,
+                    decide_seam: &mut decide_seam,
+                    decide_dense: &mut decide_dense,
+                },
+            )?;
+            continue;
+        }
         if flags & 4 != 0 {
             model.reset_slot(hip, stream, slot)?;
             continue;
@@ -719,6 +844,11 @@ fn follower(
             let mut decide = |_: usize, _: &[u32], _: Vec<f32>| {
                 unreachable!("rank 1 waits for rank 0's target decision")
             };
+            let sample = if flags & 32 != 0 {
+                SpecSample::Dense(&mut decide)
+            } else {
+                SpecSample::Greedy
+            };
             model.speculative_round(
                 hip,
                 stream,
@@ -730,8 +860,7 @@ fn follower(
                 tokens[0],
                 position,
                 step * 256,
-                flags & 32 != 0,
-                &mut decide,
+                sample,
             )?;
             continue;
         }

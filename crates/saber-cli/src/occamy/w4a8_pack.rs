@@ -565,6 +565,264 @@ pub fn run(
     Ok(())
 }
 
+/// Build a TP2 MXFP4 W4A8 pack from Occamy's standalone BF16 MTP safetensors file.
+pub fn run_mtp(
+    mtp_path: &Path,
+    out: &Path,
+    dry_run: bool,
+    rule: Rule,
+) -> anyhow::Result<()> {
+    const H: u64 = 2048;
+    const HD: u64 = 256;
+    const INTERMEDIATE: u64 = 512;
+    const LOCAL_EXPERTS: usize = 128;
+
+    let mtp = super::mtp::MtpFile::open(mtp_path)?;
+    // Verify expected dimensions before doing any quantization work.
+    let _ = mtp.whole("mtp.norm.weight", &[H])?;
+    let rank0_bytes = w4_trio_bytes(H, H)
+        + w4_trio_bytes(4608, H)
+        + w4_trio_bytes(H, H)
+        + (LOCAL_EXPERTS as u64 + 1)
+            * (w4_trio_bytes(2 * INTERMEDIATE, H) + w4_trio_bytes(H, INTERMEDIATE));
+    let rank1_bytes = w4_trio_bytes(H, H)
+        + w4_trio_bytes(4608, H)
+        + w4_trio_bytes(H, H)
+        + LOCAL_EXPERTS as u64
+            * (w4_trio_bytes(2 * INTERMEDIATE, H) + w4_trio_bytes(H, INTERMEDIATE));
+    println!(
+        "occamy-mtp-w4a8-pack: rule={rule:?} rank0={:.2} MiB rank1={:.2} MiB total={:.2} MiB",
+        rank0_bytes as f64 / (1u64 << 20) as f64,
+        rank1_bytes as f64 / (1u64 << 20) as f64,
+        (rank0_bytes + rank1_bytes) as f64 / (1u64 << 20) as f64,
+    );
+    if dry_run {
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(out)?;
+    let tier_id: [u8; 32] = Sha256::digest(
+        format!("occamy-mtp-w4a8:{rule:?}:tp2").as_bytes(),
+    )
+    .into();
+    let mut members = Vec::new();
+
+    // Shared small BF16 tensors (norms + routers).
+    let mut shared_items = Vec::new();
+    for (src, dst, shape) in [
+        ("mtp.norm.weight", "mtp.norm.weight", vec![H]),
+        (
+            "mtp.pre_fc_norm_embedding.weight",
+            "mtp.pre_fc_norm_embedding.weight",
+            vec![H],
+        ),
+        (
+            "mtp.pre_fc_norm_hidden.weight",
+            "mtp.pre_fc_norm_hidden.weight",
+            vec![H],
+        ),
+        (
+            "mtp.layers.0.input_layernorm.weight",
+            "model.language_model.layers.40.input_layernorm.weight",
+            vec![H],
+        ),
+        (
+            "mtp.layers.0.post_attention_layernorm.weight",
+            "model.language_model.layers.40.post_attention_layernorm.weight",
+            vec![H],
+        ),
+        (
+            "mtp.layers.0.self_attn.q_norm.weight",
+            "model.language_model.layers.40.self_attn.q_norm.weight",
+            vec![HD],
+        ),
+        (
+            "mtp.layers.0.self_attn.k_norm.weight",
+            "model.language_model.layers.40.self_attn.k_norm.weight",
+            vec![HD],
+        ),
+        (
+            "mtp.layers.0.mlp.gate.weight",
+            "model.language_model.layers.40.mlp.gate.weight",
+            vec![256, H],
+        ),
+        (
+            "mtp.layers.0.mlp.shared_expert_gate.weight",
+            "model.language_model.layers.40.mlp.shared_expert_gate.weight",
+            vec![1, H],
+        ),
+    ] {
+        let data = mtp.whole(src, &shape)?;
+        shared_items.push(PackItem {
+            name: dst.to_string(),
+            dtype: Dtype::BF16,
+            shape,
+            shard_kind: ShardKind::Replicated,
+            layout_id: LAYOUT_RAW,
+            data,
+        });
+    }
+    let shared_dir = out.join("shared");
+    std::fs::create_dir_all(&shared_dir)?;
+    let shared_pack = shared_dir.join("dense.pack");
+    let shared_tmp = shared_dir.join("dense.pack.tmp");
+    let shared_count = shared_items.len();
+    let shared_bytes = write_pack(&shared_tmp, 2, 0, tier_id, tier_id, &shared_items)?;
+    drop(shared_items);
+    std::fs::rename(&shared_tmp, &shared_pack)?;
+    let reader = PackReader::open(&shared_pack)?;
+    ensure!(reader.records().len() == shared_count, "shared record count mismatch");
+    reader.verify_all()?;
+    members.push(json!({
+        "placement": "shared",
+        "file": shared_pack,
+        "records": shared_count,
+        "bytes": shared_bytes,
+    }));
+
+    // Per-rank quantized W4A8 matrices (mtp.fc, fused qkv, o_proj, routed + shared experts).
+    for rank in 0u64..2 {
+        let mut jobs = Vec::with_capacity(3 + LOCAL_EXPERTS * 2 + 2);
+        jobs.push(QuantJob {
+            stem: "mtp.fc".into(),
+            n: H as usize,
+            k: H as usize,
+            shard: ShardKind::Dim1,
+            bf16: mtp.columns("mtp.fc.weight", H, 2 * H, rank * H, H)?,
+        });
+        let mut qkv = mtp.rows(
+            "mtp.layers.0.self_attn.q_proj.weight",
+            &[8192, H],
+            rank * 4096,
+            4096,
+        )?;
+        qkv.extend(mtp.rows(
+            "mtp.layers.0.self_attn.k_proj.weight",
+            &[512, H],
+            rank * 256,
+            256,
+        )?);
+        qkv.extend(mtp.rows(
+            "mtp.layers.0.self_attn.v_proj.weight",
+            &[512, H],
+            rank * 256,
+            256,
+        )?);
+        jobs.push(QuantJob {
+            stem: "layer.40.self_attn.qkv".into(),
+            n: 4608,
+            k: H as usize,
+            shard: ShardKind::Dim0Segments,
+            bf16: qkv,
+        });
+        jobs.push(QuantJob {
+            stem: "model.language_model.layers.40.self_attn.o_proj".into(),
+            n: H as usize,
+            k: H as usize,
+            shard: ShardKind::Dim1,
+            bf16: mtp.columns(
+                "mtp.layers.0.self_attn.o_proj.weight",
+                H,
+                2 * H,
+                rank * H,
+                H,
+            )?,
+        });
+        for local in 0..LOCAL_EXPERTS {
+            let global = rank as usize * LOCAL_EXPERTS + local;
+            jobs.push(QuantJob {
+                stem: format!("layer.40.expert.{global}.gate_up"),
+                n: (2 * INTERMEDIATE) as usize,
+                k: H as usize,
+                shard: ShardKind::Dim0,
+                bf16: mtp.rows(
+                    "mtp.layers.0.mlp.experts.gate_up_proj",
+                    &[256, 2 * INTERMEDIATE, H],
+                    global as u64,
+                    1,
+                )?,
+            });
+            jobs.push(QuantJob {
+                stem: format!("model.language_model.layers.40.mlp.experts.{global}.down_proj"),
+                n: H as usize,
+                k: INTERMEDIATE as usize,
+                shard: ShardKind::Dim0,
+                bf16: mtp.rows(
+                    "mtp.layers.0.mlp.experts.down_proj",
+                    &[256, H, INTERMEDIATE],
+                    global as u64,
+                    1,
+                )?,
+            });
+        }
+        if rank == 0 {
+            let mut shared_gu = mtp.whole(
+                "mtp.layers.0.mlp.shared_expert.gate_proj.weight",
+                &[INTERMEDIATE, H],
+            )?;
+            shared_gu.extend(mtp.whole(
+                "mtp.layers.0.mlp.shared_expert.up_proj.weight",
+                &[INTERMEDIATE, H],
+            )?);
+            jobs.push(QuantJob {
+                stem: "layer.40.mlp.shared_expert.gate_up".into(),
+                n: (2 * INTERMEDIATE) as usize,
+                k: H as usize,
+                shard: ShardKind::Replicated,
+                bf16: shared_gu,
+            });
+            jobs.push(QuantJob {
+                stem: "model.language_model.layers.40.mlp.shared_expert.down_proj".into(),
+                n: H as usize,
+                k: INTERMEDIATE as usize,
+                shard: ShardKind::Replicated,
+                bf16: mtp.whole(
+                    "mtp.layers.0.mlp.shared_expert.down_proj.weight",
+                    &[H, INTERMEDIATE],
+                )?,
+            });
+        }
+        let items = run_quant_jobs(jobs, rule)?;
+        let member = format!("rank{rank}");
+        let dir = out.join(&member);
+        std::fs::create_dir_all(&dir)?;
+        let pack_path = dir.join("dense.pack");
+        let tmp_path = dir.join("dense.pack.tmp");
+        let count = items.len();
+        let file_bytes = write_pack(&tmp_path, 2, rank as u32, tier_id, tier_id, &items)?;
+        drop(items);
+        std::fs::rename(&tmp_path, &pack_path)?;
+        let reader = PackReader::open(&pack_path)?;
+        ensure!(reader.records().len() == count, "{member} record count mismatch");
+        reader.verify_all()?;
+        println!(
+            "  {member}: {count} records, {:.2} MiB (verified)",
+            file_bytes as f64 / (1u64 << 20) as f64,
+        );
+        members.push(json!({
+            "placement": member,
+            "file": pack_path,
+            "records": count,
+            "bytes": file_bytes,
+        }));
+    }
+
+    std::fs::write(
+        out.join("manifest.json"),
+        serde_json::to_string_pretty(&json!({
+            "model": "occamy-1.0-mtp",
+            "tp": 2,
+            "ep": 2,
+            "quantization": "MXFP4_W4A8",
+            "rule": format!("{rule:?}"),
+            "tier_id": hex::encode(tier_id),
+            "members": members,
+        }))?,
+    )?;
+    println!("occamy-mtp-w4a8-pack: complete -> {}", out.display());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

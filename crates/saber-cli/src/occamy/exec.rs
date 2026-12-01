@@ -79,6 +79,29 @@ pub(super) struct SpeculativeToken {
 pub(super) type TargetDecision<'a> =
     dyn FnMut(usize, &[u32], Vec<f32>) -> anyhow::Result<SpeculativeToken> + 'a;
 
+pub(super) type SeamDecision<'a> =
+    dyn FnMut(usize, &[u32], &DeviceRow) -> anyhow::Result<Option<SpeculativeToken>> + 'a;
+
+pub(super) enum SpecSample<'a> {
+    Greedy,
+    Seam {
+        temp: f32,
+        base_penalties: Vec<u32>,
+        apply_penalties: bool,
+        decide_seam: &'a mut SeamDecision<'a>,
+        decide_dense: &'a mut TargetDecision<'a>,
+    },
+    Dense(&'a mut TargetDecision<'a>),
+}
+
+fn split_buf_offset(spec: &str) -> anyhow::Result<(&str, u64)> {
+    if let Some((name, off)) = spec.split_once('@') {
+        Ok((name, off.parse::<u64>().context("buffer byte offset")?))
+    } else {
+        Ok((spec, 0))
+    }
+}
+
 struct StateSnapshot {
     tokens: Vec<u32>,
     slot: usize,
@@ -195,6 +218,7 @@ struct StepStageLayout {
     cu: usize,
     cache_idx: usize,
     sidx: usize,
+    naccept: usize,
     has_init: usize,
     dr_temps: usize,
     dr_pen_ids: usize,
@@ -202,8 +226,9 @@ struct StepStageLayout {
 }
 
 impl StepStageLayout {
-    fn new(max_rows: usize, penalty_max: usize) -> Self {
+    fn new(max_rows: usize, penalty_max: usize, max_verify: usize) -> Self {
         let align16 = |n: usize| (n + 15) & !15;
+        let max_verify = max_verify.max(1);
         let mut off = 0usize;
         let mut alloc = |bytes: usize| -> usize {
             let start = off;
@@ -217,10 +242,11 @@ impl StepStageLayout {
         let seqused_k = alloc(4);
         let cu = alloc(8);
         let cache_idx = alloc(4);
-        let sidx = alloc(4);
+        let sidx = alloc(max_verify * 4);
+        let naccept = alloc(4);
         let has_init = alloc(1);
-        let dr_temps = alloc(4);
-        let dr_pen_ids = alloc(penalty_max * 4);
+        let dr_temps = alloc(max_verify * 4);
+        let dr_pen_ids = alloc(max_verify * penalty_max * 4);
         Self {
             ids,
             pos3,
@@ -230,6 +256,7 @@ impl StepStageLayout {
             cu,
             cache_idx,
             sidx,
+            naccept,
             has_init,
             dr_temps,
             dr_pen_ids,
@@ -675,27 +702,34 @@ pub(super) struct Model {
     pub(super) config: Qwen35MoeConfig,
     // Drop order: destroy captured graphs and sync events BEFORE freeing device buffers!
     decode_graphs: BTreeMap<usize, GraphExec>,
+    verify_graphs: BTreeMap<usize, GraphExec>,
+    mtp_graphs: BTreeMap<usize, GraphExec>,
     stage_done: Event,
     step_stage: PinnedBuf,
     stage_layout: StepStageLayout,
     stage_recorded: bool,
     capture_decode: bool,
     decode_warmed: bool,
+    verify_warmed: bool,
+    mtp_warmed: bool,
     head_rules: HeadRules,
     buffers: Buffers,
     pub(super) max_rows: usize,
     pub(super) max_requests: usize,
     max_ctx: usize,
     nbs: usize,
+    conv_slots: usize,
     conv_bytes: usize,
     state_bytes: usize,
+    slot_naccept: Vec<i32>,
     trace_layers: bool,
     quality: Option<QualityTrace>,
     fp8_experts: bool,
     w4a8_pack: bool,
     lm_head_w4: bool,
     pub(super) mtp: bool,
-    spec_depth: usize,
+    mtp_w4a8: bool,
+    pub(super) spec_depth: usize,
     drafts: BTreeMap<usize, Vec<u32>>,
     pub(super) prefix_cache_enabled: bool,
     prefix_cache: PrefixCache,
@@ -755,34 +789,47 @@ impl Model {
             "--fp8-experts and --w4a8-pack are mutually exclusive"
         );
         let head_rules = HeadRules::prod_head().map_err(|error| anyhow::anyhow!(error))?;
-        let stage_layout =
-            StepStageLayout::new(max_rows, head_rules.knobs.device_row_penalty_max as usize);
+        let mtp_enabled = args.mtp.is_some();
+        let max_verify = if mtp_enabled { 1 + args.spec_depth } else { 1 };
+        let conv_slots = if mtp_enabled { 3 + args.spec_depth } else { 3 };
+        let stage_layout = StepStageLayout::new(
+            max_rows,
+            head_rules.knobs.device_row_penalty_max as usize,
+            max_verify,
+        );
         let step_stage = hip.host_malloc(stage_layout.total_bytes as u64)?;
         let stage_done = hip.create_event(EventFlags::DisableTiming)?;
         let mut model = Self {
             rank: args.rank,
             config,
             decode_graphs: BTreeMap::new(),
+            verify_graphs: BTreeMap::new(),
+            mtp_graphs: BTreeMap::new(),
             stage_done,
             step_stage,
             stage_layout,
             stage_recorded: false,
             capture_decode: !args.no_capture,
             decode_warmed: false,
+            verify_warmed: false,
+            mtp_warmed: false,
             head_rules,
             buffers: Buffers::new(),
             max_rows,
             max_requests: args.max_requests,
             max_ctx: args.max_ctx as usize,
             nbs,
-            conv_bytes: CONV * 3 * 2,
+            conv_slots,
+            conv_bytes: CONV * conv_slots * 2,
             state_bytes: HV * GHD * GHD * 4,
+            slot_naccept: vec![1; args.max_requests],
             trace_layers: args.trace_layers,
             quality,
             fp8_experts,
             w4a8_pack,
             lm_head_w4: false,
-            mtp: args.mtp.is_some(),
+            mtp: mtp_enabled,
+            mtp_w4a8: false,
             spec_depth: args.spec_depth,
             drafts: BTreeMap::new(),
             prefix_cache_enabled: args.prefix_cache_mib > 0,
@@ -892,7 +939,54 @@ impl Model {
         Ok(model)
     }
 
+    #[inline]
+    fn layer_is_w4a8(&self, layer: u32) -> bool {
+        if layer < self.config.num_layers() {
+            self.w4a8_pack
+        } else {
+            self.mtp_w4a8
+        }
+    }
+
+    #[inline]
+    fn max_verify_rows(&self) -> usize {
+        if self.mtp {
+            1 + self.spec_depth
+        } else {
+            1
+        }
+    }
+
     fn load_mtp(&mut self, hip: &HipThread, stream: &Stream, path: &Path) -> anyhow::Result<()> {
+        if path.is_dir() {
+            let mut records = 0usize;
+            for shard in ["rank", "shared"] {
+                let pack_path = if shard == "rank" {
+                    path.join(format!("rank{}/dense.pack", self.rank))
+                } else {
+                    path.join("shared/dense.pack")
+                };
+                let reader = PackReader::open(&pack_path)?;
+                for index in 0..reader.records().len() {
+                    let name = reader.name(index).to_string();
+                    if self.rank == 1 && name.contains(".mlp.shared_expert.") {
+                        continue;
+                    }
+                    let bytes = reader.read_record(index)?;
+                    reader.check_hash(index, &bytes)?;
+                    self.buffers.bytes(hip, stream, name, &bytes)?;
+                    records += 1;
+                }
+            }
+            self.mtp_w4a8 = true;
+            if self.rank == 0 {
+                println!(
+                    "occamy MTP: loaded W4A8 drafter ({records} records), depth {}",
+                    self.spec_depth
+                );
+            }
+            return Ok(());
+        }
         let mtp = super::mtp::MtpFile::open(path)?;
         let rank = self.rank as u64;
         for name in [
@@ -1030,7 +1124,7 @@ impl Model {
 
     fn make_expert_tables(&mut self, hip: &HipThread, stream: &Stream) -> anyhow::Result<()> {
         for layer in 0..self.config.num_layers() + u32::from(self.mtp) {
-            let w4_layer = self.w4a8_pack && layer < self.config.num_layers();
+            let w4_layer = self.layer_is_w4a8(layer);
             for down in [false, true] {
                 let mut addresses = Vec::new();
                 for local in 0..LOCAL_EXPERTS + usize::from(self.rank == 0) {
@@ -1166,9 +1260,9 @@ impl Model {
             ("y".into(), bf16(row_cap, H)),
             (
                 "head_logits".into(),
-                (self.config.vocab_size as usize / 2) * 2,
+                self.max_verify_rows() * (self.config.vocab_size as usize / 2) * 2,
             ),
-            ("local_pick".into(), 4),
+            ("local_pick".into(), self.max_verify_rows() * 4),
             ("pos3".into(), 3 * m * 8),
             ("positions".into(), m * 8),
             ("slots".into(), m * 8),
@@ -1194,7 +1288,7 @@ impl Model {
                 self.buffers.zero(hip, stream, name, bytes)?;
             }
         }
-        if self.w4a8_pack {
+        if self.w4a8_pack || self.mtp_w4a8 {
             for (name, bytes) in [
                 ("normed_q".into(), m * H),
                 ("normed_s".into(), m * 4),
@@ -1223,7 +1317,10 @@ impl Model {
             ] {
                 self.buffers.zero(hip, stream, name.into(), m * H * 2)?;
             }
+            self.buffers
+                .zero(hip, stream, "mtp_in_hidden".into(), H * 2)?;
         }
+        let h0_slots = 1 + self.max_verify_rows();
         for slot in 0..self.max_requests {
             if self.mtp {
                 self.buffers
@@ -1248,7 +1345,7 @@ impl Model {
                             hip,
                             stream,
                             format!("state.{slot}.{layer}.h0"),
-                            2 * self.state_bytes,
+                            h0_slots * self.state_bytes,
                         )?;
                         self.buffers.zero(
                             hip,
@@ -1256,22 +1353,6 @@ impl Model {
                             format!("state.{slot}.{layer}.h1"),
                             self.state_bytes,
                         )?;
-                        if self.mtp {
-                            for step in 0..=self.spec_depth {
-                                for (suffix, bytes) in [
-                                    ("conv", self.convolution_state_bytes()),
-                                    ("h0", 2 * self.state_bytes),
-                                    ("h1", self.state_bytes),
-                                ] {
-                                    self.buffers.zero(
-                                        hip,
-                                        stream,
-                                        format!("verify.{slot}.{layer}.{step}.{suffix}"),
-                                        bytes,
-                                    )?;
-                                }
-                            }
-                        }
                     }
                     LayerKind::FullAttention => {
                         self.buffers.zero(
@@ -1307,16 +1388,17 @@ impl Model {
             .upload(hip, stream, "block_table", &block_table)?;
         self.buffers
             .upload(hip, stream, "naccept", &1i32.to_le_bytes())?;
-        // Device-row top-K sampling seam buffers (total ~3 KiB per rank).
+        // Device-row top-K sampling seam buffers (sized for up to max_verify_rows).
+        let mv = self.max_verify_rows();
         let pen_max = self.head_rules.knobs.device_row_penalty_max as usize;
         let seam_k = DEVICE_ROW_K as usize;
         for (name, bytes) in [
-            ("dr_temps".into(), 4),
-            ("dr_pen_ids".into(), pen_max * 4),
-            ("dr_top_values".into(), seam_k * 4),
-            ("dr_top_ids".into(), seam_k * 4),
-            ("dr_lse".into(), 2 * 4),
-            ("dr_pen_values".into(), pen_max * 4),
+            ("dr_temps".into(), mv * 4),
+            ("dr_pen_ids".into(), mv * pen_max * 4),
+            ("dr_top_values".into(), mv * seam_k * 4),
+            ("dr_top_ids".into(), mv * seam_k * 4),
+            ("dr_lse".into(), mv * 2 * 4),
+            ("dr_pen_values".into(), mv * pen_max * 4),
         ] {
             self.buffers.zero(hip, stream, name, bytes)?;
         }
@@ -1603,8 +1685,14 @@ impl Model {
         tokens: &[u32],
         position: usize,
         decode: bool,
+        naccept: i32,
     ) -> anyhow::Result<()> {
         let rows = tokens.len();
+        let sidx_len = if decode {
+            self.max_verify_rows()
+        } else {
+            1
+        };
         if self.stage_recorded {
             hip.sync_event(&self.stage_done)?;
         }
@@ -1626,7 +1714,11 @@ impl Model {
         host[l.cu..l.cu + 4].copy_from_slice(&0i32.to_le_bytes());
         host[l.cu + 4..l.cu + 8].copy_from_slice(&(rows as i32).to_le_bytes());
         host[l.cache_idx..l.cache_idx + 4].copy_from_slice(&(i32::from(decode)).to_le_bytes());
-        host[l.sidx..l.sidx + 4].copy_from_slice(&(i32::from(decode)).to_le_bytes());
+        for i in 0..sidx_len {
+            let slot_idx: i32 = if decode { (i + 1) as i32 } else { 0 };
+            host[l.sidx + i * 4..l.sidx + (i + 1) * 4].copy_from_slice(&slot_idx.to_le_bytes());
+        }
+        host[l.naccept..l.naccept + 4].copy_from_slice(&naccept.to_le_bytes());
         host[l.has_init] = u8::from(position > 0);
 
         let jobs = [
@@ -1698,6 +1790,15 @@ impl Model {
                 dev_offset: 0,
                 host: &self.step_stage,
                 host_offset: l.sidx as u64,
+                bytes: (sidx_len * 4) as u64,
+                kind: MemcpyKind::HostToDevice,
+                stream,
+            },
+            Job::MemcpyPinned {
+                dev: self.buffers.get("naccept")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.naccept as u64,
                 bytes: 4,
                 kind: MemcpyKind::HostToDevice,
                 stream,
@@ -1734,7 +1835,7 @@ impl Model {
         decode: bool,
     ) -> anyhow::Result<()> {
         let prefix = format!("model.language_model.layers.{layer}.self_attn");
-        let w4_layer = self.w4a8_pack && layer < self.config.num_layers();
+        let w4_layer = self.layer_is_w4a8(layer);
         if w4_layer {
             self.dense_w4a8(
                 stream,
@@ -1843,66 +1944,44 @@ impl Model {
             "multi-row decode is only valid for MTP verification"
         );
         let rules = SaberRules::occamy().map_err(|error| anyhow::anyhow!(error))?;
-        for row in 0..if canonical_verify { rows } else { 1 } {
-            let active_rows = if canonical_verify { 1 } else { rows };
-            let active_position = position + row;
-            if canonical_verify {
-                self.buffers.upload(
-                    hip,
-                    stream,
-                    "seqused_k",
-                    &((active_position + 1) as i32).to_le_bytes(),
-                )?;
-            }
-            let shape = AttnShape {
-                num_seqs: 1,
-                q_len: active_rows as u32,
-                live_rows: active_rows as u32,
-                q_heads: NQ as u32,
-                kv_heads: NKV as u32,
-                head_dim: HD as u32,
-                block_size: 16,
-                max_blocks: self.nbs as u32,
-                // Single-row decode keeps a constant bucket ceiling so HIP Graph capture is
-                // position-invariant (`splits = 1`; the kernel reads live length from `seqused_k`).
-                max_ctx: if decode && !canonical_verify {
-                    self.max_ctx as u32
-                } else {
-                    (active_position + active_rows) as u32
-                },
-                splits: u32::from(decode),
-                kv_dtype: KvDtype::Bf16,
-                kv_block_stride: block_elements as i64,
-                kv_head_stride: (16 * 2 * HD) as i64,
-                scale_bits: (1.0f32 / 16.0).to_bits(),
-                has_descales: false,
-                ragged_rows: 0,
-            };
-            let op = if decode {
-                Op::AttnDecode
+        let shape = AttnShape {
+            num_seqs: 1,
+            q_len: rows as u32,
+            live_rows: rows as u32,
+            q_heads: NQ as u32,
+            kv_heads: NKV as u32,
+            head_dim: HD as u32,
+            block_size: 16,
+            max_blocks: self.nbs as u32,
+            // Decode (M=1 and fixed-width MTP verify) keeps a constant bucket ceiling so HIP
+            // Graph capture is position-invariant (`splits = 1`; kernel reads `seqused_k`).
+            max_ctx: if decode {
+                self.max_ctx as u32
             } else {
-                Op::AttnPrefill { fp8_mode: 0 }
-            };
-            let attention =
-                resolve(op, Shape::Attn(shape), &rules).map_err(|error| anyhow::anyhow!(error))?;
-            let q = if canonical_verify {
-                format!("q@{}", row * NQ * HD * 2)
-            } else {
-                "q".into()
-            };
-            let core = if canonical_verify {
-                format!("core@{}", row * NQ * HD * 2)
-            } else {
-                "core".into()
-            };
-            let rebound = self.rebind_attention(attention, &kv_name, &q, &core)?;
+                (position + rows) as u32
+            },
+            splits: u32::from(decode),
+            kv_dtype: KvDtype::Bf16,
+            kv_block_stride: block_elements as i64,
+            kv_head_stride: (16 * 2 * HD) as i64,
+            scale_bits: (1.0f32 / 16.0).to_bits(),
+            has_descales: false,
+            ragged_rows: 0,
+        };
+        let op = if decode {
+            Op::AttnDecode
+        } else {
+            Op::AttnPrefill { fp8_mode: 0 }
+        };
+        let attention =
+            resolve(op, Shape::Attn(shape), &rules).map_err(|error| anyhow::anyhow!(error))?;
+        let rebound = self.rebind_attention(attention, &kv_name, "q", "core")?;
+        self.launch(stream, ctx, launcher, &rebound)?;
+        if decode {
+            let combine = saber_kernels::saber::attn_decode_combine(shape, &rules)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            let rebound = self.rebind_attention(combine, &kv_name, "q", "core")?;
             self.launch(stream, ctx, launcher, &rebound)?;
-            if decode {
-                let combine = saber_kernels::saber::attn_decode_combine(shape, &rules)
-                    .map_err(|error| anyhow::anyhow!(error))?;
-                let rebound = self.rebind_attention(combine, &kv_name, &q, &core)?;
-                self.launch(stream, ctx, launcher, &rebound)?;
-            }
         }
         if self.trace_layers {
             hip.sync_stream(stream)?;
@@ -2067,66 +2146,55 @@ impl Model {
                 !canonical_verify || self.mtp,
                 "multi-row decode is only valid for MTP verification"
             );
-            for row in 0..if canonical_verify { rows } else { 1 } {
-                if canonical_verify {
-                    self.buffers
-                        .upload(hip, stream, "cu", &[0, 0, 0, 0, 1, 0, 0, 0])?;
-                }
-                let projection = row * qkvz_stride * 2;
-                let ba_row = row * ba_stride * 2;
-                let activations = row * NQ * HD * 2;
-                let fused = descriptor(
-                    "saber_gdn_fused_update",
-                    "saber_gdn_fused_update_w4k128v128_ab1",
-                    [HV as u32, 1, 1],
-                    256,
-                    abi::SIG_SABER_GDN_FUSED_UPDATE,
-                    vec![
-                        buffer(&format!("proj@{projection}")),
-                        wide(qkvz_stride as i64),
-                        buffer(&format!("{prefix}.conv1d.weight")),
-                        null_buffer("bias"),
-                        buffer(&conv_state),
-                        wide((3 * CONV) as i64),
-                        wide(3),
-                        wide(1),
-                        scalar(3),
-                        buffer("cache_idx"),
-                        wide(1),
-                        buffer("naccept"),
-                        buffer("cu"),
-                        scalar(1),
-                        scalar(HV as i64),
-                        scalar(HK as i64),
-                        scalar(1),
-                        buffer(&format!("q@{activations}")),
-                        buffer(&format!("k@{activations}")),
-                        buffer(&format!("v@{activations}")),
-                        buffer(&format!("{ba_buf}@{}", ba_row + (ba_base_off + HV) * 2)),
-                        buffer(&format!("{ba_buf}@{}", ba_row + ba_base_off * 2)),
-                        wide(ba_stride as i64),
-                        buffer(&format!("{prefix}.A_log")),
-                        buffer(&format!("{prefix}.dt_bias")),
-                        buffer(&state),
-                        wide((HV * GHD * GHD) as i64),
-                        wide((GHD * GHD) as i64),
-                        buffer(&format!("core@{activations}")),
-                        buffer("sidx"),
-                        wide(1),
-                        ArgValue::F32 {
-                            fval: 1.0 / (GHD as f32).sqrt(),
-                        },
-                        ArgValue::F32 { fval: 20.0 },
-                        buffer("bar"),
-                        scalar(HV as i64),
-                        scalar(1),
-                    ],
-                )?;
-                self.launch(stream, ctx, launcher, &fused)?;
-                if canonical_verify {
-                    self.verification_layer_state(hip, stream, slot, layer, row, false)?;
-                }
-            }
+            let maxq = self.max_verify_rows();
+            let fused = descriptor(
+                "saber_gdn_fused_update",
+                "saber_gdn_fused_update_w4k128v128_ab1",
+                [HV as u32, 1, 1],
+                256,
+                abi::SIG_SABER_GDN_FUSED_UPDATE,
+                vec![
+                    buffer("proj"),
+                    wide(qkvz_stride as i64),
+                    buffer(&format!("{prefix}.conv1d.weight")),
+                    null_buffer("bias"),
+                    buffer(&conv_state),
+                    wide((self.conv_slots * CONV) as i64),
+                    wide(self.conv_slots as i64),
+                    wide(1),
+                    scalar(self.conv_slots as i64),
+                    buffer("cache_idx"),
+                    wide(1),
+                    buffer("naccept"),
+                    buffer("cu"),
+                    scalar(1),
+                    scalar(HV as i64),
+                    scalar(HK as i64),
+                    scalar(maxq as i64),
+                    buffer("q"),
+                    buffer("k"),
+                    buffer("v"),
+                    buffer(&format!("{ba_buf}@{}", (ba_base_off + HV) * 2)),
+                    buffer(&format!("{ba_buf}@{}", ba_base_off * 2)),
+                    wide(ba_stride as i64),
+                    buffer(&format!("{prefix}.A_log")),
+                    buffer(&format!("{prefix}.dt_bias")),
+                    buffer(&state),
+                    wide((HV * GHD * GHD) as i64),
+                    wide((GHD * GHD) as i64),
+                    buffer("core"),
+                    buffer("sidx"),
+                    wide(maxq as i64),
+                    ArgValue::F32 {
+                        fval: 1.0 / (GHD as f32).sqrt(),
+                    },
+                    ArgValue::F32 { fval: 20.0 },
+                    buffer("bar"),
+                    scalar(HV as i64),
+                    scalar(rows as i64),
+                ],
+            )?;
+            self.launch(stream, ctx, launcher, &fused)?;
         } else {
             let prep = descriptor(
                 "saber_gdn_conv",
@@ -2140,8 +2208,8 @@ impl Model {
                     buffer(&format!("{prefix}.conv1d.weight")),
                     null_buffer("bias"),
                     buffer(&conv_state),
-                    wide((3 * CONV) as i64),
-                    wide(3),
+                    wide((self.conv_slots * CONV) as i64),
+                    wide(self.conv_slots as i64),
                     wide(1),
                     buffer("cache_idx"),
                     wide(1),
@@ -2356,7 +2424,7 @@ impl Model {
             ],
         )?;
         self.launch(stream, ctx, launcher, &route)?;
-        if self.w4a8_pack && layer < self.config.num_layers() {
+        if self.layer_is_w4a8(layer) {
             return self.moe_w4a8_after_route(stream, ctx, launcher, layer, rows);
         }
         if self.fp8_experts && layer < self.config.num_layers() {
@@ -2746,6 +2814,64 @@ impl Model {
         self.head_row(hip, stream, ctx, launcher, rows - 1)
     }
 
+    pub(super) fn head_rows(
+        &mut self,
+        hip: &HipThread,
+        stream: &Stream,
+        ctx: &LaunchCtx<'_>,
+        launcher: &mut Launcher,
+        rows: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            rows > 0 && rows <= self.max_verify_rows(),
+            "head_rows {rows} exceeds max_verify_rows {}",
+            self.max_verify_rows()
+        );
+        let half = self.config.vocab_size as usize / 2;
+        if self.lm_head_w4 {
+            self.dense_w4a8(
+                stream,
+                ctx,
+                launcher,
+                "normed_q",
+                "normed_s",
+                "lm_head.w4",
+                "head_logits",
+                rows,
+                half,
+                H,
+            )?;
+        } else {
+            self.dense(
+                hip,
+                stream,
+                ctx,
+                launcher,
+                "normed",
+                "lm_head.weight",
+                "head_logits",
+                rows,
+                half,
+                H,
+                half,
+            )?;
+        }
+        let launch = descriptor(
+            "head",
+            "saber_argmax_bf16",
+            [rows as u32, 1, 1],
+            256,
+            abi::SIG_ARGMAX,
+            vec![
+                buffer("head_logits"),
+                buffer("local_pick"),
+                scalar(half as i64),
+                wide(half as i64),
+            ],
+        )?;
+        self.launch(stream, ctx, launcher, &launch)
+    }
+
     pub(super) fn head_row(
         &mut self,
         hip: &HipThread,
@@ -2815,63 +2941,207 @@ impl Model {
     ) -> anyhow::Result<()> {
         let rows = tokens.len();
         ensure!(self.mtp && rows > 0 && rows <= self.max_rows);
-        self.stage_step(hip, stream, tokens, position, decode)?;
+        self.stage_step(hip, stream, tokens, position, decode, 1)?;
+        if decode
+            && rows == 1
+            && with_head
+            && !self.trace_layers
+            && self.quality.is_none()
+            && self.capture_decode
+        {
+            let (src_name, src_off) = split_buf_offset(hidden)?;
+            self.buffers
+                .copy(hip, stream, "mtp_in_hidden", 0, src_name, src_off, (H * 2) as u64)?;
+            if !self.mtp_warmed {
+                self.mtp_forward_body(
+                    hip,
+                    stream,
+                    ctx,
+                    launcher,
+                    collective,
+                    slot,
+                    rows,
+                    position,
+                    true,
+                    "mtp_in_hidden",
+                    true,
+                )?;
+                self.mtp_warmed = true;
+                return Ok(());
+            }
+            if !self.mtp_graphs.contains_key(&slot) {
+                hip.sync_stream(stream)?;
+                hip.begin_capture(stream, StreamCaptureMode::ThreadLocal)?;
+                let body_res = self.mtp_forward_body(
+                    hip,
+                    stream,
+                    ctx,
+                    launcher,
+                    collective,
+                    slot,
+                    rows,
+                    position,
+                    true,
+                    "mtp_in_hidden",
+                    true,
+                );
+                let graph = match hip.end_capture(stream) {
+                    Ok(graph) => graph,
+                    Err(cap_err) => {
+                        body_res?;
+                        return Err(cap_err.into());
+                    }
+                };
+                body_res?;
+                let exec = hip.instantiate(&graph)?;
+                self.mtp_graphs.insert(slot, exec);
+            }
+            let exec = self
+                .mtp_graphs
+                .get(&slot)
+                .context("captured mtp graph missing")?;
+            hip.graph_launch(exec, stream)?;
+            return Ok(());
+        }
+        self.mtp_forward_body(
+            hip, stream, ctx, launcher, collective, slot, rows, position, decode, hidden, with_head,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_forward_body(
+        &mut self,
+        hip: &HipThread,
+        stream: &Stream,
+        ctx: &LaunchCtx<'_>,
+        launcher: &mut Launcher,
+        collective: &Collective,
+        slot: usize,
+        rows: usize,
+        position: usize,
+        decode: bool,
+        hidden: &str,
+        with_head: bool,
+    ) -> anyhow::Result<()> {
         self.embed(stream, ctx, launcher, collective, rows)?;
-        self.add_norm(
-            stream,
-            ctx,
-            launcher,
-            "zeros",
-            "res0",
-            "mtp.pre_fc_norm_embedding.weight",
-            "mtp_ne",
-            "mid",
-            rows,
-        )?;
-        self.add_norm(
-            stream,
-            ctx,
-            launcher,
-            "zeros",
-            hidden,
-            "mtp.pre_fc_norm_hidden.weight",
-            "mtp_nh",
-            "mid",
-            rows,
-        )?;
-        self.dense(
-            hip,
-            stream,
-            ctx,
-            launcher,
-            if self.rank == 0 { "mtp_ne" } else { "mtp_nh" },
-            "mtp.fc.weight",
-            "mtp_fc",
-            rows,
-            H,
-            H,
-            H,
-        )?;
-        collective.reduce(
-            stream,
-            ctx,
-            launcher,
-            &self.buffers,
-            "mtp_fc",
-            "mtp_res",
-            rows * H,
-        )?;
-        self.add_norm(
-            stream,
-            ctx,
-            launcher,
-            "zeros",
-            "mtp_res",
-            "model.language_model.layers.40.input_layernorm.weight",
-            "normed",
-            "mid",
-            rows,
-        )?;
+        if self.mtp_w4a8 {
+            if self.rank == 0 {
+                self.add_rms_quant(
+                    stream,
+                    ctx,
+                    launcher,
+                    "zeros",
+                    "res0",
+                    "mtp.pre_fc_norm_embedding.weight",
+                    "normed_q",
+                    "normed_s",
+                    "mtp_ne",
+                    rows,
+                )?;
+            } else {
+                self.add_rms_quant(
+                    stream,
+                    ctx,
+                    launcher,
+                    "zeros",
+                    hidden,
+                    "mtp.pre_fc_norm_hidden.weight",
+                    "normed_q",
+                    "normed_s",
+                    "mtp_nh",
+                    rows,
+                )?;
+            }
+            self.dense_w4a8(
+                stream,
+                ctx,
+                launcher,
+                "normed_q",
+                "normed_s",
+                "mtp.fc.w4",
+                "mtp_fc",
+                rows,
+                H,
+                H,
+            )?;
+            collective.reduce(
+                stream,
+                ctx,
+                launcher,
+                &self.buffers,
+                "mtp_fc",
+                "mtp_res",
+                rows * H,
+            )?;
+            self.add_rms_quant(
+                stream,
+                ctx,
+                launcher,
+                "zeros",
+                "mtp_res",
+                "model.language_model.layers.40.input_layernorm.weight",
+                "normed_q",
+                "normed_s",
+                "mid",
+                rows,
+            )?;
+        } else {
+            self.add_norm(
+                stream,
+                ctx,
+                launcher,
+                "zeros",
+                "res0",
+                "mtp.pre_fc_norm_embedding.weight",
+                "mtp_ne",
+                "mid",
+                rows,
+            )?;
+            self.add_norm(
+                stream,
+                ctx,
+                launcher,
+                "zeros",
+                hidden,
+                "mtp.pre_fc_norm_hidden.weight",
+                "mtp_nh",
+                "mid",
+                rows,
+            )?;
+            self.dense(
+                hip,
+                stream,
+                ctx,
+                launcher,
+                if self.rank == 0 { "mtp_ne" } else { "mtp_nh" },
+                "mtp.fc.weight",
+                "mtp_fc",
+                rows,
+                H,
+                H,
+                H,
+            )?;
+            collective.reduce(
+                stream,
+                ctx,
+                launcher,
+                &self.buffers,
+                "mtp_fc",
+                "mtp_res",
+                rows * H,
+            )?;
+            self.add_norm(
+                stream,
+                ctx,
+                launcher,
+                "zeros",
+                "mtp_res",
+                "model.language_model.layers.40.input_layernorm.weight",
+                "normed",
+                "mid",
+                rows,
+            )?;
+        }
         self.attention(hip, stream, ctx, launcher, slot, 40, rows, position, decode)?;
         collective.reduce(
             stream,
@@ -2893,6 +3163,20 @@ impl Model {
             "mtp_mid",
             rows,
         )?;
+        if self.mtp_w4a8 {
+            self.add_rms_quant(
+                stream,
+                ctx,
+                launcher,
+                "reduced",
+                "mtp_res",
+                "model.language_model.layers.40.post_attention_layernorm.weight",
+                "moe_q",
+                "moe_s",
+                "mtp_mid",
+                rows,
+            )?;
+        }
         self.moe(hip, stream, ctx, launcher, 40, rows)?;
         collective.reduce(
             stream,
@@ -2903,17 +3187,7 @@ impl Model {
             "reduced",
             rows * H,
         )?;
-        self.add_norm(
-            stream,
-            ctx,
-            launcher,
-            "reduced",
-            "mtp_mid",
-            "mtp.norm.weight",
-            "normed",
-            &format!("mtp.{slot}.hidden"),
-            rows,
-        )?;
+        let out_hidden = format!("mtp.{slot}.hidden");
         if with_head && self.lm_head_w4 {
             self.add_rms_quant(
                 stream,
@@ -2924,12 +3198,28 @@ impl Model {
                 "mtp.norm.weight",
                 "normed_q",
                 "normed_s",
-                &format!("mtp.{slot}.hidden"),
+                &out_hidden,
+                rows,
+            )?;
+        } else {
+            self.add_norm(
+                stream,
+                ctx,
+                launcher,
+                "reduced",
+                "mtp_mid",
+                "mtp.norm.weight",
+                "normed",
+                &out_hidden,
                 rows,
             )?;
         }
         if with_head {
-            self.head(hip, stream, ctx, launcher, rows)?;
+            if decode && rows > 1 {
+                self.head_rows(hip, stream, ctx, launcher, rows)?;
+            } else {
+                self.head(hip, stream, ctx, launcher, rows)?;
+            }
         }
         Ok(())
     }
@@ -3018,51 +3308,6 @@ impl Model {
         Ok(())
     }
 
-    fn verification_layer_state(
-        &self,
-        hip: &HipThread,
-        stream: &Stream,
-        slot: usize,
-        layer: u32,
-        step: usize,
-        commit: bool,
-    ) -> anyhow::Result<()> {
-        ensure!(step <= self.spec_depth, "invalid verification state step");
-        ensure!(self.config.layers[layer as usize] == LayerKind::Gdn);
-        for suffix in ["conv", "h0", "h1"] {
-            let state = format!("state.{slot}.{layer}.{suffix}");
-            let verify = format!("verify.{slot}.{layer}.{step}.{suffix}");
-            let (destination, source) = if commit {
-                (state, verify)
-            } else {
-                (verify, state)
-            };
-            let bytes = match suffix {
-                "conv" => self.convolution_state_bytes(),
-                "h0" => 2 * self.state_bytes,
-                _ => self.state_bytes,
-            };
-            self.buffers
-                .copy(hip, stream, &destination, 0, &source, 0, bytes as u64)?;
-        }
-        Ok(())
-    }
-
-    fn verification_state(
-        &self,
-        hip: &HipThread,
-        stream: &Stream,
-        slot: usize,
-        step: usize,
-    ) -> anyhow::Result<()> {
-        for layer in 0..self.config.num_layers() {
-            if self.config.layers[layer as usize] == LayerKind::Gdn {
-                self.verification_layer_state(hip, stream, slot, layer, step, true)?;
-            }
-        }
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn speculative_round(
         &mut self,
@@ -3076,8 +3321,7 @@ impl Model {
         next: u32,
         position: usize,
         step: u32,
-        sample_target: bool,
-        decide: &mut TargetDecision<'_>,
+        sample: SpecSample<'_>,
     ) -> anyhow::Result<Vec<SpeculativeToken>> {
         let drafts = self
             .drafts
@@ -3096,6 +3340,7 @@ impl Model {
             position + verification.len() <= self.max_ctx,
             "MTP verification exceeds --max-ctx"
         );
+        let rows = verification.len();
         self.forward_slot(
             hip,
             stream,
@@ -3106,42 +3351,117 @@ impl Model {
             &verification,
             position,
             true,
-            false,
+            true,
         )?;
-        let mut target = Vec::with_capacity(verification.len());
-        for row in 0..verification.len() {
-            self.head_row(hip, stream, ctx, launcher, row)?;
-            if sample_target {
-                let logits = self.logits(hip, stream, peer, step + 64 + row as u32)?;
-                let local = if self.rank == 0 {
-                    decide(row, &drafts, logits)?
-                } else {
-                    SpeculativeToken {
-                        token: 0,
-                        logprobs: None,
-                    }
-                };
-                let theirs = peer.exchange().xchg_bytes(
-                    &format!("occamy.target.{step}", step = step + 96 + row as u32),
-                    &local.token.to_le_bytes(),
-                )?;
-                ensure!(theirs.len() == 4, "peer target frame");
-                let token = if self.rank == 0 {
-                    local.token
-                } else {
-                    u32::from_le_bytes(theirs.try_into().unwrap())
-                };
-                target.push(SpeculativeToken {
+        let target: Vec<SpeculativeToken> = match sample {
+            SpecSample::Greedy => self
+                .pick_rows(hip, stream, peer, rows, step + 64)?
+                .into_iter()
+                .map(|token| SpeculativeToken {
                     token,
-                    logprobs: local.logprobs,
-                });
-            } else {
-                target.push(SpeculativeToken {
-                    token: self.pick(hip, stream, peer, step + 64 + row as u32)?,
                     logprobs: None,
-                });
+                })
+                .collect(),
+            SpecSample::Seam {
+                temp,
+                base_penalties,
+                apply_penalties,
+                decide_seam,
+                decide_dense,
+            } => {
+                let mut row_penalties: Vec<Vec<u32>> = Vec::with_capacity(rows);
+                for row in 0..rows {
+                    let mut ids = base_penalties.clone();
+                    if apply_penalties {
+                        for &d in &drafts[..row] {
+                            if !ids.contains(&d) {
+                                ids.push(d);
+                            }
+                        }
+                    }
+                    row_penalties.push(ids);
+                }
+                let device_rows = self.sample_seam_rows(
+                    hip,
+                    stream,
+                    ctx,
+                    launcher,
+                    peer,
+                    step + 64,
+                    temp,
+                    &row_penalties,
+                )?;
+                let mut out = Vec::with_capacity(rows);
+                for row in 0..rows {
+                    let seam_choice = if self.rank == 0 {
+                        decide_seam(row, &drafts, &device_rows.as_ref().unwrap()[row])?
+                    } else {
+                        None
+                    };
+                    let need_dense = u8::from(self.rank == 0 && seam_choice.is_none());
+                    let peer_flag = peer.exchange().xchg_bytes(
+                        &format!("occamy.spec_fb.{step}.{row}"),
+                        &[need_dense],
+                    )?;
+                    let do_dense = need_dense != 0 || peer_flag.first().copied().unwrap_or(0) != 0;
+                    if do_dense {
+                        let logits = self.logits_row(hip, stream, peer, row, step + 80 + row as u32)?;
+                        if self.rank == 0 {
+                            out.push(decide_dense(row, &drafts, logits)?);
+                        } else {
+                            out.push(SpeculativeToken {
+                                token: 0,
+                                logprobs: None,
+                            });
+                        }
+                    } else if self.rank == 0 {
+                        out.push(seam_choice.unwrap());
+                    } else {
+                        out.push(SpeculativeToken {
+                            token: 0,
+                            logprobs: None,
+                        });
+                    }
+                }
+                let mine: Vec<u8> = out.iter().flat_map(|t| t.token.to_le_bytes()).collect();
+                let theirs = peer
+                    .exchange()
+                    .xchg_bytes(&format!("occamy.spec_ids.{step}"), &mine)?;
+                ensure!(theirs.len() == rows * 4, "peer spec_ids frame");
+                if self.rank != 0 {
+                    for (row, bytes) in theirs.chunks_exact(4).enumerate() {
+                        out[row].token = u32::from_le_bytes(bytes.try_into().unwrap());
+                    }
+                }
+                out
             }
-        }
+            SpecSample::Dense(decide) => {
+                let mut out = Vec::with_capacity(rows);
+                for row in 0..rows {
+                    let logits = self.logits_row(hip, stream, peer, row, step + 64 + row as u32)?;
+                    let local = if self.rank == 0 {
+                        decide(row, &drafts, logits)?
+                    } else {
+                        SpeculativeToken {
+                            token: 0,
+                            logprobs: None,
+                        }
+                    };
+                    out.push(local);
+                }
+                let mine: Vec<u8> = out.iter().flat_map(|t| t.token.to_le_bytes()).collect();
+                let theirs = peer
+                    .exchange()
+                    .xchg_bytes(&format!("occamy.spec_ids.{step}"), &mine)?;
+                ensure!(theirs.len() == rows * 4, "peer spec_ids frame");
+                if self.rank != 0 {
+                    for (row, bytes) in theirs.chunks_exact(4).enumerate() {
+                        out[row].token = u32::from_le_bytes(bytes.try_into().unwrap());
+                    }
+                }
+                out
+            }
+        };
         let target_ids: Vec<u32> = target.iter().map(|decision| decision.token).collect();
         let accepted = accepted_draft_count(&target_ids, &drafts);
         let committed = target[..=accepted].to_vec();
@@ -3150,7 +3470,9 @@ impl Model {
                 "occamy MTP verify: position={position} input={verification:?} drafts={drafts:?} target={target_ids:?} accepted={accepted}"
             );
         }
-        self.verification_state(hip, stream, slot, accepted)?;
+        // Zero-copy GDN rollback/commit: next verify round reads from slot `accepted + 1`
+        // and conv offset `accepted` via `naccept = accepted + 1`.
+        self.slot_naccept[slot] = (accepted + 1) as i32;
         let next = committed.last().unwrap().token;
         let next_position = position + committed.len();
         let hidden = format!("target_hidden@{}", accepted * H * 2);
@@ -3320,6 +3642,7 @@ impl Model {
         hip.run_batch(&jobs)?;
         drop(jobs);
         self.drafts.remove(&slot);
+        self.slot_naccept[slot] = 1;
         self.prefix_cache.clock += 1;
         self.prefix_cache.entries[index].used = self.prefix_cache.clock;
         self.cache_hits += 1;
@@ -3368,6 +3691,7 @@ impl Model {
                 .fill(hip, stream, &format!("mtp.{slot}.hidden"), 0)?;
             self.drafts.remove(&slot);
         }
+        self.slot_naccept[slot] = 1;
         self.buffers.fill(hip, stream, "bar", 0)?;
         hip.sync_stream(stream)?;
         Ok(())
@@ -3411,7 +3735,11 @@ impl Model {
             rows <= self.max_rows,
             "{rows} rows exceeds the resident scratch"
         );
-        self.stage_step(hip, stream, tokens, position, decode)?;
+        if !decode {
+            self.slot_naccept[slot] = 1;
+        }
+        let naccept = if decode { self.slot_naccept[slot] } else { 1 };
+        self.stage_step(hip, stream, tokens, position, decode, naccept)?;
         if decode
             && rows == 1
             && with_head
@@ -3450,6 +3778,45 @@ impl Model {
                 .decode_graphs
                 .get(&slot)
                 .context("captured decode graph missing")?;
+            hip.graph_launch(exec, stream)?;
+            return Ok(());
+        }
+        if decode
+            && self.mtp
+            && rows == 1 + self.spec_depth
+            && with_head
+            && !self.trace_layers
+            && self.quality.is_none()
+            && self.capture_decode
+        {
+            if !self.verify_warmed {
+                self.forward_body(
+                    hip, stream, ctx, launcher, collective, slot, rows, position, true, true,
+                )?;
+                self.verify_warmed = true;
+                return Ok(());
+            }
+            if !self.verify_graphs.contains_key(&slot) {
+                hip.sync_stream(stream)?;
+                hip.begin_capture(stream, StreamCaptureMode::ThreadLocal)?;
+                let body_res = self.forward_body(
+                    hip, stream, ctx, launcher, collective, slot, rows, position, true, true,
+                );
+                let graph = match hip.end_capture(stream) {
+                    Ok(graph) => graph,
+                    Err(cap_err) => {
+                        body_res?;
+                        return Err(cap_err.into());
+                    }
+                };
+                body_res?;
+                let exec = hip.instantiate(&graph)?;
+                self.verify_graphs.insert(slot, exec);
+            }
+            let exec = self
+                .verify_graphs
+                .get(&slot)
+                .context("captured verify graph missing")?;
             hip.graph_launch(exec, stream)?;
             return Ok(());
         }
@@ -3631,7 +3998,11 @@ impl Model {
             )?;
         }
         if with_head {
-            self.head(hip, stream, ctx, launcher, rows)?;
+            if decode && rows > 1 {
+                self.head_rows(hip, stream, ctx, launcher, rows)?;
+            } else {
+                self.head(hip, stream, ctx, launcher, rows)?;
+            }
         }
         Ok(())
     }
@@ -3707,6 +4078,49 @@ impl Model {
         let other_logit = u16::from_le_bytes([theirs[4], theirs[5]]);
         let mine_better = bf16_pick_better(id, logit, other_id, other_logit);
         Ok(if mine_better { id } else { other_id })
+    }
+
+    pub(super) fn pick_rows(
+        &self,
+        hip: &HipThread,
+        stream: &Stream,
+        peer: &RankPeer,
+        rows: usize,
+        step: u32,
+    ) -> anyhow::Result<Vec<u32>> {
+        ensure!(rows > 0 && rows <= self.max_verify_rows());
+        let half = self.config.vocab_size / 2;
+        hip.sync_stream(stream)?;
+        let local_bytes = self.buffers.download(hip, stream, "local_pick", rows * 4)?;
+        let head_buf = self.buffers.get("head_logits")?;
+        let mut mine = Vec::with_capacity(rows * 8);
+        let mut my_ids = Vec::with_capacity(rows);
+        let mut my_bits = Vec::with_capacity(rows);
+        for (row, chunk) in local_bytes.chunks_exact(4).enumerate() {
+            let local = u32::from_le_bytes(chunk.try_into().unwrap());
+            let mut logit_bytes = [0u8; 2];
+            let byte_off = (row as u64 * u64::from(half) + u64::from(local)) * 2;
+            hip.memcpy_d2h_at_blocking(&mut logit_bytes, head_buf, byte_off, stream)?;
+            let logit = u16::from_le_bytes(logit_bytes);
+            let id = local + self.rank * half;
+            my_ids.push(id);
+            my_bits.push(logit);
+            mine.extend_from_slice(&id.to_le_bytes());
+            mine.extend_from_slice(&logit.to_le_bytes());
+            mine.extend_from_slice(&[0, 0]);
+        }
+        let theirs = peer
+            .exchange()
+            .xchg_bytes(&format!("occamy.pick_rows.{step}"), &mine)?;
+        ensure!(theirs.len() == rows * 8, "peer pick_rows frame");
+        let mut out = Vec::with_capacity(rows);
+        for (row, frame) in theirs.chunks_exact(8).enumerate() {
+            let other_id = u32::from_le_bytes(frame[0..4].try_into().unwrap());
+            let other_logit = u16::from_le_bytes([frame[4], frame[5]]);
+            let mine_better = bf16_pick_better(my_ids[row], my_bits[row], other_id, other_logit);
+            out.push(if mine_better { my_ids[row] } else { other_id });
+        }
+        Ok(out)
     }
 
     pub(super) fn seam_penalty_max(&self) -> usize {
@@ -3829,6 +4243,152 @@ impl Model {
         Ok(Some(row))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sample_seam_rows(
+        &mut self,
+        hip: &HipThread,
+        stream: &Stream,
+        ctx: &LaunchCtx<'_>,
+        launcher: &mut Launcher,
+        peer: &RankPeer,
+        step: u32,
+        temp: f32,
+        row_penalties: &[Vec<u32>],
+    ) -> anyhow::Result<Option<Vec<DeviceRow>>> {
+        let rows = row_penalties.len();
+        ensure!(rows > 0 && rows <= self.max_verify_rows());
+        let half = self.config.vocab_size / 2;
+        let base = self.rank * half;
+        let pen_stride = row_penalties.iter().map(Vec::len).max().unwrap_or(0);
+        ensure!(
+            pen_stride <= self.seam_penalty_max(),
+            "penalty_ids length {pen_stride} exceeds device_row_penalty_max {}",
+            self.seam_penalty_max()
+        );
+        if self.stage_recorded {
+            hip.sync_event(&self.stage_done)?;
+        }
+        let l = self.stage_layout;
+        let host = self.step_stage.as_mut_slice();
+        for row in 0..rows {
+            host[l.dr_temps + row * 4..l.dr_temps + (row + 1) * 4]
+                .copy_from_slice(&temp.to_le_bytes());
+            if pen_stride > 0 {
+                let row_off = l.dr_pen_ids + row * pen_stride * 4;
+                for i in 0..pen_stride {
+                    let local_col: i32 = match row_penalties[row].get(i).copied() {
+                        Some(id) if id >= base && id < base + half => (id - base) as i32,
+                        _ => -1,
+                    };
+                    host[row_off + i * 4..row_off + (i + 1) * 4]
+                        .copy_from_slice(&local_col.to_le_bytes());
+                }
+            }
+        }
+        let mut jobs = Vec::with_capacity(3);
+        jobs.push(Job::MemcpyPinned {
+            dev: self.buffers.get("dr_temps")?,
+            dev_offset: 0,
+            host: &self.step_stage,
+            host_offset: l.dr_temps as u64,
+            bytes: (rows * 4) as u64,
+            kind: MemcpyKind::HostToDevice,
+            stream,
+        });
+        if pen_stride > 0 {
+            jobs.push(Job::MemcpyPinned {
+                dev: self.buffers.get("dr_pen_ids")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.dr_pen_ids as u64,
+                bytes: (rows * pen_stride * 4) as u64,
+                kind: MemcpyKind::HostToDevice,
+                stream,
+            });
+        }
+        jobs.push(Job::RecordEvent {
+            event: &self.stage_done,
+            stream,
+        });
+        hip.run_batch(&jobs)?;
+        self.stage_recorded = true;
+
+        let shape = HeadShape {
+            rows: rows as u32,
+            cols: half,
+            src_stride: i64::from(half),
+            vocab: (0, 0),
+        };
+        let desc = head::resolve(
+            HeadOp::DeviceRow {
+                penalties: pen_stride as u32,
+            },
+            shape,
+            &self.head_rules,
+        )
+        .map_err(|error| anyhow::anyhow!(error))?;
+        let mut binds = ArgBindings::new(BindingShape::new(0, 0, 0));
+        binds.bind("logits", self.buffers.addr("head_logits")?);
+        binds.bind("temps", self.buffers.addr("dr_temps")?);
+        binds.bind("pen_ids", self.buffers.addr("dr_pen_ids")?);
+        binds.bind("top_values", self.buffers.addr("dr_top_values")?);
+        binds.bind("top_ids", self.buffers.addr("dr_top_ids")?);
+        binds.bind("lse", self.buffers.addr("dr_lse")?);
+        binds.bind("pen_values", self.buffers.addr("dr_pen_values")?);
+        launcher.dispatch_one(ctx, &desc, &binds, stream)?;
+
+        let k = DEVICE_ROW_K as usize;
+        hip.sync_stream(stream)?;
+        let vals = self
+            .buffers
+            .download(hip, stream, "dr_top_values", rows * k * 4)?;
+        let ids = self
+            .buffers
+            .download(hip, stream, "dr_top_ids", rows * k * 4)?;
+        let lse = self.buffers.download(hip, stream, "dr_lse", rows * 8)?;
+        let pen_vals = if pen_stride > 0 {
+            self.buffers
+                .download(hip, stream, "dr_pen_values", rows * pen_stride * 4)?
+        } else {
+            Vec::new()
+        };
+        let mut mine = Vec::new();
+        for (row, pens) in row_penalties.iter().enumerate() {
+            let p_bytes = if pens.is_empty() {
+                &[][..]
+            } else {
+                &pen_vals[row * pen_stride * 4..(row * pen_stride + pens.len()) * 4]
+            };
+            mine.extend_from_slice(&encode_seam_frame(
+                &vals[row * k * 4..(row + 1) * k * 4],
+                &ids[row * k * 4..(row + 1) * k * 4],
+                &lse[row * 8..(row + 1) * 8],
+                p_bytes,
+            ));
+        }
+        let theirs = peer
+            .exchange()
+            .xchg_bytes(&format!("occamy.seam_rows.{step}"), &mine)?;
+        if self.rank != 0 {
+            return Ok(None);
+        }
+        ensure!(theirs.len() == mine.len(), "peer seam_rows frame length mismatch");
+        let has_temp_lse = temp > 0.0;
+        let mut out = Vec::with_capacity(rows);
+        let mut off = 0usize;
+        for pens in row_penalties {
+            let len = (2 * k + 2 + pens.len()) * 4;
+            let s0 = decode_seam_shard(&mine[off..off + len], 0, half, k, has_temp_lse, pens)?;
+            let s1 =
+                decode_seam_shard(&theirs[off..off + len], half, half, k, has_temp_lse, pens)?;
+            let row = merge_shards(&[s0, s1], pens, k, self.config.vocab_size as usize)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            out.push(row);
+            off += len;
+        }
+        Ok(Some(out))
+    }
+
     pub(super) fn logits(
         &self,
         hip: &HipThread,
@@ -3836,10 +4396,27 @@ impl Model {
         peer: &RankPeer,
         step: u32,
     ) -> anyhow::Result<Vec<f32>> {
+        self.logits_row(hip, stream, peer, 0, step)
+    }
+
+    pub(super) fn logits_row(
+        &self,
+        hip: &HipThread,
+        stream: &Stream,
+        peer: &RankPeer,
+        row: usize,
+        step: u32,
+    ) -> anyhow::Result<Vec<f32>> {
+        ensure!(row < self.max_verify_rows());
+        let row_bytes = self.config.vocab_size as usize;
         hip.sync_stream(stream)?;
-        let mine =
-            self.buffers
-                .download(hip, stream, "head_logits", self.config.vocab_size as usize)?;
+        let mut mine = vec![0u8; row_bytes];
+        hip.memcpy_d2h_at_blocking(
+            &mut mine,
+            self.buffers.get("head_logits")?,
+            (row * row_bytes) as u64,
+            stream,
+        )?;
         let theirs = peer
             .exchange()
             .xchg_bytes(&format!("occamy.logits.{step}"), &mine)?;
@@ -4014,9 +4591,6 @@ pub fn run(hip: &HipThread, args: &ExecArgs) -> anyhow::Result<Vec<u32>> {
     let mut accepted_rounds = 0usize;
     while output.len() < args.decode as usize {
         if model.mtp {
-            let mut decide = |_: usize, _: &[u32], _: Vec<f32>| {
-                unreachable!("the token harness uses the plain greedy verifier")
-            };
             let committed = model.speculative_round(
                 hip,
                 &stream,
@@ -4028,8 +4602,7 @@ pub fn run(hip: &HipThread, args: &ExecArgs) -> anyhow::Result<Vec<u32>> {
                 next,
                 position,
                 step * 256,
-                false,
-                &mut decide,
+                SpecSample::Greedy,
             )?;
             accepted_rounds += usize::from(committed.len() > 1);
             position += committed.len();
@@ -4183,7 +4756,7 @@ mod tests {
 
     #[test]
     fn step_stage_layout_aligns_and_keeps_ranges_disjoint() {
-        let l = StepStageLayout::new(64, 256);
+        let l = StepStageLayout::new(64, 256, 4);
         let spans = [
             (l.ids, 64 * 4),
             (l.pos3, 3 * 64 * 8),
