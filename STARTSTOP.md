@@ -1,13 +1,15 @@
 # Native Saber: start, stop, and JayNet connection
 
-This guide covers the host-native 27B, Flash-Next, and Inkling configurations and the validated Occamy text preview:
+This guide covers the host-native launchers in `/srv/saber-jaynet-dev`:
 
 | Configuration | Model ID | GPUs | Default context | Startup command |
 |---|---|---|---|---|
 | Qwen3.8-27B TP1 | `Qwen3.8` | GPU 0 | 65,536 | `tools/serve_27b_native.sh --tp 1` |
 | Qwen3.8 Flash-Next TP2 | `Qwen3.8-Flash-Next` | GPUs 0 and 1 | 262,144 | `tools/serve_flashnext_native.sh` |
 | Inkling 2 Mini TP2 | `Inkling-2-Mini` | GPUs 0 and 1 | 262,144 | `tools/serve_inkling_native.sh` |
-| Occamy TP2 | `occamy-1.0` / `occamy` | GPUs 0 and 1 | 8,192 | `saber occamy-exec --serve 18099` |
+| DaisyRose-27B TP2 | `DaisyRose-27B` | GPUs 0 and 1 | 262,144 | `tools/serve_daisyrose_native.sh --dflash` |
+| Occamy 1.0 TP2 (W4A8 + MTP) | `occamy-1.0` / `occamy` | GPUs 0 and 1 | 262,144 | `tools/serve_occamy_native.sh` |
+| Ripple-65B Preview TP2 | `Ripple-65B-Preview` / `ripple` | GPUs 0 and 1 | 131,072 | `tools/ripple_serve_native.sh` |
 
 The 27B, Flash-Next, and Inkling servers:
 
@@ -161,15 +163,19 @@ DAISY_PACK=/srv/models/saber-models/saber-packs/daisyrose-27b-macaq-w4a8-tp2-bf1
   tools/serve_daisyrose_native.sh --no-build
 ```
 
-This is target-only, one sequence, 262,144 context. For the existing FP8 DFlash2
-pack, use 131,072 context and verify widths 1,8 (the launcher's DFlash defaults):
+This is target-only, one sequence, 262,144 context. For DFlash2, `--dflash`
+also defaults to 262,144 context with `SPEC_TREE=ancestor9` (greedy and
+sampled tree verification), `DRAFTER_STORE=deferred`, `SABER_IU8_KS_TARGET=32`,
+and bit-exact P27-1d split prefill AllReduce overlap (~18.8 GiB/rank KV
+headroom after the 1.09 GiB TP2 IPC `ar_scratch` reclamation):
 
 ```bash
 DAISY_PACK=/srv/models/saber-models/saber-packs/daisyrose-27b-macaq-w4a8-tp2-bf16head \
   tools/serve_daisyrose_native.sh --no-build --dflash
 ```
 
-The MXFP4 rollback needs only
+Set `SPEC_TREE=off SPEC_TREE_SAMPLED=off` to fall back to chain-of-7
+verification. The MXFP4 rollback needs only
 `DAISY_PACK=/srv/models/saber-models/saber-packs/daisyrose-27b-mxfp4-tp2-bf16head`.
 Use `DAISY_DRAFT` to override its companion pack. Readiness and shutdown follow
 the same `/v1/models` and process-group procedure as the other native servers.
@@ -201,10 +207,10 @@ reproduction of upstream's unpublished eval harness. Raw responses and summaries
 are under `target/macaq-daisyrose-27b/quality/results/`; the server exited cleanly
 on process-group SIGINT and released both GPUs.
 
-Automatic tool choice passed; one forced single-function probe returned an empty
-parsed message and still needs isolation. The W4A8 pack and its JayNet preset
-reference therefore remain experimental pending that investigation and a
-production-selection decision.
+Forced single-function `tool_choice`, stop-string aborts, DFlash EOS counting,
+and incremental streaming tool-argument parsing were subsequently fixed, and
+dual-cut leading-system (`CutKind::Sys`) plus conversation-boundary prefix
+snapshots were added to `saber-sched`.
 
 ### DaisyRose parameters
 
@@ -213,10 +219,13 @@ production-selection decision.
 | `DAISY_PACK` | `/srv/models/saber-models/saber-packs/daisyrose-27b-mxfp4-tp2-bf16head` | Target pack directory |
 | `DAISY_DRAFT` | `/srv/models/saber-models/saber-packs/daisyrose-27b-dflash2-tp2-bf16head` | Optional DFlash2 pack |
 | `DAISY_CHECKPOINT` | `/srv/models/saber-models/models/DaisyRose-27B-BF16` | Tokenizer/config source |
-| `MAX_CTX` | `262144`; `131072` with `--dflash` | Tokens per sequence |
+| `MAX_CTX` | `262144` (target-only and `--dflash`) | Tokens per sequence |
 | `MAX_SEQS` | `1` | Concurrent requests |
-| `WIDTHS` | `1`; `1,8` with `--dflash` | Verify widths |
-| `--dflash` | Off | Enable the existing FP8 DFlash2 companion |
+| `SPEC_TREE` / `SPEC_TREE_SAMPLED` | `ancestor9` / `on` (`--dflash`) | Tree verification (`off` = chain-of-7) |
+| `DRAFTER_STORE` | `deferred` (`--dflash`) | Last-chunk drafter context store |
+| `SABER_IU8_KS_TARGET` | `32` | W4A8-iu8 decode split-K block target |
+| `PREFILL_AR_OVERLAP` / `AR_FORM` | `1024` / `split` | Bit-exact P27-1d split prefill AllReduce overlap |
+| `--dflash` | Off | Enable the DFlash2 drafter companion |
 | `SERVED_NAME` | `DaisyRose-27B` | Served model ID |
 
 ## Engine failure behavior
@@ -350,16 +359,22 @@ target/release/saber serve --help
 | `FN_ELASTIC_KV_MAX` | `0.5` | Extra elastic KV VRAM per rank in GiB |
 | `FN_EXPERTS` | `tp2` | Expert layout; `ep` is the alternative |
 | `FN_AGENT_DEFAULTS` | `1` | Enable agent-load tuning; set `0` to omit its flags |
+| `FN_PREFIX_TREE_CUTS` | `asst` | Assistant-boundary prefix-tree cut rule (isolated in drive-cache keys via `pcache_tree_tag`) |
+| `CHAT_TEMPLATE` | `$SABER_REPO/tools/templates/daisyrose_trailing_system.jinja` | Trailing-system template passed as `--fn-chat-template` |
 | `FN_OUT` | `$SABER_SHARED/serve-flashnext/run` | Engine result/output directory |
 | `HIP_DEVICES` | `0,1` | Exactly two physical HIP device indices |
 | `HOST` | `127.0.0.1` | HTTP bind address passed as `--fn-host` |
 | `MODEL` | `Qwen3.8-Flash-Next` | Served model ID passed as `--fn-served-name` |
 
-With `FN_AGENT_DEFAULTS=1`, the launcher adds these unless explicitly overridden:
+`serve_flashnext_native.sh` raises `ulimit -Sn 65536` automatically so 131-shard
+checkpoints do not hit `EMFILE` (`os error 24`), and prefix-cache hits are
+reported in `usage.prompt_tokens_details.cached_tokens`. With
+`FN_AGENT_DEFAULTS=1`, the launcher adds these unless explicitly overridden:
 
 ```text
 --fn-kv-lazy 1024
 --fn-prefix-tree-ram-gib 4.5
+--fn-prefix-tree-cuts asst
 --fn-prefill-yield 1
 --fn-ring-idle
 --fn-kv-admit-slab-tokens 338592
@@ -415,122 +430,109 @@ Useful pass-through serving options:
 
 Prefix-cache hits populate `usage.prompt_tokens_details.cached_tokens` on non-streaming and streaming responses. The 256K JayNet preset enables one node and disables the drafter to fit it; the standalone launcher defaults to drafter-on/cache-off. The real JayNet acceptance passed non-streaming and streaming tool calls, tool-result follow-up, separated reasoning, and exact cold/warm output parity. The third identical 204-token prompt reported `cached_tokens: 194`, including on a streamed fourth request. The 256K cache/no-drafter boot uses 22.77 GiB per rank. SIGTERM through JayNet stopped both ranks and released the GPUs.
 
-## Occamy FP8 TP2 (validated text serving)
+## Occamy 1.0 TP2 (MXFP4 W4A8 + W4A8-MTP)
 
-Occamy uses a separate command rather than either launcher above. The recommended configuration uses official block-128 FP8 routed experts, BF16 dense/shared weights and KV, and FP32 GDN state. All weights are VRAM-resident on both GPUs:
+The recommended Occamy configuration runs from self-contained **MXFP4 W4A8**
+target (`17.97 GiB`) and **W4A8-MTP** draft (`430 MiB`) packs on two consecutive
+GPUs via `tools/serve_occamy_native.sh`:
 
 ```bash
 cd /srv/saber-jaynet-dev
 /opt/rocm/bin/rocm-smi --showpids  # confirm both cards are free first
-LD_LIBRARY_PATH=/opt/rocm/lib ./target/release/saber occamy-exec \
-  --fp8-experts /srv/saber-fork/packs/occamy-fp8-all-layers \
-  --serve 18099 --max-ctx 262144 --max-rows 64 --max-requests 1 \
-  --hip-lib /opt/rocm/lib/libamdhip64.so.7
+OCCAMY_W4A8_PACK=/srv/models/saber-models/saber-packs/occamy-1.0-mxfp4-w4a8 \
+  OCCAMY_MTP=/srv/models/saber-models/saber-packs/occamy-1.0-mtp-mxfp4-w4a8 \
+  SPEC_DEPTH=2 HOST=127.0.0.1 PORT=8090 \
+  tools/serve_occamy_native.sh --no-build
 ```
 
-Rank 0 spawns rank 1 automatically. Startup takes about 25-30 seconds with the packs in page cache. Wait for `occamy listening`, then check:
+Rank 0 spawns rank 1 automatically. Wait for `occamy listening`, then check:
 
 ```bash
-curl -fsS http://127.0.0.1:18099/v1/models
+curl -fsS http://127.0.0.1:8090/v1/models
 ```
 
-The model IDs are `occamy-1.0` and the alias `occamy`. Stop with `Ctrl-C` in the foreground terminal and confirm that both ranks exit. The process-group procedure above is also appropriate for a service manager; do not kill only one rank.
+The default model ID is `occamy-1.0` (with alias `occamy`). Stop with `Ctrl-C`
+in the foreground terminal (or SIGINT to the process group) and confirm both
+ranks release the GPUs.
 
-For validated speculative decoding, add the official BF16 MTP head. Depth 1 is recommended because it was fastest in the short-context benchmark:
+### Building W4A8 packs
 
 ```bash
-LD_LIBRARY_PATH=/opt/rocm/lib ./target/release/saber occamy-exec \
-  --fp8-experts /srv/saber-fork/packs/occamy-fp8-all-layers \
-  --mtp /srv/models/radconv/mtp/mtp-trained.safetensors --spec-depth 1 \
-  --serve 18099 --max-ctx 262144 --max-rows 64 --max-requests 1 \
-  --hip-lib /opt/rocm/lib/libamdhip64.so.7
+./target/release/saber occamy-w4a8-pack \
+  --checkpoint /path/to/occamy-1.0-bf16 \
+  --out /srv/models/saber-models/saber-packs/occamy-1.0-mxfp4-w4a8
+
+./target/release/saber occamy-mtp-w4a8-pack \
+  --mtp /path/to/mtp-trained.safetensors \
+  --out /srv/models/saber-models/saber-packs/occamy-1.0-mtp-mxfp4-w4a8
 ```
 
-MTP preserves ordinary target-model behavior for greedy and sampled requests, including temperature/top-p/top-k/min-p, presence/frequency/repetition penalties, logprobs, deterministic seeds, and streaming. Plain greedy requests retain the argmax fast path. Other requests use dense target logits and the ordinary sampler at every verification position; rank 0 makes the sampling decision and synchronizes rank 1. Sampled verification is target-first and uses position-keyed random draws, not probability-ratio acceptance, so seeded output does not change with the speculative schedule.
+Both builders refuse to overwrite an existing directory and write SHA-256
+manifests. The self-contained target pack bundles config, tokenizer, and chat
+template so the source BF16 checkpoint does not need to stay on disk after
+packing.
 
-Depths 1, 2, and 3 matched all 32 ordinary FP8 token IDs in the 2048-token plain-greedy harness; depth 1 decoded at 69.36 tok/s versus 60.06 without MTP. The expanded serving matrix matched ordinary decoding exactly, including floating-point logprobs, for seven 64-token cases and five 256-token cases at both depths 1 and 2. However, the new dense paths are currently a correctness feature rather than a speedup: at depth 1, 256-token MTP/control ratios were 0.95x for greedy penalties, 0.91x for greedy logprobs, 0.89x for temperature 1, and 0.86x for the combined sampled case. Depth 2 was slower. Omit `--mtp` for sampled, logprob, or penalty-heavy serving when throughput is the priority. Full-context MTP allocation passed at 21.39 GiB on rank 0, but MTP throughput at a real 256K prompt has not been measured.
+### Capabilities, performance, and parameters
 
-The server has an exact-token prefix cache with a default 4096 MiB budget per rank. It snapshots KV and GDN convolution/recurrent state at `prompt_len - 1`, restores the longest compatible prefix, and always prefills at least the final prompt token to regenerate logits. Identical repeated prompts and shared conversation prefixes can therefore hit without caching sampled answers. MTP-ready entries also snapshot the draft head's KV and are used for MTP requests only when compatible. Entries are device-resident and LRU-evicted. Set `--prefix-cache-mib 0` to disable caching or choose another per-rank budget. Rank 0 logs `occamy prefix cache: hit ...` and `miss ...`.
-
-GPU validation passed at 8192 context. Repeated 31-token greedy MTP prompts hit 30/31 tokens; three 5303-token prompts hit 5302/5303 tokens and produced exactly the same 24-token responses cold and warm. Mean request latency fell from 3.467 seconds cold to 0.502 seconds warm, a 6.90x speedup including generation. Cached greedy MTP, seeded sampled, streaming, shared-prefix follow-up, and shorter-generation responses all matched a separate `--prefix-cache-mib 0` server exactly. An overlapping two-slot ordinary-decoding test restored 21/22 tokens into the other slot, and both 96-token responses matched the uncached control. LRU eviction kept the test cache within its 1 GiB budget. These are short-context measurements, not real 256K cache-throughput results.
-
-The additive FP8 pack was built from `Accio-Lab/occamy-1.0-FP8` (E4M3 values and FP32 128x128 block scales). Rebuild it without changing the BF16 packs:
-
-```bash
-./target/release/saber occamy-fp8-pack --all-layers \
-  --checkpoint /srv/models/radconv/occamy-1.0-FP8 \
-  --out /srv/saber-fork/packs/occamy-fp8-all-layers
-```
-
-The output directory must not already exist. A two-layer pack for focused probes can be built by omitting `--all-layers`.
-
-For the original BF16 executor, omit `--fp8-experts`. BF16 uses pinned host memory for vocabulary tables and shared experts and supports only 8192 context with one slot or 512 context with two slots; it does not fit 256K. The two-request BF16 command is:
-
-```bash
-LD_LIBRARY_PATH=/opt/rocm/lib ./target/release/saber occamy-exec \
-  --serve 18099 --max-ctx 512 --max-rows 64 --max-requests 2 \
-  --hip-lib /opt/rocm/lib/libamdhip64.so.7
-```
-
-Capabilities and limits:
-
-- Text-only FP8/BF16 TP2. Vision is not implemented.
-- Optional MTP uses canonical per-token attention/GDN decode verification, batched projections/MoE, per-step recurrent snapshots, and longest-prefix acceptance. Greedy, target-first sampled, penalty, logprob, non-streaming, and streaming responses matched ordinary decoding exactly. MTP requires one request slot; its dense verifier is currently slower as detailed above.
-- Greedy and non-greedy sampling support temperature, `top_p`, `top_k`, `min_p`, presence/frequency/repetition penalties, and deterministic `seed`.
-- Completion logprobs are supported. For chat, request `"logprobs": true` and `"top_logprobs": N`; prompt logprobs are refused.
-- Non-streaming and SSE streaming responses work. One choice per request (`n: 1`) is required. Qwen3 reasoning and XML tool-call parsers are enabled, including automatic tool choice. OpenAI tool-call argument strings are decoded to objects before template rendering, so follow-up requests with tool history work. Both the config's `<|endoftext|>` and the tokenizer's `<|im_end|>` are stop tokens and are not emitted as answer text.
-- `--max-requests` allocates independent KV/GDN state slots. Requests advance round-robin by prefill chunk or decode token; GPU execution is serialized, not batch-fused. Additional requests queue when all slots are occupied. Startup IPC waits are bounded, but serving disables the read deadline so five idle minutes do not kill rank 1.
-- BF16 concurrency checks passed: two seeded requests at 512 context matched isolated outputs, three simultaneous submissions completed with two slots, and slot reuse preserved determinism. FP8 uses one request slot at 256K in the validated configuration.
-
-Useful parameters:
+- **Execution (`v0.10.0`–`v0.11.1`):** MXFP4 W4A8 routed/dense/MTP weights,
+  FP32 GDN state, BF16 KV, zero-rollback multi-row GDN (`state_len_max = 3 +
+  spec_depth`) and causal multi-query Attention verify, batched seam sampling
+  (`CMD_SPEC_SEAM` / `CMD_SPEC_SEAM_PEN`), HIP-Graph capture for verify and
+  draft passes (`--no-capture` opt-out), and multi-split (`splits=64`) KV decode
+  attention.
+- **Measured on 2× R9700 (`v0.11.1`, W4A8 + W4A8-MTP `SPEC_DEPTH=2`, 262K
+  context):** **236.6 tok/s @ 2K** and **223.9 tok/s @ 16K** decode,
+  **252–260 tok/s** greedy code, **~199 tok/s** sampled chat, and **0.36 s**
+  tool calls.
+- **Prefix cache & OpenAI plane:** device-resident exact-token prefix cache
+  (`--prefix-cache-mib`, default `4096` MiB/rank; `0` disables) reporting
+  `usage.prompt_tokens_details.cached_tokens`; greedy and sampled decoding with
+  penalties, seeds, completion logprobs, SSE streaming, Qwen3 reasoning, and
+  XML tool calls/history. Single-slot (`MAX_REQUESTS=1`) is required with MTP.
+- **Legacy FP8/BF16 fallback:** omit `OCCAMY_W4A8_PACK` and set `OCCAMY_FP8`,
+  `OCCAMY_LAYERS`, `OCCAMY_GLOBALS`, and `OCCAMY_CHECKPOINT` (plus optional
+  BF16 `OCCAMY_MTP` safetensors file).
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `--serve PORT` | Off | Start the OpenAI server; without it, run the token-ID harness |
-| `--host HOST` | `127.0.0.1` | HTTP bind address; keep loopback for JayNet |
-| `--served-name NAME` | `occamy-1.0` | Primary model ID; `occamy` is always an alias |
-| `--fp8-experts PATH` | None | Additive official FP8 routed-expert pack; also makes all weights VRAM-resident |
-| `--max-ctx N` | `8192` | Per-request prompt + generation limit; use `262144` for full context |
-| `--max-rows N` | `64` | Prefill rows per chunk, 1..64; not a prompt-length limit |
-| `--max-requests N` | `1` | Independent request-state slots, 1..4, subject to VRAM |
-| `--prefix-cache-mib N` | `4096` | Per-rank device prefix-cache budget; `0` disables caching |
-| `--layers PATH` | `/srv/saber-fork/packs/occamy-bf16-all-layers` | BF16 dense/shared weights; routed records are replaced by `--fp8-experts` |
-| `--globals PATH` | `/srv/saber-fork/packs/occamy-bf16-globals` | Verified embedding/head packs |
-| `--checkpoint PATH` | `/srv/models/radconv/occamy-1.0` | Config, tokenizer, and chat template |
-| `--device N` | `0` | Rank 0 GPU; spawned rank 1 uses N + 1 |
-| `--trace-layers` | Off | Synchronize and log each layer, attention stage, and kernel dispatch |
-| `--tokens IDS` | Empty | Token-ID harness input when not serving; long inputs are chunked |
-| `--token-end N` | None | Harness-only generated IDs 1..N, avoiding a huge command-line argument |
-| `--decode N` | `1` | Tokens generated by the token-ID harness |
-| `--quality-reference PATH` | None | Compare token harness residuals and generated IDs with a saved CPU reference |
-| `--mtp PATH` | Disabled | Official separate BF16 drafter; enables greedy speculative decoding |
-| `--spec-depth N` | `2` | Draft tokens per round, 1..3; use `1` for the best measured throughput |
+| `OCCAMY_W4A8_PACK` | Unset | Self-contained MXFP4 W4A8 target pack directory (recommended) |
+| `OCCAMY_MTP` | Unset | W4A8-MTP pack directory (or legacy BF16 `.safetensors` file) |
+| `SPEC_DEPTH` | `1` (use `2` for W4A8-MTP) | Draft tokens per verification round (`1..3`) |
+| `MAX_CTX` | `262144` | Per-request prompt + generation limit |
+| `MAX_ROWS` | `64` | Prefill rows per chunk (`1..64`) |
+| `MAX_REQUESTS` | `1` | Independent request-state slots (`1` required with MTP) |
+| `HOST` / `PORT` | `127.0.0.1` / `8090` | HTTP bind address and port |
+| `MODEL` | `occamy-1.0` | Served model ID (`occamy` is always an alias) |
+| `CHAT_TEMPLATE` | Bundled in pack | Optional Jinja template override |
+| `--no-capture` | Graph capture on | Pass-through flag to disable HIP-Graph capture/replay |
+| `--prefix-cache-mib N` | `4096` | Pass-through per-rank prefix-cache budget (`0` disables) |
 
-Example request:
+## Ripple-65B Preview TP2 (experimental)
+
+Single-request TP2 server for `Ripple-65B-Preview` + `DFlash2` (`131,072`
+maximum validated context; 256K exceeds drafter position/VRAM limits). NVFP4→MXFP4
+target conversion and BF16→FP8 drafter conversion are lossy.
 
 ```bash
-curl -fsS http://127.0.0.1:18099/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"occamy-1.0","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":32,"stream":false}'
+cd /srv/saber-jaynet-dev
+/opt/rocm/bin/rocm-smi --showpids
+PORT=8080 MAX_CTX=131072 tools/ripple_serve_native.sh --no-build
 ```
 
-The independent full-model CPU reference uses the original safetensors checkpoint directly and needs no Python packages:
-
-```bash
-./target/release/saber occamy-quality \
-  --tokens 1,2,3 --decode 4 \
-  --out /srv/saber-fork/occamy-quality-run
-
-LD_LIBRARY_PATH=/opt/rocm/lib ./target/release/saber occamy-exec \
-  --fp8-experts /srv/saber-fork/packs/occamy-fp8-all-layers \
-  --tokens 1,2,3 --decode 4 --max-ctx 128 --max-rows 2 \
-  --quality-reference /srv/saber-fork/occamy-quality-run \
-  --hip-lib /opt/rocm/lib/libamdhip64.so.7
-```
-
-The output directory must not already exist. The 3-token/four-decode and 33-token/four-decode references matched TP2 exactly, including small-chunk prefill and persistent decode state. Real chat output is coherent after the GDN SiLU correction.
-
-Measured with FP8: both four-token references matched exactly; a 2048-token prompt ran at 1541.05 prompt tokens/s and 60.03 decode tokens/s over 31 steps. The 262,144-token allocation uses about 20 GiB per rank, far below the 31.86 GiB available per card. A real 262,140-token prompt plus four generated tokens completed successfully in 686.163 seconds: 685.230 seconds of prefill (382.56 prompt tokens/s) and 3.21 decode tokens/s at the full boundary. The 60 tok/s figure is for short context, not 256K. BF16 measured 234.32 prompt tokens/s and 2.20 decode tokens/s, so FP8 is the recommended configuration. These are single-request benchmarks, not sustained multi-user results. JayNet integration is still not deployed and requires separate approval.
+- **Default assets:** target pack
+  `/srv/models/saber-models/saber-packs/ripple-65b-preview-mxfp4-tp2`, drafter
+  `/srv/models/saber-models/saber-packs/ripple-65b-dflash2-fp8-runtime-tp2`,
+  metadata checkpoint `/srv/models/saber-models/models/Ripple-65B-Preview-NVFP4`
+  (source safetensors removed; reconversion requires redownloading).
+- **Overrides:** `--target-only`, `HOST` (`127.0.0.1`), `PORT`, `SERVED_NAME`
+  (`Ripple-65B-Preview`, aliases `ripple` / `ripple-65b`), `MAX_CTX` (`131072`),
+  `MAX_ROWS` (`64`), `RIPPLE_PACK`, `RIPPLE_DRAFT`, `RIPPLE_CHECKPOINT`,
+  `HIP_DEVICES` (`0,1`).
+- **Limits & stop:** greedy prefix cache covers one conversation with a 4,096-token
+  local-attention preservation ring (sampled requests use full prefill);
+  supports Qwen3 reasoning/tools, `cached_tokens` telemetry, sampling/penalties,
+  and completion logprobs. Stop with Ctrl-C or SIGINT/SIGTERM to the rank-0
+  leader PID and verify both GPUs are released.
 
 ## Minimal API smoke test
 

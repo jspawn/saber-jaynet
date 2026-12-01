@@ -2,20 +2,29 @@
 
 ## Current status
 
-Occamy has passed real-weight, full-layer BF16 reference parity for GDN layer 0 and full-attention layer 3 on both TP2 rank layouts. The strict config reader, packs, dense projections, BF16 KV append, GQA8 attention, FP32-state GDN path, and BF16 MoE path are implemented.
+Occamy 1.0 runs natively on TP2 (two R9700s) from self-contained **MXFP4 W4A8**
+(`saber occamy-w4a8-pack`, 17.97 GiB) and **W4A8-MTP** (`saber
+occamy-mtp-w4a8-pack`, 430 MiB, `SPEC_DEPTH=2`) packs with zero-rollback
+multi-row GDN and causal Attention verify, batched seam sampling, HIP-Graph
+capture (`--no-capture` opt-out), multi-split (`splits=64`) KV decode
+attention, device-resident prefix caching with `cached_tokens` telemetry, and a
+262,144-token configured context (`v0.10.0`–`v0.11.1`). The legacy four-directory
+FP8-expert / BF16-dense path remains supported as a fallback.
 
-The text-only TP2 executor and OpenAI preview are servable. Independent full-model references match generated IDs through chunked prefill and decode, real chat output is coherent, sampling and independent request-state slots are validated, and an 8000-token prompt completed at 8192 context. The recommended configuration is now official block-128 FP8 routed experts with BF16 dense/shared weights and KV; every weight is VRAM-resident and the full 262,144-token context allocates successfully. A loopback-safe JayNet preset and native launcher are prepared in `/srv/orch-dev`; no live GPU delegation has been tested.
+Measured on 2× R9700 (`v0.11.1`, W4A8 + W4A8-MTP `spec_depth=2`): **236.6 tok/s
+@ 2K** and **223.9 tok/s @ 16K** decode, **252–260 tok/s** greedy code,
+**~199 tok/s** sampled chat, and **0.36 s** tool calls. Registered in JayNet as
+`brain-occamy-w4a8-saber-tp2` via `tools/serve_occamy_native.sh`.
 
 This is an architecture port, not a conversion of existing GGUF or `.rad` files.
 
-- Integrated checkout: `/srv/saber-jaynet-dev`
-- Integration branch: `jaynet-integration`
-- Original upstream base: `c8a1e84b39e73363495e549d480a6f6c3893800c`; integrated onto `1da27661b3bf8a702a7532c8d17651de8c635e44`
-- BF16 checkpoint: `/srv/models/radconv/occamy-1.0` (approximately 66 GB)
-- Official FP8 checkpoint: `/srv/models/radconv/occamy-1.0-FP8` (E4M3, FP32 128x128 scales)
-- Scope: **text only, TP2, FP8 experts + BF16 dense/shared/KV, MTP disabled, vision off**
-
-The branch also contains earlier uncommitted native/JayNet launcher work. Do not reset or clean the working tree, and do not commit, push, deploy, or restart JayNet without explicit approval.
+- Integrated checkout: `/srv/saber-jaynet-dev` (`jaynet-integration`)
+- Active packs: `/srv/models/saber-models/saber-packs/occamy-1.0-mxfp4-w4a8` and
+  `/srv/models/saber-models/saber-packs/occamy-1.0-mtp-mxfp4-w4a8` (source BF16
+  and MTP safetensors under `/srv/models/radconv/` were removed after SHA-256
+  pack verification)
+- Scope: **text only, TP2, MXFP4 W4A8 target + W4A8-MTP (`spec_depth=2`), BF16
+  KV, FP32 GDN state, vision off**
 
 ## Model facts
 
@@ -273,10 +282,39 @@ GPU validation passed with FP8 at 8192 context:
 - Long-prompt inserts triggered LRU eviction while reported cache memory remained within the 1 GiB test budget. Disabling the cache produced no cache log lines.
 - All test servers were stopped and no KFD processes remained. Real 256K prefix-cache throughput is still unmeasured.
 
+## MXFP4 W4A8, W4A8-MTP, HIP Graphs, and multi-split KV decode (`v0.10.0`–`v0.11.1`)
+
+- **`v0.9.0` (Tier-1 decode & telemetry):** exact-size split-K / `row_tok`
+  memsets, one-time constant-table upload, batched async `PinnedBuf` step
+  staging, 6-byte signed-BF16 greedy pick, `saber_device_row_bf16` top-64 seam
+  with zero-recompute dense fallback, per-slot M=1 HIP-Graph capture/replay
+  (`--no-capture` opt-out), `cached_tokens` telemetry, and `--chat-template`
+  override.
+- **`v0.10.0` (MXFP4 W4A8 target pack & executor):** added
+  `crates/saber-cli/src/occamy/w4a8_pack.rs` (`saber occamy-w4a8-pack`, 17.97
+  GiB self-contained pack bundling config, tokenizer, and chat template), TP2
+  W4A8 execution, HIP-Graph warmup fix, and `OCCAMY_W4A8_PACK` support in
+  `tools/serve_occamy_native.sh`.
+- **`v0.11.0` (W4A8-MTP + zero-rollback verify + HIP Graphs):** added
+  `saber occamy-mtp-w4a8-pack` (430 MiB), zero-rollback multi-row GDN verify
+  (`state_len_max = 3 + spec_depth`, `sidx`, `naccept`), causal multi-query
+  Attention verify, batched `head_rows` / `pick_rows` / `sample_seam_rows`
+  (`CMD_SPEC_SEAM` / `CMD_SPEC_SEAM_PEN`), HIP-Graph capture for both verify
+  and draft passes, and directory-based W4A8-MTP validation in
+  `tools/serve_occamy_native.sh`.
+- **`v0.11.1` (Multi-split KV decode):** enabled `splits =
+  64.min(max_ctx.div_ceil(16)).max(1)` in `crates/saber-cli/src/occamy/exec.rs`,
+  keeping decode throughput high as context grows.
+- **Measured on 2× R9700 (`v0.11.1`, W4A8 + W4A8-MTP `SPEC_DEPTH=2`, 16/16
+  `occamy` unit tests passing):** **236.6 tok/s @ 2K**, **223.9 tok/s @ 16K**,
+  **252–260 tok/s** greedy code, **~199 tok/s** sampled chat, and **0.36 s**
+  tool calls.
+
 ## Remaining work
 
-- Prompt logprobs, multiple choices, batch-fused execution, and further performance optimization remain unfinished.
-- Dense sampled/logprob/penalty verification is exact but currently slower and needs optimization. MTP concurrency, vision, and a real 256K MTP benchmark are not implemented or validated.
-- JayNet integration is registered but not deployed: pull `/srv/orch-dev` into live and restart before assigning the preset. `STARTSTOP.md` documents verified startup, shutdown, quality, parameters, and VRAM combinations.
+- Prompt logprobs, multiple choices (`n > 1`), multi-request MTP concurrency,
+  batch-fused multi-slot execution, and vision remain unimplemented.
+- Real 256K-boundary W4A8-MTP throughput and cache-eviction soak benchmarks
+  remain to be measured.
 
 Before every GPU test or server launch, inspect `/opt/rocm/bin/rocm-smi --showpids`. Do not stop JayNet or other GPU users to obtain cards.
