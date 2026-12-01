@@ -148,6 +148,7 @@ CMD=(
 )
 
 ulimit -c 0
+ulimit -Sn 65536 2>/dev/null || true
 echo "== starting native Flash-Next on $HOST:$PORT (TP=2, HIP_VISIBLE_DEVICES=$HIP_DEVICES; pack loads from NVMe)" >&2
 exec env \
   HIP_VISIBLE_DEVICES="$HIP_DEVICES" \
