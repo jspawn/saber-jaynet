@@ -130,6 +130,64 @@ struct Leader<'a, 'h> {
     aborted: Arc<Mutex<BTreeSet<RequestId>>>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct PrefixCutMarkers {
+    sys_head: Vec<u32>,
+    msg_end: Vec<u32>,
+}
+
+const PREFIX_SYS_MIN_TOKENS: usize = 64;
+
+/// Select boundary snapshot positions strictly in `(prefilled, prompt.len())` so Occamy's
+/// prefix cache hits both across sessions (leading system+tools block) and across multi-turn
+/// iterations (penultimate and last message ends, avoiding ephemeral trailing budget notes
+/// and `<think>\n` generation suffixes). Falls back to `prompt.len() - 1` for raw non-chat prompts.
+fn prefix_capture_points(
+    prompt: &[u32],
+    prefilled: usize,
+    markers: &PrefixCutMarkers,
+) -> Vec<usize> {
+    if prompt.len() < 3 {
+        return Vec::new();
+    }
+    let mut cuts = Vec::new();
+    if !markers.msg_end.is_empty() && prompt.len() > markers.msg_end.len() {
+        let pat = &markers.msg_end;
+        let mut msg_ends = Vec::new();
+        let mut i = 0usize;
+        while i + pat.len() < prompt.len() {
+            if prompt[i..i + pat.len()] == *pat {
+                let end = i + pat.len();
+                if end >= 2 {
+                    msg_ends.push(end);
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        if !msg_ends.is_empty() {
+            if !markers.sys_head.is_empty()
+                && prompt.starts_with(&markers.sys_head)
+                && msg_ends[0] >= PREFIX_SYS_MIN_TOKENS
+            {
+                cuts.push(msg_ends[0]);
+            }
+            if msg_ends.len() >= 2 {
+                cuts.push(msg_ends[msg_ends.len() - 2]);
+            }
+            cuts.push(*msg_ends.last().unwrap());
+        }
+    }
+    if cuts.is_empty() {
+        cuts.push(prompt.len() - 1);
+    }
+    cuts.retain(|&c| c >= 2 && c > prefilled && c < prompt.len());
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
+
 struct RequestState {
     id: RequestId,
     slot: usize,
@@ -137,6 +195,8 @@ struct RequestState {
     params: saber_serve::sampling::SamplingParams,
     events: tokio::sync::mpsc::Sender<StepEvent>,
     prefilled: usize,
+    capture_cuts: Vec<usize>,
+    next_cut: usize,
     cached_tokens: Option<u32>,
     generated: Vec<u32>,
     next: Option<u32>,
@@ -159,6 +219,8 @@ impl RequestState {
             params: job.request.params,
             events: job.events,
             prefilled: 0,
+            capture_cuts: Vec::new(),
+            next_cut: 0,
             cached_tokens: None,
             generated: Vec::new(),
             next: None,
@@ -557,11 +619,13 @@ impl Leader<'_, '_> {
         &mut self,
         slot: usize,
         prompt: &[u32],
+        next_token: Option<u32>,
         mtp_ready: bool,
     ) -> anyhow::Result<()> {
-        self.rpc(slot, 64 | if mtp_ready { 32 } else { 0 }, prompt, 0)?;
+        let pos = next_token.map_or(0, |token| token as usize);
+        self.rpc(slot, 64 | if mtp_ready { 32 } else { 0 }, prompt, pos)?;
         self.model
-            .capture_prefix(self.hip, self.stream, slot, prompt, mtp_ready)?;
+            .capture_prefix(self.hip, self.stream, slot, prompt, next_token, mtp_ready)?;
         self.step += 1;
         Ok(())
     }
@@ -656,6 +720,11 @@ impl Leader<'_, '_> {
         if !aborted && state.prefilled < state.prompt.len() {
             let start = state.prefilled;
             let mut end = (start + self.model.max_rows).min(state.prompt.len());
+            if let Some(&cut) = state.capture_cuts.get(state.next_cut) {
+                if cut > start && cut < end {
+                    end = cut;
+                }
+            }
             if end == state.prompt.len() && end - start > 1 {
                 end -= 1;
             }
@@ -681,9 +750,11 @@ impl Leader<'_, '_> {
                 self.mtp_prefill(state.slot, &shifted, start, last)?;
             }
             if !last {
-                if end + 1 == state.prompt.len() {
+                if state.capture_cuts.get(state.next_cut) == Some(&end) {
                     let mtp_ready = self.use_mtp(&state.params);
-                    self.capture_prefix(state.slot, &state.prompt[..end], mtp_ready)?;
+                    let next_token = mtp_ready.then_some(state.prompt[end]);
+                    self.capture_prefix(state.slot, &state.prompt[..end], next_token, mtp_ready)?;
+                    state.next_cut += 1;
                 }
                 return Ok(false);
             }
@@ -817,7 +888,9 @@ fn follower(
             continue;
         }
         if flags & 64 != 0 {
-            model.capture_prefix(hip, stream, slot, &tokens, flags & 32 != 0)?;
+            let mtp_ready = flags & 32 != 0;
+            let next_token = mtp_ready.then_some(position as u32);
+            model.capture_prefix(hip, stream, slot, &tokens, next_token, mtp_ready)?;
             continue;
         }
         if flags & 16 != 0 {
@@ -948,6 +1021,10 @@ pub(super) fn run(
     let im_end = tokenizer
         .token_to_id("<|im_end|>")
         .context("Occamy tokenizer is missing <|im_end|>")?;
+    let prefix_markers = PrefixCutMarkers {
+        sys_head: tokenizer.encode("<|im_start|>system\n").unwrap_or_default(),
+        msg_end: tokenizer.encode("<|im_end|>\n").unwrap_or_default(),
+    };
     let eos_token_ids = vec![model.config.eos_token_id, im_end];
     let (tx, rx) = std::sync::mpsc::channel::<Job>();
     let running = Arc::new(AtomicU64::new(0));
@@ -1016,6 +1093,10 @@ pub(super) fn run(
             let id = job.id;
             let mut state = RequestState::new(job, slot, leader.max_ctx);
             state.prefilled = prefilled;
+            if leader.model.prefix_cache_enabled {
+                state.capture_cuts =
+                    prefix_capture_points(&state.prompt, prefilled, &prefix_markers);
+            }
             state.cached_tokens = leader
                 .model
                 .prefix_cache_enabled
@@ -1151,5 +1232,66 @@ mod tests {
         );
         let custom = Path::new("/tmp/custom.jinja");
         assert_eq!(chat_template(ckpt, Some(custom)), custom);
+    }
+
+    #[test]
+    fn prefix_capture_points_cut_system_penultimate_and_last_messages() {
+        const IM_START: u32 = 248_045;
+        const IM_END: u32 = 248_046;
+        const SYS: u32 = 8_678;
+        const USER: u32 = 882;
+        const ASST: u32 = 74_455;
+        const NL: u32 = 198;
+        const THINK: u32 = 248_068;
+
+        let markers = PrefixCutMarkers {
+            sys_head: vec![IM_START, SYS, NL],
+            msg_end: vec![IM_END, NL],
+        };
+
+        // Turn 1: [system(70 tok)] [datetime] [user] [ephemeral budget] [asst+think]
+        let mut t1 = vec![IM_START, SYS, NL];
+        t1.extend(std::iter::repeat_n(10u32, 70));
+        t1.extend([IM_END, NL]);
+        let sys_end = t1.len();
+
+        t1.extend([IM_START, USER, NL, 20, 21, IM_END, NL]); // datetime
+        t1.extend([IM_START, USER, NL, 30, 31, 32, IM_END, NL]); // user query
+        let user_end = t1.len();
+
+        t1.extend([IM_START, USER, NL, 40, 41, IM_END, NL]); // ephemeral budget 1/25
+        let budget_end = t1.len();
+
+        t1.extend([IM_START, ASST, NL, THINK, NL]); // generation prompt
+
+        assert_eq!(
+            prefix_capture_points(&t1, 0, &markers),
+            vec![sys_end, user_end, budget_end]
+        );
+        // Every cut's lookahead token is IM_START so MTP lookahead matches across turns!
+        assert_eq!(t1[sys_end], IM_START);
+        assert_eq!(t1[user_end], IM_START);
+        assert_eq!(t1[budget_end], IM_START);
+
+        // Turn 2: restores at user_end, appends [asst(tool)] [tool_res] [budget 2/25] [asst+think]
+        let mut t2 = t1[..user_end].to_vec();
+        t2.extend([IM_START, ASST, NL, 50, 51, IM_END, NL]);
+        t2.extend([IM_START, USER, NL, 60, 61, 62, IM_END, NL]);
+        let tool_end = t2.len();
+        t2.extend([IM_START, USER, NL, 40, 42, IM_END, NL]);
+        let budget2_end = t2.len();
+        t2.extend([IM_START, ASST, NL, THINK, NL]);
+
+        assert!(t2.starts_with(&t1[..user_end]));
+        assert_eq!(t2[user_end], t1[user_end]); // IM_START matches for MTP
+        assert_eq!(
+            prefix_capture_points(&t2, user_end, &markers),
+            vec![tool_end, budget2_end]
+        );
+
+        // Raw non-chat prompt without <|im_end|>\n falls back to len - 1
+        let raw = vec![1, 2, 3, 4, 5, 6];
+        assert_eq!(prefix_capture_points(&raw, 0, &markers), vec![5]);
+        assert_eq!(prefix_capture_points(&raw, 5, &markers), Vec::<usize>::new());
     }
 }

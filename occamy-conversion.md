@@ -267,7 +267,7 @@ The dense verifier is correct but not currently a serving speedup. Depth-1 256-t
 
 ## Prefix caching
 
-The serving executor now owns an exact-token, device-resident prefix cache on each TP rank. At `prompt_len - 1`, it snapshots every GDN convolution/recurrent buffer and the useful KV blocks for all full-attention layers. MTP-compatible entries also include the separate draft head's KV. Cache lookup uses the longest exact token prefix; restore translates buffer names across request slots and leaves at least one prompt token for ordinary prefill and sampling. Entries own independent GPU allocations, use LRU eviction under `--prefix-cache-mib` (default 4096 MiB per rank), and never reuse generated answers. Rank 0 logs hits, misses, reused tokens, and memory use.
+The serving executor now owns an exact-token, device-resident prefix cache on each TP rank. For chat prompts (using tokenizer-derived `<|im_start|>system\n` and `<|im_end|>\n` markers), it schedules up to three boundary snapshot cuts per prefill strictly past any restored prefix: the leading system+tools block (when `>= 64` tokens, for cross-session Turn-1 hits), the penultimate message end (preserving multi-turn hits before ephemeral trailing notes such as per-iteration budget anchors), and the last message end (for plain multi-turn chats, independent of `<think>\n` generation suffixes). Raw non-chat prompts fall back to `prompt_len - 1`. At each cut, it snapshots every GDN convolution/recurrent buffer and the useful KV blocks for all full-attention layers. MTP-compatible entries also include the separate draft head's KV together with the exact lookahead token `prompt[cut]` (`<|im_start|>` at message boundaries), failing closed if a later prompt diverges at that token. Cache lookup uses the longest matching prefix, restores across request slots with at least one fresh token left for logit/draft generation, and refreshes retained shorter ancestors on every hit (root protection) so the shared leading system+tools root is not evicted ahead of stale conversation leaves under `--prefix-cache-mib` (default 4096 MiB per rank). Rank 0 logs hits, misses, reused tokens, and memory use.
 
 Cold prefill deliberately separates the final prompt token so identical repeated prompts can hit. The first request populates the cache; a later matching request restores the state and prefills only its final token. Sampled and MTP snapshots are distinguished so a target-only snapshot cannot accidentally supply an uninitialized drafter state.
 
@@ -305,6 +305,12 @@ GPU validation passed with FP8 at 8192 context:
 - **`v0.11.1` (Multi-split KV decode):** enabled `splits =
   64.min(max_ctx.div_ceil(16)).max(1)` in `crates/saber-cli/src/occamy/exec.rs`,
   keeping decode throughput high as context grows.
+- **`v0.11.2` (Boundary-cut prefix caching & root protection):** replaced
+  single `prompt_len - 1`-only snapshots in `crates/saber-cli/src/occamy/serve.rs`
+  with tokenizer-derived leading system+tools, penultimate-message, and
+  last-message boundary cuts; added fail-closed MTP lookahead matching
+  (`next_token`) and ancestor LRU root protection in
+  `crates/saber-cli/src/occamy/exec.rs` (`18/18` `occamy` unit tests passing).
 - **Measured on 2× R9700 (`v0.11.1`, W4A8 + W4A8-MTP `SPEC_DEPTH=2`, 16/16
   `occamy` unit tests passing):** **236.6 tok/s @ 2K**, **223.9 tok/s @ 16K**,
   **252–260 tok/s** greedy code, **~199 tok/s** sampled chat, and **0.36 s**

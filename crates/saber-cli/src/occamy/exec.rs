@@ -104,6 +104,7 @@ fn split_buf_offset(spec: &str) -> anyhow::Result<(&str, u64)> {
 
 struct StateSnapshot {
     tokens: Vec<u32>,
+    next_token: Option<u32>,
     slot: usize,
     mtp_ready: bool,
     bytes: u64,
@@ -156,9 +157,28 @@ impl PrefixCache {
         true
     }
 
+    fn touch_with_ancestors(&mut self, index: usize) {
+        self.clock += 1;
+        let now = self.clock;
+        self.entries[index].used = now;
+        let hit_tokens = self.entries[index].snapshot.tokens.clone();
+        // Root protection: hitting a descendant refreshes shorter retained ancestors
+        // (e.g. the shared leading system+tools prefix) so long multi-turn runs evict
+        // stale mid-conversation leaves before evicting the shared root.
+        for (i, entry) in self.entries.iter_mut().enumerate() {
+            if i != index
+                && entry.snapshot.tokens.len() < hit_tokens.len()
+                && hit_tokens.starts_with(&entry.snapshot.tokens)
+            {
+                entry.used = now;
+            }
+        }
+    }
+
     fn insert(&mut self, snapshot: StateSnapshot) {
         if let Some(index) = self.entries.iter().position(|entry| {
             entry.snapshot.tokens == snapshot.tokens
+                && entry.snapshot.next_token == snapshot.next_token
                 && entry.snapshot.mtp_ready == snapshot.mtp_ready
         }) {
             self.remove(index);
@@ -175,8 +195,16 @@ impl PrefixCache {
     }
 }
 
-fn cache_prefix_matches(cached: &[u32], prompt: &[u32], cached_mtp: bool, use_mtp: bool) -> bool {
-    cached.len() < prompt.len() && (!use_mtp || cached_mtp) && prompt.starts_with(cached)
+fn cache_prefix_matches(
+    cached: &[u32],
+    cached_next: Option<u32>,
+    prompt: &[u32],
+    cached_mtp: bool,
+    use_mtp: bool,
+) -> bool {
+    cached.len() < prompt.len()
+        && (!use_mtp || (cached_mtp && cached_next == Some(prompt[cached.len()])))
+        && prompt.starts_with(cached)
 }
 
 pub struct ExecArgs {
@@ -3542,19 +3570,23 @@ impl Model {
         stream: &Stream,
         slot: usize,
         tokens: &[u32],
+        next_token: Option<u32>,
         mtp_ready: bool,
     ) -> anyhow::Result<()> {
         ensure!(slot < self.max_requests, "invalid request state slot");
         if tokens.len() < 2 || self.prefix_cache.budget == 0 {
             return Ok(());
         }
+        if let Some(index) = self.prefix_cache.entries.iter().position(|entry| {
+            entry.snapshot.tokens == tokens
+                && entry.snapshot.next_token == next_token
+                && entry.snapshot.mtp_ready == mtp_ready
+        }) {
+            self.prefix_cache.touch_with_ancestors(index);
+            return Ok(());
+        }
         let layout = self.snapshot_layout(slot, tokens.len(), mtp_ready);
         let bytes = layout.iter().map(|(_, bytes)| *bytes).sum();
-        if let Some(index) = self.prefix_cache.entries.iter().position(|entry| {
-            entry.snapshot.tokens == tokens && entry.snapshot.mtp_ready == mtp_ready
-        }) {
-            self.prefix_cache.remove(index);
-        }
         if !self.prefix_cache.make_room(bytes) {
             if self.rank == 0 {
                 println!(
@@ -3584,6 +3616,7 @@ impl Model {
         drop(jobs);
         self.prefix_cache.insert(StateSnapshot {
             tokens: tokens.to_vec(),
+            next_token,
             slot,
             mtp_ready,
             bytes,
@@ -3609,6 +3642,7 @@ impl Model {
             .filter(|(_, entry)| {
                 cache_prefix_matches(
                     &entry.snapshot.tokens,
+                    entry.snapshot.next_token,
                     prompt,
                     entry.snapshot.mtp_ready,
                     use_mtp,
@@ -3648,8 +3682,7 @@ impl Model {
         drop(jobs);
         self.drafts.remove(&slot);
         self.slot_naccept[slot] = 1;
-        self.prefix_cache.clock += 1;
-        self.prefix_cache.entries[index].used = self.prefix_cache.clock;
+        self.prefix_cache.touch_with_ancestors(index);
         self.cache_hits += 1;
         if self.rank == 0 {
             println!(
@@ -4720,24 +4753,87 @@ mod tests {
     fn prefix_cache_requires_an_exact_prefix_and_a_fresh_logit_token() {
         assert!(cache_prefix_matches(
             &[1, 2, 3],
+            None,
             &[1, 2, 3, 4],
             false,
             false
         ));
-        assert!(cache_prefix_matches(&[1, 2, 3], &[1, 2, 3, 4], true, true));
-        assert!(!cache_prefix_matches(&[1, 2, 3], &[1, 2, 3], false, false));
+        assert!(cache_prefix_matches(
+            &[1, 2, 3],
+            Some(4),
+            &[1, 2, 3, 4],
+            true,
+            true
+        ));
+        // MTP lookahead token mismatch must fail closed.
+        assert!(!cache_prefix_matches(
+            &[1, 2, 3],
+            Some(9),
+            &[1, 2, 3, 4],
+            true,
+            true
+        ));
+        // Without MTP, lookahead token does not matter.
+        assert!(cache_prefix_matches(
+            &[1, 2, 3],
+            Some(9),
+            &[1, 2, 3, 4],
+            true,
+            false
+        ));
+        assert!(!cache_prefix_matches(
+            &[1, 2, 3],
+            None,
+            &[1, 2, 3],
+            false,
+            false
+        ));
         assert!(!cache_prefix_matches(
             &[1, 2, 4],
+            None,
             &[1, 2, 3, 4],
             false,
             false
         ));
         assert!(!cache_prefix_matches(
             &[1, 2, 3],
+            None,
             &[1, 2, 3, 4],
             false,
             true
         ));
+    }
+
+    #[test]
+    fn prefix_cache_root_protection_keeps_shared_ancestor_hot() {
+        let mut cache = PrefixCache::new(100);
+        let mk = |tokens: &[u32], bytes: u64| StateSnapshot {
+            tokens: tokens.to_vec(),
+            next_token: Some(99),
+            slot: 0,
+            mtp_ready: true,
+            bytes,
+            buffers: Vec::new(),
+        };
+        cache.insert(mk(&[1, 2], 30)); // root (clock 1)
+        cache.insert(mk(&[1, 2, 3, 4], 40)); // leaf A (clock 2)
+        cache.insert(mk(&[1, 2, 3, 4, 5, 6], 30)); // leaf B (clock 3)
+        // Hitting leaf B refreshes leaf B AND its ancestors (root + leaf A -> clock 4),
+        // then inserting an unrelated leaf C (clock 5) doesn't touch root.
+        // Verify root outlives a stale sibling when room is made:
+        cache.touch_with_ancestors(2);
+        assert_eq!(cache.entries[0].used, cache.entries[2].used);
+        // Make leaf A older than root so eviction picks leaf A, not root.
+        cache.entries[1].used = 1;
+        assert!(cache.make_room(40));
+        assert!(cache
+            .entries
+            .iter()
+            .any(|e| e.snapshot.tokens == vec![1, 2]));
+        assert!(!cache
+            .entries
+            .iter()
+            .any(|e| e.snapshot.tokens == vec![1, 2, 3, 4]));
     }
 
     #[test]
