@@ -9,6 +9,7 @@ This guide covers the host-native launchers in `/srv/saber-jaynet-dev`:
 | Inkling 2 Mini TP2 | `Inkling-2-Mini` | GPUs 0 and 1 | 262,144 | `tools/serve_inkling_native.sh` |
 | DaisyRose-27B TP2 | `DaisyRose-27B` | GPUs 0 and 1 | 262,144 | `tools/serve_daisyrose_native.sh --dflash` |
 | Occamy 1.0 TP2 (W4A8 + MTP) | `occamy-1.0` / `occamy` | GPUs 0 and 1 | 262,144 | `tools/serve_occamy_native.sh` |
+| Qwen4-35B-A3B TP2 (W4A8 + DFlash2) | `qwen4-35b-a3b` / `qwen4` | GPUs 0 and 1 | 262,144 | `tools/serve_qwen4_native.sh` |
 | Ripple-65B Preview TP2 | `Ripple-65B-Preview` / `ripple` | GPUs 0 and 1 | 131,072 | `tools/ripple_serve_native.sh` |
 
 The 27B, Flash-Next, and Inkling servers:
@@ -506,6 +507,59 @@ packing.
 | `CHAT_TEMPLATE` | Bundled in pack | Optional Jinja template override |
 | `--no-capture` | Graph capture on | Pass-through flag to disable HIP-Graph capture/replay |
 | `--prefix-cache-mib N` | `4096` | Pass-through per-rank prefix-cache budget (`0` disables) |
+
+## Qwen4-35B-A3B TP2 (MXFP4 W4A8 + PLE + DFlash2)
+
+Serves `Qwen/Qwen4-35B-A3B` (`qwen4_moe`: 40 layers, 4-stream Hyper-Connections,
+layer-1 host-streamed PLE n-gram table, GDN + sparse top-512 QSA GQA8, EP2
+256-expert MoE) from self-contained **MXFP4 W4A8 + PLE** target (`56.76 GiB` on
+disk: `18.67 GiB` GPU packs + `38.15 GiB` host PLE table) and **DFlash2** draft
+(`753.76 MiB`, `block_size=8`, taps `[19, 23, 27, 31, 35]`) packs via
+`tools/serve_qwen4_native.sh`:
+
+```bash
+cd /srv/saber-jaynet-dev
+/opt/rocm/bin/rocm-smi --showpids  # confirm both cards are free first
+HOST=127.0.0.1 PORT=8090 tools/serve_qwen4_native.sh
+```
+
+Pass `--no-dflash2` (or `USE_DFLASH2=0`) to run target-only without the drafter,
+or `--no-capture` to disable HIP-Graph capture/replay.
+Rank 0 spawns rank 1 automatically. Wait for `qwen4 listening`, then check
+`/health` and `/v1/models` (default model ID `qwen4-35b-a3b`, alias `qwen4`).
+Stop once with `Ctrl-C` / SIGINT to the process group and confirm both GPUs are
+released.
+
+### Building Qwen4 W4A8 + DFlash2 packs
+
+```bash
+./target/release/saber qwen4-w4a8-pack --all-layers \
+  --checkpoint /srv/models/radconv/qwen4-35b-a3b \
+  --out /srv/models/saber-models/saber-packs/qwen4-35b-a3b-mxfp4-w4a8
+
+./target/release/saber qwen4-dflash2-pack \
+  --checkpoint /srv/models/radconv/qwen4-35b-a3b-dflash2 \
+  --out /srv/models/saber-models/saber-packs/qwen4-35b-a3b-dflash2
+```
+
+### Capabilities and measured performance
+
+- **Execution:** TP2/EP2 MXFP4 W4A8 weights (`lm_head=w4`), host-streamed
+  `PleTier` LRU cache (`PLE_CACHE_MIB=512`, `PLE_QD=8`), zero-rollback multi-row
+  GDN (`conv_slots = 2 + 8`) & PLE (`PLE_HIST = 17`) verification, true sparse
+  top-512 QSA attention (`qwen4_qsa_attn.hsaco`) above 2,050 tokens, HIP-Graph
+  capture (`--no-capture` opt-out) across both dense and banded sparse-QSA
+  decode/verify + DFlash2 proposal passes, GPU top-64 seam sampling, and
+  device-resident prefix caching (including DFlash2's 5-layer sliding-window KV
+  ring) with `usage.prompt_tokens_details.cached_tokens`.
+- **Measured on 2× R9700 (`v0.12.0`, HIP Graphs ON, W4A8 + DFlash2
+  `block_size=8`, `11.48 GiB`/rank VRAM @ 32K ctx / 2 slots):** `4/4` exact
+  greedy parity vs CPU BF16 reference (`qwen4-quality`), `64/64` exact DFlash2
+  and HIP-Graph vs `--no-capture` parity, **190.8–253.1 tok/s** GSM8K decode
+  (`AL=3.86–5.01`, 3/3 exact), **156.7 tok/s** HumanEval code (`AL=3.25`),
+  **98.0 tok/s** sampled streaming chat (`T=0.7`), `0.64 s` XML tool calls +
+  `0.38 s` cached follow-up, and exact needle retrieval at `3,072` tokens under
+  sparse QSA (`88.3 tok/s`).
 
 ## Ripple-65B Preview TP2 (experimental)
 

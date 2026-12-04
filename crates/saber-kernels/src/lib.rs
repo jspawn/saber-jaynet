@@ -41,6 +41,7 @@ pub mod occamy;
 pub mod p27d;
 pub mod paro;
 pub mod producer;
+pub mod qwen4;
 pub mod race_digest;
 pub mod rules;
 pub mod saber;
@@ -356,6 +357,7 @@ pub fn rule_table_for_plugin(plugin: &str) -> Option<&'static str> {
         "saber_device_row_stage" => "noop_gfx1201.toml",
         p if p.starts_with("mxfp4_") => "mxfp4_gfx1201.toml",
         "occamy_attn" | "occamy_moe" => "occamy_gfx1201.toml",
+        "qwen4_hc" | "qwen4_ple" | "qwen4_qsa_attn" | "qwen4_dflash" => "noop_gfx1201.toml",
         "saber_attn_ragged" => "saber_ragged_gfx1201.toml",
         p if p.starts_with("saber_") => "saber_gfx1201.toml",
         p if p.starts_with("dflash_") => "dflash_gfx1201.toml",
@@ -394,6 +396,13 @@ pub mod prebuilt {
         ),
         ("occamy_attn.hsaco", "occamy_attn_prefill_h256_gqa8_bf16kv"),
         ("occamy_moe.hsaco", "occamy_moe_route_topk8_sort_e256"),
+        ("qwen4_hc.hsaco", "q4_hc_down_combine_mf1"),
+        ("qwen4_ple.hsaco", "q4_ple_gate_x"),
+        (
+            "qwen4_qsa_attn.hsaco",
+            "q4_qsa_attn_prefill_h256_gqa8_bf16kv",
+        ),
+        ("qwen4_dflash.hsaco", "q4_dflash_attn_h128_gqa8_causal"),
         // The RAGGED decode attention (workstream C2): rx6's decode kernel and combine with each
         // sequence's query length read from `cu_q` (the retired source generator RAGGED_SUBS). Its
         // own code object, so `saber_attn` keeps rx6's bytes.

@@ -61,6 +61,7 @@ mod npy;
 mod occamy;
 mod park_bench;
 mod plane_flags;
+mod qwen4;
 mod ragged_attn_gate;
 mod sample_check;
 mod serve;
@@ -1577,7 +1578,10 @@ enum Cmd {
 
     /// Build Occamy's MXFP4 W4A8 TP2 MTP drafter pack from `mtp-trained.safetensors`. No GPU.
     OccamyMtpW4a8Pack {
-        #[arg(long, default_value = "/srv/models/radconv/mtp/mtp-trained.safetensors")]
+        #[arg(
+            long,
+            default_value = "/srv/models/radconv/mtp/mtp-trained.safetensors"
+        )]
         mtp: PathBuf,
         #[arg(long)]
         out: PathBuf,
@@ -1586,6 +1590,148 @@ enum Cmd {
         /// MXFP4 exponent rule: mse (default) or ocp.
         #[arg(long, default_value = "mse")]
         rule: flashnext::trunk4::Rule,
+    },
+
+    /// Build Qwen4-35B-A3B self-contained MXFP4 W4A8 TP2 + PLE pack. No GPU.
+    Qwen4W4a8Pack {
+        #[arg(long, default_value = "/srv/models/radconv/qwen4-35b-a3b")]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        all_layers: bool,
+        /// Precision for lm_head: w4 (default) or bf16.
+        #[arg(long, default_value = "w4")]
+        lm_head: occamy::w4a8_pack::LmHeadMode,
+        /// MXFP4 exponent rule: mse (default) or ocp.
+        #[arg(long, default_value = "mse")]
+        rule: flashnext::trunk4::Rule,
+        /// Skip writing the 38 GiB PLE n-gram table (metadata/dry-run testing only).
+        #[arg(long)]
+        skip_ple_table: bool,
+    },
+
+    /// Build self-contained BF16 pack from `RadixArk/Qwen4-35B-A3B-Dflash2`. No GPU.
+    Qwen4Dflash2Pack {
+        #[arg(long, default_value = "/srv/models/radconv/qwen4-35b-a3b-dflash2")]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Run Qwen4-35B-A3B independent CPU BF16 reference over the HF checkpoint. No GPU.
+    Qwen4Quality {
+        #[arg(long, default_value = "/srv/models/radconv/qwen4-35b-a3b")]
+        checkpoint: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        tokens: Vec<u32>,
+        #[arg(long, default_value_t = 4)]
+        decode: usize,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        max_layers: Option<usize>,
+    },
+
+    /// Run Qwen4-35B-A3B TP2/EP2 MXFP4 W4A8 + PLE (+ optional DFlash2) forward/decode.
+    Qwen4Exec {
+        #[arg(
+            long,
+            default_value = "/srv/models/saber-models/saber-packs/qwen4-35b-a3b-mxfp4-w4a8"
+        )]
+        pack: PathBuf,
+        #[arg(long)]
+        dflash2_pack: Option<PathBuf>,
+        #[arg(long, default_value = "prebuilt/gfx1201")]
+        prebuilt: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        tokens: Vec<u32>,
+        /// Harness-only alternative to --tokens: generate IDs 1..=N without a huge argv.
+        #[arg(long)]
+        token_end: Option<u32>,
+        #[arg(long, default_value_t = 16)]
+        decode: usize,
+        #[arg(long, default_value_t = 8192)]
+        max_ctx: usize,
+        #[arg(long, default_value_t = 64)]
+        max_rows: usize,
+        #[arg(long, default_value_t = 1)]
+        max_requests: usize,
+        #[arg(long, default_value_t = 0)]
+        device: i32,
+        #[arg(long, value_delimiter = ',', default_value = "0,1")]
+        devices: Vec<i32>,
+        #[arg(long, hide = true)]
+        rank: Option<u32>,
+        #[arg(long, hide = true)]
+        exchange: Option<String>,
+        #[arg(long)]
+        quality_reference: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        prefix_cache_mib: usize,
+        #[arg(long, default_value_t = 512)]
+        ple_cache_mib: usize,
+        #[arg(long, default_value_t = 8)]
+        ple_qd: usize,
+        #[arg(long)]
+        trace_layers: bool,
+        #[arg(long)]
+        force_dense_qsa: bool,
+        #[arg(long)]
+        no_capture: bool,
+        #[arg(long, default_value = DEFAULT_HIP_SONAME, help = HIP_LIB_HELP)]
+        hip_lib: String,
+    },
+
+    /// Serve Qwen4-35B-A3B TP2/EP2 MXFP4 W4A8 + PLE (+ optional DFlash2) over OpenAI HTTP.
+    Qwen4Serve {
+        #[arg(
+            long,
+            default_value = "/srv/models/saber-models/saber-packs/qwen4-35b-a3b-mxfp4-w4a8"
+        )]
+        pack: PathBuf,
+        #[arg(long)]
+        dflash2_pack: Option<PathBuf>,
+        #[arg(long, default_value = "prebuilt/gfx1201")]
+        prebuilt: PathBuf,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8090)]
+        port: u16,
+        #[arg(long, default_value = "qwen4-35b-a3b")]
+        served_name: String,
+        #[arg(long)]
+        chat_template: Option<PathBuf>,
+        #[arg(long, default_value_t = 262144)]
+        max_ctx: usize,
+        #[arg(long, default_value_t = 64)]
+        max_rows: usize,
+        #[arg(long, default_value_t = 2)]
+        max_requests: usize,
+        #[arg(long, default_value_t = 0)]
+        device: i32,
+        #[arg(long, value_delimiter = ',', default_value = "0,1")]
+        devices: Vec<i32>,
+        #[arg(long, hide = true)]
+        rank: Option<u32>,
+        #[arg(long, hide = true)]
+        exchange: Option<String>,
+        #[arg(long, default_value_t = 4096)]
+        prefix_cache_mib: usize,
+        #[arg(long, default_value_t = 512)]
+        ple_cache_mib: usize,
+        #[arg(long, default_value_t = 8)]
+        ple_qd: usize,
+        #[arg(long)]
+        force_dense_qsa: bool,
+        #[arg(long)]
+        no_capture: bool,
+        #[arg(long, default_value = DEFAULT_HIP_SONAME, help = HIP_LIB_HELP)]
+        hip_lib: String,
     },
 
     /// FN50: add Qwen's first-party fp8 MTP experts to a Flash-Next pack as an ADDITIONAL file per
@@ -4967,7 +5113,10 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                 None => tokens,
             };
             let checkpoint = match &w4a8_pack {
-                Some(pack) if !checkpoint.join("config.json").is_file() && pack.join("config.json").is_file() => {
+                Some(pack)
+                    if !checkpoint.join("config.json").is_file()
+                        && pack.join("config.json").is_file() =>
+                {
                     pack.clone()
                 }
                 _ => checkpoint,
@@ -5033,6 +5182,167 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             dry_run,
             rule,
         } => occamy::w4a8_pack::run_mtp(&mtp, &out, dry_run, rule),
+        Cmd::Qwen4W4a8Pack {
+            checkpoint,
+            out,
+            dry_run,
+            all_layers,
+            lm_head,
+            rule,
+            skip_ple_table,
+        } => qwen4::w4a8_pack::run(
+            &checkpoint,
+            &out,
+            dry_run,
+            all_layers,
+            lm_head,
+            rule,
+            skip_ple_table,
+        ),
+        Cmd::Qwen4Dflash2Pack {
+            checkpoint,
+            out,
+            dry_run,
+        } => qwen4::w4a8_pack::run_dflash2(&checkpoint, &out, dry_run),
+        Cmd::Qwen4Quality {
+            checkpoint,
+            tokens,
+            decode,
+            out,
+            max_layers,
+        } => qwen4::quality::run(&checkpoint, &tokens, decode, &out, max_layers),
+        Cmd::Qwen4Exec {
+            pack,
+            dflash2_pack,
+            prebuilt,
+            tokens,
+            token_end,
+            decode,
+            max_ctx,
+            max_rows,
+            max_requests,
+            device,
+            devices,
+            rank,
+            exchange,
+            quality_reference,
+            prefix_cache_mib,
+            ple_cache_mib,
+            ple_qd,
+            trace_layers,
+            force_dense_qsa,
+            no_capture,
+            hip_lib,
+        } => {
+            anyhow::ensure!(
+                devices.len() == 2,
+                "--devices must specify two GPU ordinals"
+            );
+            let devs = [devices[0], devices[1]];
+            let tokens = match token_end {
+                Some(end) => (1..=end).collect(),
+                None => tokens,
+            };
+            let hip = open_hip(&hip_lib)?;
+            let my_dev = if rank.unwrap_or(0) == 0 {
+                devs[0]
+            } else {
+                device
+            };
+            hip.set_device(my_dev)?;
+            let result = qwen4::exec::run(
+                &hip,
+                &qwen4::exec::ExecArgs {
+                    pack,
+                    dflash2_pack,
+                    prebuilt,
+                    tokens,
+                    decode,
+                    max_ctx,
+                    max_rows,
+                    max_requests,
+                    devices: devs,
+                    rank,
+                    exchange,
+                    quality_reference,
+                    prefix_cache_mib,
+                    ple_cache_mib,
+                    ple_qd,
+                    trace_layers,
+                    force_dense_qsa,
+                    no_capture,
+                },
+            );
+            drop(hip);
+            result?;
+            Ok(())
+        }
+        Cmd::Qwen4Serve {
+            pack,
+            dflash2_pack,
+            prebuilt,
+            host,
+            port,
+            served_name,
+            chat_template,
+            max_ctx,
+            max_rows,
+            max_requests,
+            device,
+            devices,
+            rank,
+            exchange,
+            prefix_cache_mib,
+            ple_cache_mib,
+            ple_qd,
+            force_dense_qsa,
+            no_capture,
+            hip_lib,
+        } => {
+            anyhow::ensure!(
+                devices.len() == 2,
+                "--devices must specify two GPU ordinals"
+            );
+            let devs = [devices[0], devices[1]];
+            let hip = open_hip(&hip_lib)?;
+            let my_dev = if rank.unwrap_or(0) == 0 {
+                devs[0]
+            } else {
+                device
+            };
+            hip.set_device(my_dev)?;
+            let result = qwen4::serve::run(
+                &hip,
+                &qwen4::serve::ServeArgs {
+                    exec: qwen4::exec::ExecArgs {
+                        pack,
+                        dflash2_pack,
+                        prebuilt,
+                        tokens: Vec::new(),
+                        decode: 0,
+                        max_ctx,
+                        max_rows,
+                        max_requests,
+                        devices: devs,
+                        rank,
+                        exchange,
+                        quality_reference: None,
+                        prefix_cache_mib,
+                        ple_cache_mib,
+                        ple_qd,
+                        trace_layers: false,
+                        force_dense_qsa,
+                        no_capture,
+                    },
+                    host,
+                    port,
+                    served_name,
+                    chat_template,
+                },
+            );
+            drop(hip);
+            result
+        }
         Cmd::FlashnextPack {
             pack,
             fp8_ckpt,

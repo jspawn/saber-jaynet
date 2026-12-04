@@ -115,6 +115,9 @@ const EXTRA_FLAGS: &[(&str, &str)] = &[
     // P27-W2-2: the 27B drafter's device candidate seam -- comparisons only, built like every
     // exact law.
     ("p27_dstep", "-ffp-contract=off"),
+    // Qwen4-35B-A3B (qwen4_moe): H=2048 HC, PLE, and GQA8 QSA gather attention mirror Flash-Next's
+    // contract-off laws.
+    ("qwen4_", "-ffp-contract=off"),
 ];
 
 // The OPPOSITE case, twice over, because the instinct is to reach for the same flag everywhere.

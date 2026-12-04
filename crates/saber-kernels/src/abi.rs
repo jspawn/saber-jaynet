@@ -1672,6 +1672,84 @@ pub const SIG_FN_HC_COMBINE: &[SigArg] = &[
     a("m", I32),
 ];
 
+/// Qwen4 `q4_hc_stream_mean(hid, out, m)`: mean across 4 HC streams into `[m, 2048]` for DFlash2.
+pub const SIG_Q4_HC_STREAM_MEAN: &[SigArg] = &[p("hid", 2), p("out", 2), a("m", I32)];
+
+/// Qwen4 DFlash2 plain RMSNorm `q4_dflash_rms_bf16(x, w, out, rows, width, eps)`.
+pub const SIG_Q4_DF_RMS: &[SigArg] = &[
+    p("x", 2),
+    p("w", 2),
+    p("out", 2),
+    a("rows", I32),
+    a("width", I32),
+    a("eps", F32),
+];
+
+/// Qwen4 DFlash2 residual add + plain RMSNorm `q4_dflash_add_rms_bf16`.
+pub const SIG_Q4_DF_ADD_RMS: &[SigArg] = &[
+    p("x", 2),
+    p("res", 2),
+    p("w", 2),
+    p("out", 2),
+    p("res_out", 2),
+    a("rows", I32),
+    a("width", I32),
+    a("eps", F32),
+];
+
+/// Qwen4 DFlash2 split QKV + plain Q/K norm + NeoX RoPE `q4_dflash_qk_rope_h128`.
+pub const SIG_Q4_DF_QK_ROPE: &[SigArg] = &[
+    p("qkv", 2),
+    p("qw", 2),
+    p("kw", 2),
+    p("cos_sin", 2),
+    p("pos", 8),
+    p("q_out", 2),
+    p("k_out", 2),
+    p("v_out", 2),
+    a("rows", I32),
+    a("nq", I32),
+    a("nkv", I32),
+    a("eps", F32),
+];
+
+/// Qwen4 DFlash2 context KV store into sliding-window ring `q4_dflash_ctx_kv_store_h128`.
+pub const SIG_Q4_DF_CTX_KV: &[SigArg] = &[
+    p("qkv", 2),
+    p("kw", 2),
+    p("cos_sin", 2),
+    p("pos", 8),
+    p("k_ring", 2),
+    p("v_ring", 2),
+    a("rows", I32),
+    a("nq", I32),
+    a("nkv", I32),
+    a("window", I32),
+    a("eps", F32),
+];
+
+/// Qwen4 DFlash2 causal sliding-window GQA8 attention `q4_dflash_attn_h128_gqa8_causal`
+/// (reads `ctx_len = pos_ptr[0]` from device memory for HIP-Graph replay).
+pub const SIG_Q4_DF_ATTN: &[SigArg] = &[
+    p("q", 2),
+    p("k_ring", 2),
+    p("v_ring", 2),
+    p("k_blk", 2),
+    p("v_blk", 2),
+    p("out", 2),
+    p("pos_ptr", 8),
+    a("q_len", I32),
+    a("nq", I32),
+    a("nkv", I32),
+    a("window", I32),
+];
+
+/// Qwen4 DFlash2 SwiGLU `q4_dflash_swiglu_bf16(gu, out, rows, inter)`.
+pub const SIG_Q4_DF_SWIGLU: &[SigArg] = &[p("gu", 2), p("out", 2), a("rows", I32), a("inter", I32)];
+
+/// Qwen4 DFlash2 per-row BF16 -> E4M3 + FP32 scale `q4_dflash_act_quant_bf16(x, q, scale, width)`.
+pub const SIG_Q4_DF_ACT_QUANT: &[SigArg] = &[p("x", 2), p("q", 1), p("scale", 4), a("width", I32)];
+
 /// FN5 `fn_wmma_probe(a, b, c, d)`: gate only -- one bf16 WMMA per 16x16 tile.
 pub const SIG_FN_WMMA_PROBE: &[SigArg] = &[p("a", 2), p("b", 2), p("c", 4), p("d", 4)];
 
@@ -5705,12 +5783,30 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         && (kernel.ends_with("_rp") || kernel.ends_with("_rps") || kernel.ends_with("_rpo"))
     {
         SIG_FN_HC_DOWN_RP
-    } else if kernel.starts_with("fn_hc_down_") {
+    } else if kernel.starts_with("fn_hc_down_") || kernel.starts_with("q4_hc_down_") {
         SIG_FN_HC_DOWN
-    } else if kernel.starts_with("fn_hc_up_") {
+    } else if kernel.starts_with("fn_hc_up_") || kernel.starts_with("q4_hc_up_") {
         SIG_FN_HC_UP
-    } else if kernel == "fn_hc_combine" {
+    } else if kernel == "fn_hc_combine" || kernel == "q4_hc_combine" {
         SIG_FN_HC_COMBINE
+    } else if kernel == "q4_hc_stream_mean" {
+        SIG_Q4_HC_STREAM_MEAN
+    } else if kernel == "q4_gdn_norm_quant_sig_t256" {
+        SIG_GDN_NORM_QUANT
+    } else if kernel == "q4_dflash_rms_bf16" {
+        SIG_Q4_DF_RMS
+    } else if kernel == "q4_dflash_add_rms_bf16" {
+        SIG_Q4_DF_ADD_RMS
+    } else if kernel == "q4_dflash_qk_rope_h128" {
+        SIG_Q4_DF_QK_ROPE
+    } else if kernel == "q4_dflash_ctx_kv_store_h128" {
+        SIG_Q4_DF_CTX_KV
+    } else if kernel == "q4_dflash_attn_h128_gqa8_causal" {
+        SIG_Q4_DF_ATTN
+    } else if kernel == "q4_dflash_swiglu_bf16" {
+        SIG_Q4_DF_SWIGLU
+    } else if kernel == "q4_dflash_act_quant_bf16" {
+        SIG_Q4_DF_ACT_QUANT
     } else if kernel.starts_with("fn_ar_exact_hcrr_") {
         SIG_FN_AR_HCRR
     } else if kernel == "fn_wmma_probe" {
@@ -5859,11 +5955,13 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_FN_QSA_UNION
     } else if kernel.starts_with("fn_qsa_attn_prefill_")
         || kernel.starts_with("fn124_qsa_attn_prefill_")
+        || kernel.starts_with("q4_qsa_attn_prefill_")
     {
         SIG_FN_QSA_ATTN_PREFILL
     } else if kernel == "fn124_cmp_u32" {
         SIG_FN124_CMP
-    } else if kernel.starts_with("fn_qsa_attn_decode_") {
+    } else if kernel.starts_with("fn_qsa_attn_decode_") || kernel.starts_with("q4_qsa_attn_decode_")
+    {
         SIG_FN_QSA_ATTN_DECODE
     } else if kernel.starts_with("fn_attn_prefill_") {
         // FN6: the certified saber attention bodies at GQA 12 over bf16 pages, same kernargs.
@@ -5890,11 +5988,11 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
     } else if kernel == "fn_qk_norm_rope_h256_rot64_mi1_v2" {
         // FN21: Flash-Next's own qk_norm_rope instantiation, attn_glue's kernargs.
         SIG_QK_NORM_ROPE
-    } else if kernel == "fn_ple_gate_x" {
+    } else if kernel == "fn_ple_gate_x" || kernel == "q4_ple_gate_x" {
         SIG_FN_PLE_GATE_X
-    } else if kernel == "fn_ple_gate_combine" {
+    } else if kernel == "fn_ple_gate_combine" || kernel == "q4_ple_gate_combine" {
         SIG_FN_PLE_GATE_COMBINE
-    } else if kernel == "fn_ple_conv" {
+    } else if kernel == "fn_ple_conv" || kernel == "q4_ple_conv" {
         SIG_FN_PLE_CONV
     } else if kernel == "fn_ple_rows_fp8" {
         SIG_FN_PLE_ROWS_FP8

@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SABER="${SABER_BIN:-$ROOT/target/release/saber}"
+PREBUILT="${PREBUILT:-$ROOT/prebuilt/gfx1201}"
+PACK="${QWEN4_PACK:-/srv/models/saber-models/saber-packs/qwen4-35b-a3b-mxfp4-w4a8}"
+DFLASH2_PACK="${QWEN4_DFLASH2_PACK-/srv/models/saber-models/saber-packs/qwen4-35b-a3b-dflash2}"
+HOST=${HOST:-127.0.0.1}
+PORT=${PORT:-8090}
+HIP_DEVICES=${HIP_DEVICES:-0,1}
+MAX_CTX=${MAX_CTX:-262144}
+MAX_ROWS=${MAX_ROWS:-64}
+MAX_REQUESTS=${MAX_REQUESTS:-2}
+PREFIX_CACHE_MIB=${PREFIX_CACHE_MIB:-4096}
+PLE_CACHE_MIB=${PLE_CACHE_MIB:-512}
+PLE_QD=${PLE_QD:-8}
+SERVED_NAME=${SERVED_NAME:-qwen4-35b-a3b}
+USE_DFLASH2=${USE_DFLASH2:-1}
+ROCM=${ROCM_PATH:-/opt/rocm}
+DRY_RUN=0
+EXTRA_ARGS=()
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [--no-dflash2] [--no-capture] [--no-build] [--dry-run] [-- extra saber qwen4-serve args]
+
+Environment variables:
+  QWEN4_PACK          W4A8 + PLE pack directory (default: $PACK)
+  QWEN4_DFLASH2_PACK  DFlash2 pack directory (default: $DFLASH2_PACK)
+  HOST / PORT         Bind address (default: $HOST:$PORT)
+  MAX_CTX             Max context length (default: $MAX_CTX)
+  MAX_ROWS            Prefill chunk size (default: $MAX_ROWS)
+  MAX_REQUESTS        Concurrent slots (default: $MAX_REQUESTS)
+  PREFIX_CACHE_MIB    Device prefix cache budget MiB/rank (default: $PREFIX_CACHE_MIB)
+  PLE_CACHE_MIB       Host PLE LRU row cache MiB on rank 0 (default: $PLE_CACHE_MIB)
+  USE_DFLASH2         1 to enable DFlash2 block-8 drafter, 0 to disable (default: $USE_DFLASH2)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --no-dflash2) USE_DFLASH2=0; shift ;;
+    --no-build) shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; EXTRA_ARGS+=("$@"); break ;;
+    *) EXTRA_ARGS+=("$1"); shift ;;
+  esac
+done
+
+CMD=(
+  "$SABER" qwen4-serve
+  --pack "$PACK"
+  --prebuilt "$PREBUILT"
+  --host "$HOST"
+  --port "$PORT"
+  --max-ctx "$MAX_CTX"
+  --max-rows "$MAX_ROWS"
+  --max-requests "$MAX_REQUESTS"
+  --prefix-cache-mib "$PREFIX_CACHE_MIB"
+  --ple-cache-mib "$PLE_CACHE_MIB"
+  --ple-qd "$PLE_QD"
+  --served-name "$SERVED_NAME"
+)
+
+if [[ "$USE_DFLASH2" == "1" && -n "$DFLASH2_PACK" ]]; then
+  CMD+=(--dflash2-pack "$DFLASH2_PACK")
+fi
+
+if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+  CMD+=("${EXTRA_ARGS[@]}")
+fi
+
+if [[ "$DRY_RUN" == "1" ]]; then
+  printf '%q ' "${CMD[@]}"
+  printf '\n'
+  exit 0
+fi
+
+ulimit -c 0
+exec env \
+  HIP_VISIBLE_DEVICES="$HIP_DEVICES" \
+  GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" \
+  CUDA_VISIBLE_DEVICES= \
+  LD_LIBRARY_PATH="$ROCM/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  "${CMD[@]}"

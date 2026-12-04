@@ -143,7 +143,11 @@ impl Renderer {
         install_globals(&mut env);
         // P27-8: `X[::-1]` is compiled as `__py_reverse(X)` (minijinja 2.24 indexes an EMPTY
         // sequence's negative-step slice out of bounds and panics; Python gives `[]`).
-        env.add_template_owned(TEMPLATE_NAME, rewrite_reverse_slices(source))
+        // HuggingFace training-only `{% generation %}` / `{% endgeneration %}` loss-mask tags
+        // (used by Qwen4's chat template) are no-ops at inference time; convert them to comments
+        // with matching whitespace-trim flags so minijinja parses them cleanly.
+        let prepared = strip_generation_tags(&rewrite_reverse_slices(source));
+        env.add_template_owned(TEMPLATE_NAME, prepared)
             .map_err(|e| ModelError::Template(format!("{e:#}")))?;
         Ok(Self { env })
     }
@@ -203,6 +207,43 @@ pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
         .map(|s| (*s).to_owned())
         .or_else(|| p.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "(non-text payload)".to_owned())
+}
+
+/// Convert HuggingFace `{% generation %}` / `{% endgeneration %}` block tags (with optional
+/// `-`/`+` whitespace-control modifiers) into Jinja comments `{# ... #}` with identical modifiers.
+/// At inference time these tags emit nothing and only mark assistant tokens for training loss.
+fn strip_generation_tags(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < source.len() {
+        let rest = &source[i..];
+        if rest.starts_with("{#") {
+            let end = rest.find("#}").map_or(source.len(), |e| i + e + 2);
+            out.push_str(&source[i..end]);
+            i = end;
+            continue;
+        }
+        if rest.starts_with("{%") {
+            if let Some(rel_end) = rest[2..].find("%}") {
+                let inner = &rest[2..2 + rel_end];
+                let trimmed = inner
+                    .trim_start_matches(['-', '+'])
+                    .trim_end_matches(['-', '+'])
+                    .trim();
+                if matches!(trimmed, "generation" | "endgeneration") {
+                    out.push_str("{#");
+                    out.push_str(inner);
+                    out.push_str("#}");
+                    i += 2 + rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        let c = rest.chars().next().unwrap_or_default();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 /// P27-8: compile every `X[::-1]` inside a `{{ }}` / `{% %}` tag as `__py_reverse(X)`.
@@ -847,5 +888,12 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("template engine panic"), "{text}");
         assert!(text.contains("index out of bounds"), "{text}");
+    }
+
+    #[test]
+    fn strip_generation_tags_preserves_whitespace_and_renders() {
+        let src = "<|im_start|>assistant\n{%- generation -%}\n{{- msg -}}\n{%- endgeneration -%}\n<|im_end|>";
+        let out = render_one(src, serde_json::json!({"msg": "hello"}));
+        assert_eq!(out, "<|im_start|>assistanthello<|im_end|>");
     }
 }
