@@ -2,8 +2,14 @@
 set -euo pipefail
 
 REPO=${SABER_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
-CHECKPOINT=${DAISY_CHECKPOINT:-/srv/models/saber-models/models/DaisyRose-27B-BF16}
 PACK=${DAISY_PACK:-/srv/models/saber-models/saber-packs/daisyrose-27b-mxfp4-tp2-bf16head}
+if [ -n "${DAISY_CHECKPOINT:-}" ]; then
+  CHECKPOINT="$DAISY_CHECKPOINT"
+elif [ -f "$PACK/tokenizer.json" ]; then
+  CHECKPOINT="$PACK"
+else
+  CHECKPOINT="/srv/models/saber-models/models/DaisyRose-27B-BF16"
+fi
 DRAFT=${DAISY_DRAFT:-/srv/models/saber-models/saber-packs/daisyrose-27b-dflash2-tp2-bf16head}
 PREBUILT=${PREBUILT:-$REPO/prebuilt/gfx1201}
 SABER=${SABER_BIN:-$REPO/target/release/saber}

@@ -2,7 +2,13 @@
 set -euo pipefail
 REPO=${SABER_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 PACK=${KOLIBRI_PACK:-/srv/models/saber-models/saber-packs/kolibri-1-mxfp4-tp2}
-CHECKPOINT=${KOLIBRI_CHECKPOINT:-/srv/models/saber-models/models/Kolibri-1-BF16}
+if [ -n "${KOLIBRI_CHECKPOINT:-}" ]; then
+  CHECKPOINT="$KOLIBRI_CHECKPOINT"
+elif [ -f "$PACK/config.json" ] && [ -f "$PACK/tokenizer.json" ]; then
+  CHECKPOINT="$PACK"
+else
+  CHECKPOINT="/srv/models/saber-models/models/Kolibri-1-BF16"
+fi
 PREBUILT=${PREBUILT:-$REPO/prebuilt/gfx1201}
 SABER=${KOLIBRI_SERVE_BIN:-$REPO/target/release/kolibri-serve}
 HIP_DEVICES=${HIP_DEVICES:-0,1}

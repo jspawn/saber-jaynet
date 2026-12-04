@@ -219,7 +219,7 @@ snapshots were added to `saber-sched`.
 |---|---|---|
 | `DAISY_PACK` | `/srv/models/saber-models/saber-packs/daisyrose-27b-mxfp4-tp2-bf16head` | Target pack directory |
 | `DAISY_DRAFT` | `/srv/models/saber-models/saber-packs/daisyrose-27b-dflash2-tp2-bf16head` | Optional DFlash2 pack |
-| `DAISY_CHECKPOINT` | `/srv/models/saber-models/models/DaisyRose-27B-BF16` | Tokenizer/config source |
+| `DAISY_CHECKPOINT` | `$DAISY_PACK` (self-contained) | Tokenizer/config source (defaults to `$DAISY_PACK` when present) |
 | `MAX_CTX` | `262144` (target-only and `--dflash`) | Tokens per sequence |
 | `MAX_SEQS` | `1` | Concurrent requests |
 | `SPEC_TREE` / `SPEC_TREE_SAMPLED` | `ancestor9` / `on` (`--dflash`) | Tree verification (`off` = chain-of-7) |
