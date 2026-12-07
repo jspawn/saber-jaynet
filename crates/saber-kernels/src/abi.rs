@@ -5801,7 +5801,7 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_Q4_DF_QK_ROPE
     } else if kernel == "q4_dflash_ctx_kv_store_h128" {
         SIG_Q4_DF_CTX_KV
-    } else if kernel == "q4_dflash_attn_h128_gqa8_causal" {
+    } else if kernel.starts_with("q4_dflash_attn_h128_gqa8_causal") {
         SIG_Q4_DF_ATTN
     } else if kernel == "q4_dflash_swiglu_bf16" {
         SIG_Q4_DF_SWIGLU

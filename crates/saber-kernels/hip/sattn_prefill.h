@@ -12,12 +12,13 @@ namespace sattn {
 
 enum class Skip { None, Wave, HalfVote };
 
-template <int GQA_, bool KV8_, bool QK8_, bool PV8_, bool LIST_, Skip SK_, bool VAHEAD_ = true>
+template <int GQA_, bool KV8_, bool QK8_, bool PV8_, bool LIST_, Skip SK_, bool VAHEAD_ = true,
+          int BQ_ = 384 / GQA_>
 struct PrefillSpec {
   static constexpr int GQA = GQA_;
   static constexpr bool KV8 = KV8_, QK8 = QK8_, PV8 = PV8_, LIST = LIST_;
   static constexpr Skip SK = SK_;
-  static constexpr int kWaves = 24, kRows = 384, kBQ = 384 / GQA, kTile = 48;
+  static constexpr int kWaves = 24, kRows = 384, kBQ = BQ_, kTile = 48;
   static constexpr int kEB = KV8 ? 1 : 2;
   static constexpr int kKRow = 264, kVRow = 56;            // LDS row strides (elements)
   static constexpr int kVJobs = KV8 ? 24 : 48;             // transposing loads per tile
@@ -66,13 +67,13 @@ __device__ __forceinline__ void prefill_body(const Params& a, const UnionKeys& u
   const int r = wv * 16 + c;
   const int qil = r / GQA, hi = r - (r / GQA) * GQA;
   const int qpos = qb * BQ + qil;
-  const bool live = qpos < ql;
+  const bool live = (qil < BQ) && (qpos < ql);
   const int qrow = live ? qpos : ql - 1;
   const int qhead = kvh * GQA + hi;
   const long tok = (long)seq * ql + qrow;
   const int klimit = nctx - ql + qpos;  // unclamped row
   const uint8_t* bits = nullptr;
-  if constexpr (S::LIST) bits = uk.kbits + (long)cta * uk.kstride * 4 + qil;
+  if constexpr (S::LIST) bits = uk.kbits + (long)cta * uk.kstride * 4 + min(qil, BQ - 1);
 
   const float kd = a.kscale ? a.kscale[seq * a.nkvh + kvh] : 1.0f;
   const float mul = (a.sm_scale * kd) * kLog2e;

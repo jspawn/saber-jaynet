@@ -10,6 +10,7 @@ pub const HC_UP_THREADS: u32 = 128; // 4 waves
 pub const HC_UP_BLOCKS_X: u32 = HIDDEN / 64; // 32
 
 pub const QSA_ATTN_PREFILL: &str = "q4_qsa_attn_prefill_h256_gqa8_bf16kv";
+pub const QSA_ATTN_PREFILL_BQ32: &str = "q4_qsa_attn_prefill_h256_gqa8_bf16kv_bq32";
 pub const QSA_ATTN_DECODE_NW4: &str = "q4_qsa_attn_decode_h256_gqa8_bf16kv_nw4";
 pub const QSA_ATTN_DECODE_NW1: &str = "q4_qsa_attn_decode_h256_gqa8_bf16kv_nw1";
 pub const PLE_GATE_X: &str = "q4_ple_gate_x";

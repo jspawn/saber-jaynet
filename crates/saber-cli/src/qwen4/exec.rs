@@ -25,6 +25,7 @@ use saber_hip::{
     PinnedBuf, Stream, StreamCaptureMode, StreamFlags,
 };
 use saber_kernels::abi::{self, SigArg};
+use saber_kernels::flashnext::sel128 as s128;
 use saber_kernels::fn19;
 use saber_kernels::head::{self, HeadOp, HeadRules, HeadShape, DEVICE_ROW_K};
 use saber_kernels::occamy;
@@ -38,7 +39,7 @@ use saber_model::qwen4_exp::ple_hash::{PleContext, PleHash};
 use saber_model::qwen4_moe::{LayerKind, Qwen4MoeConfig};
 use saber_serve::sampler::{merge_shards, DeviceRow, SeamShard};
 
-use super::dflash2::Qwen4Dflash2;
+use super::dflash2::{CoupleParams, Qwen4Dflash2};
 
 pub(super) const H: usize = 2048;
 pub(super) const HC_S: usize = 4;
@@ -114,6 +115,7 @@ pub struct ExecArgs {
     pub prefix_cache_mib: usize,
     pub ple_cache_mib: usize,
     pub ple_qd: usize,
+    pub ple_direct: bool,
     pub trace_layers: bool,
     pub force_dense_qsa: bool,
     pub no_capture: bool,
@@ -142,6 +144,14 @@ struct StepStageLayout {
     sidx: usize,
     naccept: usize,
     ple_emb: usize,
+    df_top_vals: usize,
+    df_top_ids: usize,
+    pick_ids: usize,
+    pick_logits: usize,
+    dr_temps: usize,
+    dr_top_vals: usize,
+    dr_top_ids: usize,
+    dr_lse: usize,
     total_bytes: usize,
 }
 
@@ -172,6 +182,15 @@ impl StepStageLayout {
         let sidx = alloc(max_verify * 4);
         let naccept = alloc(4);
         let ple_emb = alloc(max_rows * H * 2);
+        let df_top_vals = alloc(DFLASH_STEPS * SEL_TOPK * 4);
+        let df_top_ids = alloc(DFLASH_STEPS * SEL_TOPK * 8);
+        let pick_ids = alloc(max_verify * 4);
+        let pick_logits = alloc(max_verify * 2);
+        let dr_k = DEVICE_ROW_K as usize;
+        let dr_temps = alloc(max_verify * 4);
+        let dr_top_vals = alloc(max_verify * dr_k * 4);
+        let dr_top_ids = alloc(max_verify * dr_k * 4);
+        let dr_lse = alloc(max_verify * 8);
         let total_bytes = (off + 15) & !15;
         Self {
             tokens,
@@ -193,6 +212,14 @@ impl StepStageLayout {
             sidx,
             naccept,
             ple_emb,
+            df_top_vals,
+            df_top_ids,
+            pick_ids,
+            pick_logits,
+            dr_temps,
+            dr_top_vals,
+            dr_top_ids,
+            dr_lse,
             total_bytes,
         }
     }
@@ -799,7 +826,12 @@ impl Qwen4Runtime {
             let row_bytes = index.row_bytes as usize;
             let cache_rows = ((args.ple_cache_mib as u64 * (1 << 20)) / row_bytes as u64)
                 .min(u64::from(u32::MAX)) as u32;
-            let tier = PleTier::new(index, OpenMode::Direct, args.ple_qd.max(1), cache_rows)
+            let open_mode = if args.ple_direct {
+                OpenMode::Direct
+            } else {
+                OpenMode::Buffered
+            };
+            let tier = PleTier::new(index, open_mode, args.ple_qd.max(1), cache_rows)
                 .map_err(|e| anyhow::anyhow!("PleTier::new: {e}"))?;
             Some(tier)
         } else {
@@ -1103,8 +1135,14 @@ impl Qwen4Runtime {
         self.buffers
             .zero(hip, stream, "qsa_nkeys".into(), (qsa_ctas * 4) as u64)?;
 
-        // MoE routing & W4A8 scratch buffers sized for max_rows
+        // MoE routing & W4A8 scratch buffers sized for max_rows.
+        // Split-K partials (`moe_part`, `moe_cnt`, `w4_part`, `w4_cnt`) are only used for
+        // decode/verify rows (ks > 1), so sizing them for decode avoids wasting >1 GiB VRAM at
+        // large prefill `max_rows` (e.g. 256..512).
         let ml = moe_layout(m);
+        let ml_dec = moe_layout(max_verify);
+        let w4_sk_m = m.min(32);
+        let w4_sk_n = W;
         for (name, bytes) in [
             ("route_ids", ml.routes * 4),
             ("route_weights", ml.routes * 4),
@@ -1123,14 +1161,11 @@ impl Qwen4Runtime {
             ("act_q", ml.row_cap * INTERMEDIATE),
             ("act_s", ml.row_cap * 4),
             ("y", ml.row_cap * H * 2),
-            ("moe_part", 4 * ml.row_cap * H * 4),
-            ("moe_cnt", ml.tile_cap * (H / 128) * 4),
-            // W4A8 split-K decode partials: ks <= 4, N <= W.max(half_vocab)
-            ("w4_part", 4 * m * W.max(half_vocab) * 4),
-            (
-                "w4_cnt",
-                m.div_ceil(16) * W.max(half_vocab).div_ceil(64) * 4,
-            ),
+            ("moe_part", 4 * ml_dec.row_cap * H * 4),
+            ("moe_cnt", ml_dec.tile_cap * (H / 128) * 4),
+            // W4A8 split-K decode partials: ks <= 4, only used for m <= 32, N <= W
+            ("w4_part", 4 * w4_sk_m * w4_sk_n * 4),
+            ("w4_cnt", w4_sk_m.div_ceil(16) * w4_sk_n.div_ceil(64) * 4),
         ] {
             self.buffers.zero(hip, stream, name.into(), bytes as u64)?;
         }
@@ -1214,7 +1249,7 @@ impl Qwen4Runtime {
 
     fn dense_bf16(
         &self,
-        hip: &HipThread,
+        _hip: &HipThread,
         stream: &Stream,
         ctx: &LaunchCtx<'_>,
         launcher: &mut Launcher,
@@ -1225,26 +1260,34 @@ impl Qwen4Runtime {
         n: usize,
         k: usize,
     ) -> anyhow::Result<()> {
-        let cell = occamy::dense_projection(m as u32, n as u32, k as u32)
-            .map_err(|e| anyhow::anyhow!(e))?;
-        if cell.splits > 1 {
-            self.buffers
-                .fill_range(hip, stream, "part", cell.partial_bytes, 0)?;
-            self.buffers
-                .fill_range(hip, stream, "cnt", cell.counter_bytes, 0)?;
-        }
-        let (sig, args) = if cell.symbol.starts_with("fn_bgemm_sk_") {
+        // `fn_bgemm_sk_*` unconditionally overwrites `part` across all splits and self-resets
+        // `cnt[tile] = 0` on the last-arriving split (allocated zeroed once at startup), so
+        // per-call memsets are unnecessary and would add ~184 memset nodes to decode graphs.
+        let (symbol, grid, threads, splits) = if m > 64 && n % 128 != 0 {
+            let sp = if k % 32 == 0 && k >= 256 { 2u32 } else { 1u32 };
+            (
+                "fn_bgemm_sk_m64",
+                [n.div_ceil(64) as u32, m.div_ceil(64) as u32, sp],
+                128u32,
+                sp,
+            )
+        } else {
+            let cell = occamy::dense_projection(m as u32, n as u32, k as u32)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            (cell.symbol, cell.grid, cell.threads, cell.splits)
+        };
+        let (sig, args) = if symbol.starts_with("fn_bgemm_sk_") {
             (
                 abi::SIG_FN_BGEMM_SK,
                 vec![
                     buffer(input),
                     buffer(weight),
-                    if cell.splits > 1 {
+                    if splits > 1 {
                         buffer("part")
                     } else {
                         null_buffer("part")
                     },
-                    if cell.splits > 1 {
+                    if splits > 1 {
                         buffer("cnt")
                     } else {
                         null_buffer("cnt")
@@ -1268,14 +1311,7 @@ impl Qwen4Runtime {
                 ],
             )
         };
-        let d = descriptor(
-            "flashnext_hc",
-            cell.symbol,
-            cell.grid,
-            cell.threads,
-            sig,
-            args,
-        )?;
+        let d = descriptor("flashnext_hc", symbol, grid, threads, sig, args)?;
         self.launch(stream, ctx, launcher, &d)
     }
 
@@ -1293,9 +1329,35 @@ impl Qwen4Runtime {
         k: usize,
     ) -> anyhow::Result<()> {
         ensure!(
-            (1..=64).contains(&m) && n % 128 == 0 && k % 128 == 0,
-            "W4A8 dense GEMM requires M in 1..=64 and N/K multiples of 128, got {m}x{n}x{k}"
+            m > 0 && n % 128 == 0 && k % 128 == 0,
+            "W4A8 dense GEMM requires M > 0 and N/K multiples of 128, got {m}x{n}x{k}"
         );
+        if m > 64 {
+            // Prefill folded-scale GEMM: BM=256, BN=64 (TN=2 gives 2x more column blocks for
+            // M <= 1024 than TN=4, matching mxfp4_gemm_folded.hip's crossover sweep).
+            let d = descriptor(
+                "mxfp4_gemm_folded",
+                "mxfp4_gemm_folded_tn2_wperm1_epifast1",
+                [(n / 64) as u32, m.div_ceil(256) as u32, 1],
+                256,
+                abi::SIG_GEMM_FOLDED,
+                vec![
+                    buffer(q_in),
+                    buffer(&format!("{stem}.w")),
+                    buffer(&format!("{stem}.ws")),
+                    buffer(&format!("{stem}.wref")),
+                    buffer(s_in),
+                    buffer(out),
+                    scalar(m as i64),
+                    scalar(n as i64),
+                    scalar(k as i64),
+                    scalar(1 << 30),
+                    scalar(1 << 30),
+                    wide(0),
+                ],
+            )?;
+            return self.launch(stream, ctx, launcher, &d);
+        }
         let tm = m.div_ceil(16);
         let ks: u32 = if n > 36_864 {
             1
@@ -1418,6 +1480,30 @@ impl Qwen4Runtime {
         )
     }
 
+    /// Gather PLE rows on rank 0 without an IPC exchange (caller bundles or sends).
+    fn gather_ple_local(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        advance_ctx: bool,
+    ) -> anyhow::Result<Vec<u8>> {
+        let rows = tokens.len();
+        let bytes = rows * H * 2;
+        let mut ctx = self.slots[slot].ple_ctx;
+        let row_ids = self.ple_hash.ids(ctx, tokens);
+        if advance_ctx {
+            ctx.advance(tokens);
+            self.slots[slot].ple_ctx = ctx;
+        }
+        let mut buf = vec![0u8; bytes];
+        self.ple_tier
+            .as_mut()
+            .expect("rank0 owns PleTier")
+            .gather(&row_ids, &mut buf)
+            .map_err(|e| anyhow::anyhow!("PleTier::gather: {e}"))?;
+        Ok(buf)
+    }
+
     fn gather_ple_bytes(
         &mut self,
         peer: &mut RankPeer,
@@ -1428,18 +1514,7 @@ impl Qwen4Runtime {
         let rows = tokens.len();
         let bytes = rows * H * 2;
         if self.rank == 0 {
-            let mut ctx = self.slots[slot].ple_ctx;
-            let row_ids = self.ple_hash.ids(ctx, tokens);
-            if advance_ctx {
-                ctx.advance(tokens);
-                self.slots[slot].ple_ctx = ctx;
-            }
-            let mut buf = vec![0u8; bytes];
-            self.ple_tier
-                .as_mut()
-                .expect("rank0 owns PleTier")
-                .gather(&row_ids, &mut buf)
-                .map_err(|e| anyhow::anyhow!("PleTier::gather: {e}"))?;
+            let buf = self.gather_ple_local(slot, tokens, advance_ctx)?;
             let _ = peer.exchange().xchg_bytes("qwen4.ple", &buf)?;
             Ok(buf)
         } else {
@@ -2213,10 +2288,10 @@ impl Qwen4Runtime {
             }
         } else {
             // Sparse QSA selection (exact top-512 groups of 4 tokens + open tail).
-            ensure!(
-                decode || rows <= 32,
-                "sparse QSA prefill requires sub-chunk rows <= 32, got {rows}"
-            );
+            // Decode/verify (rows <= 8) uses Flash-Next's FN128 register-resident top-512 and
+            // rank-based union (`flashnext_qsa128`, byte-identical to `flashnext_qsa`).
+            // Prefill supports arbitrary chunk rows via `SEL_ROWS` (256) score/topk slicing and
+            // multi-CTA `[ncta, NKV, 1]` `q4_qsa_attn_prefill_h256_gqa8_bf16kv_bq32`.
             let max_p = (band_end - 1) as u32;
             let sstride = fn19::score_stride(max_p) as usize;
             let wstride = fn19::who_stride(max_p) as usize;
@@ -2224,51 +2299,86 @@ impl Qwen4Runtime {
             let ncta = rows.div_ceil(r_cta);
             let kstride = fn19::key_stride(band_end as u32, r_cta as u32) as usize;
             let vis_max = fn19::visible(max_p).max(1);
-            let rt = rows.min(fn19::SCORE_TILE_ROWS as usize);
-            let score = descriptor(
-                "flashnext_qsa",
-                fn19::SCORE_SYMBOL,
-                [
-                    vis_max.div_ceil(fn19::SCORE_TILE_GROUPS),
-                    (rows as u32).div_ceil(rt as u32),
-                    1,
-                ],
-                256,
-                abi::SIG_FN_QSA_SCORE,
-                vec![
-                    buffer("idx_q"),
-                    buffer(&comp_name),
-                    buffer("block_table"),
-                    scalar(self.nbs as i64),
-                    buffer("pos1"),
-                    buffer("qsa_scores"),
-                    wide(sstride as i64),
-                    scalar(rows as i64),
-                    scalar(rows as i64),
-                    scalar(rt as i64),
-                ],
-            )?;
-            self.launch(stream, ctx, launcher, &score)?;
-            let topk = descriptor(
-                "flashnext_qsa",
-                fn19::TOPK_SYMBOL,
-                [rows as u32, 1, 1],
-                256,
-                abi::SIG_FN_QSA_TOPK,
-                vec![
-                    buffer("qsa_scores"),
-                    wide(sstride as i64),
-                    buffer("pos1"),
-                    buffer("qsa_sel"),
-                    scalar(rows as i64),
-                ],
-            )?;
-            self.launch(stream, ctx, launcher, &topk)?;
+            let use_sel128 = decode && rows <= s128::MAX_ROWS as usize;
+            let (topk_plugin, topk_sym, topk_thr) = if use_sel128 {
+                match s128::topk_cell(sstride as u64) {
+                    Some((sym, nt)) => ("flashnext_qsa128", sym, nt),
+                    None => ("flashnext_qsa", fn19::TOPK_SYMBOL, 256),
+                }
+            } else {
+                ("flashnext_qsa", fn19::TOPK_SYMBOL, 256)
+            };
+            let (union_plugin, union_sym, union_thr) = if use_sel128 {
+                ("flashnext_qsa128", s128::UNION_SYMBOL, s128::UNION_THREADS)
+            } else {
+                ("flashnext_qsa", fn19::UNION_SYMBOL, 256)
+            };
+            let sel_slice = fn19::SEL_ROWS as usize;
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let srows = (rows - r0).min(sel_slice);
+                let rt = srows.min(fn19::SCORE_TILE_ROWS as usize);
+                let iq_buf = if r0 == 0 {
+                    "idx_q".to_string()
+                } else {
+                    format!("idx_q@{}", r0 * IDX_H * IDX_D * 2)
+                };
+                let pos_buf = if r0 == 0 {
+                    "pos1".to_string()
+                } else {
+                    format!("pos1@{}", r0 * 8)
+                };
+                let sel_buf = if r0 == 0 {
+                    "qsa_sel".to_string()
+                } else {
+                    format!("qsa_sel@{}", r0 * fn19::TOPK as usize * 4)
+                };
+                let score = descriptor(
+                    "flashnext_qsa",
+                    fn19::SCORE_SYMBOL,
+                    [
+                        vis_max.div_ceil(fn19::SCORE_TILE_GROUPS),
+                        (srows as u32).div_ceil(rt as u32),
+                        1,
+                    ],
+                    256,
+                    abi::SIG_FN_QSA_SCORE,
+                    vec![
+                        buffer(&iq_buf),
+                        buffer(&comp_name),
+                        buffer("block_table"),
+                        scalar(self.nbs as i64),
+                        buffer(&pos_buf),
+                        buffer("qsa_scores"),
+                        wide(sstride as i64),
+                        scalar(srows as i64),
+                        scalar(srows as i64),
+                        scalar(rt as i64),
+                    ],
+                )?;
+                self.launch(stream, ctx, launcher, &score)?;
+                let topk = descriptor(
+                    topk_plugin,
+                    topk_sym,
+                    [srows as u32, 1, 1],
+                    topk_thr,
+                    abi::SIG_FN_QSA_TOPK,
+                    vec![
+                        buffer("qsa_scores"),
+                        wide(sstride as i64),
+                        buffer(&pos_buf),
+                        buffer(&sel_buf),
+                        scalar(srows as i64),
+                    ],
+                )?;
+                self.launch(stream, ctx, launcher, &topk)?;
+                r0 += srows;
+            }
             let uni = descriptor(
-                "flashnext_qsa",
-                fn19::UNION_SYMBOL,
+                union_plugin,
+                union_sym,
                 [ncta as u32, 1, 1],
-                256,
+                union_thr,
                 abi::SIG_FN_QSA_UNION,
                 vec![
                     buffer("qsa_sel"),
@@ -2310,9 +2420,9 @@ impl Qwen4Runtime {
             } else {
                 let (offs, bytes) = abi::pack(abi::SIG_FN_QSA_ATTN_PREFILL);
                 sparse_d.plugin = "qwen4_qsa_attn".into();
-                sparse_d.kernel = q4k::QSA_ATTN_PREFILL.into();
-                sparse_d.op = q4k::QSA_ATTN_PREFILL.into();
-                sparse_d.grid = [1, NKV as u32, 1];
+                sparse_d.kernel = q4k::QSA_ATTN_PREFILL_BQ32.into();
+                sparse_d.op = q4k::QSA_ATTN_PREFILL_BQ32.into();
+                sparse_d.grid = [ncta as u32, NKV as u32, 1];
                 sparse_d.block = [768, 1, 1];
                 sparse_d.kernarg_bytes = bytes;
                 (offs[1].0, abi::SIG_FN_QSA_ATTN_PREFILL)
@@ -2609,6 +2719,36 @@ impl Qwen4Runtime {
         decode: bool,
         advance_ple_ctx: bool,
         with_head: bool,
+        quality_traces: Option<&mut Vec<Vec<u8>>>,
+    ) -> anyhow::Result<()> {
+        let ple_bytes = self.gather_ple_bytes(peer, slot, tokens, advance_ple_ctx)?;
+        self.forward_step_with_ple(
+            hip,
+            stream,
+            ctx,
+            launcher,
+            slot,
+            tokens,
+            &ple_bytes,
+            position,
+            decode,
+            with_head,
+            quality_traces,
+        )
+    }
+
+    pub(super) fn forward_step_with_ple(
+        &mut self,
+        hip: &HipThread,
+        stream: &Stream,
+        ctx: &LaunchCtx<'_>,
+        launcher: &mut Launcher,
+        slot: usize,
+        tokens: &[u32],
+        ple_bytes: &[u8],
+        position: usize,
+        decode: bool,
+        with_head: bool,
         mut quality_traces: Option<&mut Vec<Vec<u8>>>,
     ) -> anyhow::Result<()> {
         let rows = tokens.len();
@@ -2616,44 +2756,10 @@ impl Qwen4Runtime {
             rows > 0 && rows <= self.max_rows,
             "invalid step rows {rows}"
         );
-        // If prefill crosses the QSA dense threshold (2050), split so sparse sub-chunks are <= 32 rows!
-        if !decode
-            && !self.force_dense_qsa
-            && (position + rows) as u32 > fn19::DENSE_MAX_POS + 1
-            && rows > 32
-        {
-            let mut off = 0;
-            while off < rows {
-                let pos_cur = position + off;
-                let max_chunk = if (pos_cur + 32) as u32 <= fn19::DENSE_MAX_POS + 1 {
-                    (fn19::DENSE_MAX_POS as usize + 1 - pos_cur).min(rows - off)
-                } else {
-                    32.min(rows - off)
-                };
-                self.forward_step(
-                    hip,
-                    stream,
-                    ctx,
-                    launcher,
-                    peer,
-                    slot,
-                    &tokens[off..off + max_chunk],
-                    pos_cur,
-                    false,
-                    advance_ple_ctx,
-                    false,
-                    None,
-                )?;
-                off += max_chunk;
-            }
-            return Ok(());
-        }
-
         if !decode {
             self.slots[slot].gdn_naccept = 1;
         }
-        let ple_bytes = self.gather_ple_bytes(peer, slot, tokens, advance_ple_ctx)?;
-        self.stage_step(hip, stream, slot, tokens, &ple_bytes, position, decode)?;
+        self.stage_step(hip, stream, slot, tokens, ple_bytes, position, decode)?;
 
         let ple_ping = self.slots[slot].ple_ping;
         let tap_layers: Vec<u32> = self
@@ -3008,25 +3114,52 @@ impl Qwen4Runtime {
     }
 
     pub(super) fn pick_greedy_rows(
-        &self,
+        &mut self,
         hip: &HipThread,
         stream: &Stream,
         peer: &mut RankPeer,
         rows: usize,
     ) -> anyhow::Result<Vec<u32>> {
         let half = self.config.vocab_size / 2;
+        let l = self.stage_layout;
+        // Stage 1: async pinned D2H of local argmax ids (1 sync instead of 1 + rows).
+        hip.run_batch(&[Job::MemcpyPinned {
+            dev: self.buffers.get("local_pick")?,
+            dev_offset: 0,
+            host: &self.step_stage,
+            host_offset: l.pick_ids as u64,
+            bytes: (rows * 4) as u64,
+            kind: MemcpyKind::DeviceToHost,
+            stream,
+        }])?;
         hip.sync_stream(stream)?;
-        let local_bytes = self.buffers.download(hip, stream, "local_pick", rows * 4)?;
+        let local_ids: Vec<u32> = self.step_stage.as_slice()[l.pick_ids..l.pick_ids + rows * 4]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // Stage 2: batch all `rows` 2-byte logit reads into a single run_batch + 1 sync.
         let head_buf = self.buffers.get("head_logits")?;
+        let mut jobs = Vec::with_capacity(rows);
+        for (row, &local) in local_ids.iter().enumerate() {
+            let byte_off = (row as u64 * u64::from(half) + u64::from(local)) * 2;
+            jobs.push(Job::MemcpyPinned {
+                dev: head_buf,
+                dev_offset: byte_off,
+                host: &self.step_stage,
+                host_offset: (l.pick_logits + row * 2) as u64,
+                bytes: 2,
+                kind: MemcpyKind::DeviceToHost,
+                stream,
+            });
+        }
+        hip.run_batch(&jobs)?;
+        hip.sync_stream(stream)?;
+        let logit_slice = &self.step_stage.as_slice()[l.pick_logits..l.pick_logits + rows * 2];
         let mut mine = Vec::with_capacity(rows * 8);
         let mut my_ids = Vec::with_capacity(rows);
         let mut my_bits = Vec::with_capacity(rows);
-        for (row, chunk) in local_bytes.chunks_exact(4).enumerate() {
-            let local = u32::from_le_bytes(chunk.try_into().unwrap());
-            let mut logit_bytes = [0u8; 2];
-            let byte_off = (row as u64 * u64::from(half) + u64::from(local)) * 2;
-            hip.memcpy_d2h_at_blocking(&mut logit_bytes, head_buf, byte_off, stream)?;
-            let logit = u16::from_le_bytes(logit_bytes);
+        for (row, &local) in local_ids.iter().enumerate() {
+            let logit = u16::from_le_bytes([logit_slice[row * 2], logit_slice[row * 2 + 1]]);
             let id = local + self.rank * half;
             my_ids.push(id);
             my_bits.push(logit);
@@ -3080,7 +3213,7 @@ impl Qwen4Runtime {
 
     /// Run seam-top64 extraction on `rows` rows of `head_logits` and merge across TP2 on rank 0.
     pub(super) fn sample_seam_rows(
-        &self,
+        &mut self,
         hip: &HipThread,
         stream: &Stream,
         ctx: &LaunchCtx<'_>,
@@ -3094,8 +3227,23 @@ impl Qwen4Runtime {
         let half = self.config.vocab_size / 2;
         let base = self.rank * half;
         let pen_stride = row_penalties.iter().map(Vec::len).max().unwrap_or(0);
-        let temps: Vec<u8> = (0..rows).flat_map(|_| temp.to_le_bytes()).collect();
-        self.buffers.upload(hip, stream, "dr_temps", &temps)?;
+        let l = self.stage_layout;
+        {
+            let host = &mut self.step_stage.as_mut_slice()[l.dr_temps..l.dr_temps + rows * 4];
+            let tb = temp.to_le_bytes();
+            for chunk in host.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&tb);
+            }
+        }
+        hip.run_batch(&[Job::MemcpyPinned {
+            dev: self.buffers.get("dr_temps")?,
+            dev_offset: 0,
+            host: &self.step_stage,
+            host_offset: l.dr_temps as u64,
+            bytes: (rows * 4) as u64,
+            kind: MemcpyKind::HostToDevice,
+            stream,
+        }])?;
         if pen_stride > 0 {
             let mut pen_bytes = Vec::with_capacity(rows * pen_stride * 4);
             for pens in row_penalties {
@@ -3134,21 +3282,50 @@ impl Qwen4Runtime {
         launcher.dispatch_one(ctx, &desc, &binds, stream)?;
 
         let k = DEVICE_ROW_K as usize;
+        let top_bytes = rows * k * 4;
+        let lse_bytes = rows * 8;
+        // Batch all 3 D2H seam downloads into ONE async submission + ONE stream sync.
+        hip.run_batch(&[
+            Job::MemcpyPinned {
+                dev: self.buffers.get("dr_top_values")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.dr_top_vals as u64,
+                bytes: top_bytes as u64,
+                kind: MemcpyKind::DeviceToHost,
+                stream,
+            },
+            Job::MemcpyPinned {
+                dev: self.buffers.get("dr_top_ids")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.dr_top_ids as u64,
+                bytes: top_bytes as u64,
+                kind: MemcpyKind::DeviceToHost,
+                stream,
+            },
+            Job::MemcpyPinned {
+                dev: self.buffers.get("dr_lse")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.dr_lse as u64,
+                bytes: lse_bytes as u64,
+                kind: MemcpyKind::DeviceToHost,
+                stream,
+            },
+        ])?;
         hip.sync_stream(stream)?;
-        let vals = self
-            .buffers
-            .download(hip, stream, "dr_top_values", rows * k * 4)?;
-        let ids = self
-            .buffers
-            .download(hip, stream, "dr_top_ids", rows * k * 4)?;
-        let lse = self.buffers.download(hip, stream, "dr_lse", rows * 8)?;
         let pen_vals = if pen_stride > 0 {
             self.buffers
                 .download(hip, stream, "dr_pen_values", rows * pen_stride * 4)?
         } else {
             Vec::new()
         };
-        let mut mine = Vec::new();
+        let host = self.step_stage.as_slice();
+        let vals = &host[l.dr_top_vals..l.dr_top_vals + top_bytes];
+        let ids = &host[l.dr_top_ids..l.dr_top_ids + top_bytes];
+        let lse = &host[l.dr_lse..l.dr_lse + lse_bytes];
+        let mut mine = Vec::with_capacity(rows * (2 * k + 2 + pen_stride) * 4);
         for (row, pens) in row_penalties.iter().enumerate() {
             let p_bytes = if pens.is_empty() {
                 &[][..]
@@ -3271,8 +3448,14 @@ impl Qwen4Runtime {
         self.launch(stream, ctx, launcher, &topk)
     }
 
-    /// Run one DFlash2 proposal round to generate 7 draft token IDs from `anchor`.
-    pub(super) fn propose_dflash2(
+    /// Run one DFlash2 proposal round to generate `verify_width - 1` draft token IDs from `anchor`,
+    /// returning `(drafts, verify_ple_bytes)` in a single bundled TP2 exchange (eliminating a
+    /// separate `qwen4.ple` round-trip before verification).
+    ///
+    /// `verify_width` must be in `2..=DFLASH_BLOCK`: verifying fewer draft tokens on sampled
+    /// requests cuts unique active MoE experts loaded per verify step and halves PLE I/O while
+    /// preserving exact target output distribution.
+    pub(super) fn propose_dflash2_with_ple(
         &mut self,
         hip: &HipThread,
         stream: &Stream,
@@ -3282,7 +3465,16 @@ impl Qwen4Runtime {
         slot: usize,
         ctx_len: usize,
         anchor: u32,
-    ) -> anyhow::Result<Vec<u32>> {
+        verify_width: usize,
+        couple: Option<CoupleParams>,
+    ) -> anyhow::Result<(Vec<u32>, Vec<u8>)> {
+        ensure!(
+            (2..=DFLASH_BLOCK).contains(&verify_width),
+            "invalid verify_width {verify_width}"
+        );
+        let n_drafts = verify_width - 1;
+        let prof = self.rank == 0 && std::env::var("SABER_QWEN4_PROFILE").as_deref() == Ok("1");
+        let tp0 = if prof { Some(Instant::now()) } else { None };
         let mask_id = self
             .dflash2
             .as_ref()
@@ -3296,6 +3488,14 @@ impl Qwen4Runtime {
             .as_mut()
             .unwrap()
             .stage_block_pos(hip, stream, ctx_len)?;
+
+        // Overlap the anchor token's 16 PLE row reads with the 2.6 ms DFlash2 GPU pass.
+        if self.rank == 0 {
+            let anchor_rows = self.ple_hash.ids(self.slots[slot].ple_ctx, &[anchor]);
+            if let Some(tier) = self.ple_tier.as_mut() {
+                let _ = tier.prefetch(&anchor_rows);
+            }
+        }
 
         if self.capture_decode {
             if !self.dflash_warmed {
@@ -3328,26 +3528,93 @@ impl Qwen4Runtime {
         }
 
         let half = self.config.vocab_size as usize / 2;
-        let vals_raw =
-            self.buffers
-                .download(hip, stream, "df_top_vals", DFLASH_STEPS * SEL_TOPK * 4)?;
-        let ids_raw =
-            self.buffers
-                .download(hip, stream, "df_top_ids", DFLASH_STEPS * SEL_TOPK * 8)?;
+        let l = self.stage_layout;
+        let vals_bytes = DFLASH_STEPS * SEL_TOPK * 4;
+        let ids_bytes = DFLASH_STEPS * SEL_TOPK * 8;
+        hip.run_batch(&[
+            Job::MemcpyPinned {
+                dev: self.buffers.get("df_top_vals")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.df_top_vals as u64,
+                bytes: vals_bytes as u64,
+                kind: MemcpyKind::DeviceToHost,
+                stream,
+            },
+            Job::MemcpyPinned {
+                dev: self.buffers.get("df_top_ids")?,
+                dev_offset: 0,
+                host: &self.step_stage,
+                host_offset: l.df_top_ids as u64,
+                bytes: ids_bytes as u64,
+                kind: MemcpyKind::DeviceToHost,
+                stream,
+            },
+        ])?;
+        hip.sync_stream(stream)?;
+        let df_gpu_us = tp0.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let tp1 = if prof { Some(Instant::now()) } else { None };
         let offset_id = (self.rank as usize * half) as i64;
-        let vals: Vec<f32> = vals_raw
+        let host = self.step_stage.as_slice();
+        let vals: Vec<f32> = host[l.df_top_vals..l.df_top_vals + vals_bytes]
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect();
-        let ids: Vec<i64> = ids_raw
+        let ids: Vec<i64> = host[l.df_top_ids..l.df_top_ids + ids_bytes]
             .chunks_exact(8)
             .map(|c| i64::from_le_bytes(c.try_into().unwrap()) + offset_id)
             .collect();
 
-        self.dflash2
-            .as_ref()
-            .unwrap()
-            .select_draft_tokens(hip, stream, ctx, launcher, peer, anchor, &vals, &ids)
+        let mut drafts_r0 = self.dflash2.as_mut().unwrap().select_draft_tokens(
+            hip, stream, ctx, launcher, peer, anchor, &vals, &ids, couple, false,
+        )?;
+        let df_sel_us = tp1.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let ple_len = verify_width * H * 2;
+        if self.rank == 0 {
+            drafts_r0.truncate(n_drafts);
+            let tp2 = if prof { Some(Instant::now()) } else { None };
+            let mut verify_in = Vec::with_capacity(verify_width);
+            verify_in.push(anchor);
+            verify_in.extend_from_slice(&drafts_r0);
+            let ple_bytes = self.gather_ple_local(slot, &verify_in, false)?;
+            let ple_g_us = tp2.map_or(0, |t| t.elapsed().as_micros() as u64);
+            let tp3 = if prof { Some(Instant::now()) } else { None };
+            let mut bundle = Vec::with_capacity(n_drafts * 4 + ple_len);
+            for &t in &drafts_r0 {
+                bundle.extend_from_slice(&t.to_le_bytes());
+            }
+            bundle.extend_from_slice(&ple_bytes);
+            let _ = peer.exchange().xchg_bytes("qwen4.df.drafts_ple", &bundle)?;
+            if prof {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n % 64 == 10 {
+                    let ple_ipc_us = tp3.map_or(0, |t| t.elapsed().as_micros() as u64);
+                    println!(
+                        "qwen4-propose-detail ctx={ctx_len} w={verify_width}: df_gpu={:.2}ms df_sel={:.2}ms ple_gather={:.2}ms ple_ipc={:.2}ms",
+                        df_gpu_us as f64 / 1000.0,
+                        df_sel_us as f64 / 1000.0,
+                        ple_g_us as f64 / 1000.0,
+                        ple_ipc_us as f64 / 1000.0,
+                    );
+                }
+            }
+            Ok((drafts_r0, ple_bytes))
+        } else {
+            let bundle = peer.exchange().xchg_bytes("qwen4.df.drafts_ple", &[])?;
+            ensure!(
+                bundle.len() == n_drafts * 4 + ple_len,
+                "drafts_ple IPC byte mismatch: {} vs {}",
+                bundle.len(),
+                n_drafts * 4 + ple_len
+            );
+            let drafts: Vec<u32> = bundle[..n_drafts * 4]
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let ple_bytes = bundle[n_drafts * 4..].to_vec();
+            Ok((drafts, ple_bytes))
+        }
     }
 
     /// Commit `accepted` tokens (1..=8) from the last block-8 verify step at `position`:
@@ -3753,8 +4020,13 @@ pub fn run(hip: &HipThread, args: &ExecArgs) -> anyhow::Result<Vec<u32>> {
     let mut verify_steps = 0usize;
 
     if rt.dflash2.is_some() {
+        let verify_w = std::env::var("SABER_QWEN4_VERIFY_WIDTH")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&w| (2..=DFLASH_BLOCK).contains(&w))
+            .unwrap_or(DFLASH_BLOCK);
         while generated.len() < args.decode {
-            let drafts = rt.propose_dflash2(
+            let (drafts, ple_bytes) = rt.propose_dflash2_with_ple(
                 hip,
                 &stream,
                 &ctx,
@@ -3763,26 +4035,27 @@ pub fn run(hip: &HipThread, args: &ExecArgs) -> anyhow::Result<Vec<u32>> {
                 0,
                 pos,
                 cur_tok,
+                verify_w,
+                None,
             )?;
-            let mut verify_in = Vec::with_capacity(DFLASH_BLOCK);
+            let mut verify_in = Vec::with_capacity(verify_w);
             verify_in.push(cur_tok);
             verify_in.extend_from_slice(&drafts);
 
-            rt.forward_step(
+            rt.forward_step_with_ple(
                 hip,
                 &stream,
                 &ctx,
                 &mut launcher,
-                &mut peer,
                 0,
                 &verify_in,
+                &ple_bytes,
                 pos,
                 true,
-                false,
                 true,
                 None,
             )?;
-            let target_toks = rt.pick_greedy_rows(hip, &stream, &mut peer, DFLASH_BLOCK)?;
+            let target_toks = rt.pick_greedy_rows(hip, &stream, &mut peer, verify_w)?;
             let acc_drafts = accepted_draft_count(&target_toks, &drafts);
             let committed = acc_drafts + 1;
             rt.commit_verify(

@@ -1675,8 +1675,11 @@ enum Cmd {
         prefix_cache_mib: usize,
         #[arg(long, default_value_t = 512)]
         ple_cache_mib: usize,
-        #[arg(long, default_value_t = 8)]
+        #[arg(long, default_value_t = 32)]
         ple_qd: usize,
+        /// Use O_DIRECT instead of OS page-cached buffered I/O for the host PLE table.
+        #[arg(long)]
+        ple_direct: bool,
         #[arg(long)]
         trace_layers: bool,
         #[arg(long)]
@@ -1708,7 +1711,7 @@ enum Cmd {
         chat_template: Option<PathBuf>,
         #[arg(long, default_value_t = 262144)]
         max_ctx: usize,
-        #[arg(long, default_value_t = 64)]
+        #[arg(long, default_value_t = 256)]
         max_rows: usize,
         #[arg(long, default_value_t = 2)]
         max_requests: usize,
@@ -1720,16 +1723,28 @@ enum Cmd {
         rank: Option<u32>,
         #[arg(long, hide = true)]
         exchange: Option<String>,
-        #[arg(long, default_value_t = 4096)]
+        #[arg(long, default_value_t = 8192)]
         prefix_cache_mib: usize,
-        #[arg(long, default_value_t = 512)]
+        #[arg(long, default_value_t = 4096)]
         ple_cache_mib: usize,
-        #[arg(long, default_value_t = 8)]
+        #[arg(long, default_value_t = 32)]
         ple_qd: usize,
+        /// Use O_DIRECT instead of OS page-cached buffered I/O for the host PLE table.
+        #[arg(long)]
+        ple_direct: bool,
         #[arg(long)]
         force_dense_qsa: bool,
         #[arg(long)]
         no_capture: bool,
+        /// Disable lossless shared-exponential-race coupled drafting for sampled DFlash2 requests.
+        #[arg(long)]
+        no_spec_couple: bool,
+        /// Target verify width (anchor + drafts, 2..=8) for greedy DFlash2 steps.
+        #[arg(long, default_value_t = 6)]
+        spec_verify_width: usize,
+        /// Target verify width (anchor + drafts, 2..=8) for sampled (T > 0) DFlash2 steps.
+        #[arg(long, default_value_t = 5)]
+        spec_sampled_width: usize,
         #[arg(long, default_value = DEFAULT_HIP_SONAME, help = HIP_LIB_HELP)]
         hip_lib: String,
     },
@@ -5229,6 +5244,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             prefix_cache_mib,
             ple_cache_mib,
             ple_qd,
+            ple_direct,
             trace_layers,
             force_dense_qsa,
             no_capture,
@@ -5268,6 +5284,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                     prefix_cache_mib,
                     ple_cache_mib,
                     ple_qd,
+                    ple_direct,
                     trace_layers,
                     force_dense_qsa,
                     no_capture,
@@ -5295,8 +5312,12 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             prefix_cache_mib,
             ple_cache_mib,
             ple_qd,
+            ple_direct,
             force_dense_qsa,
             no_capture,
+            no_spec_couple,
+            spec_verify_width,
+            spec_sampled_width,
             hip_lib,
         } => {
             anyhow::ensure!(
@@ -5330,6 +5351,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                         prefix_cache_mib,
                         ple_cache_mib,
                         ple_qd,
+                        ple_direct,
                         trace_layers: false,
                         force_dense_qsa,
                         no_capture,
@@ -5338,6 +5360,9 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                     port,
                     served_name,
                     chat_template,
+                    spec_couple: !no_spec_couple,
+                    spec_verify_width: spec_verify_width.clamp(2, 8),
+                    spec_sampled_width: spec_sampled_width.clamp(2, 8),
                 },
             );
             drop(hip);

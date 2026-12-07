@@ -544,22 +544,34 @@ released.
 
 ### Capabilities and measured performance
 
-- **Execution:** TP2/EP2 MXFP4 W4A8 weights (`lm_head=w4`), host-streamed
-  `PleTier` LRU cache (`PLE_CACHE_MIB=512`, `PLE_QD=8`), zero-rollback multi-row
-  GDN (`conv_slots = 2 + 8`) & PLE (`PLE_HIST = 17`) verification, true sparse
-  top-512 QSA attention (`qwen4_qsa_attn.hsaco`) above 2,050 tokens, HIP-Graph
-  capture (`--no-capture` opt-out) across both dense and banded sparse-QSA
-  decode/verify + DFlash2 proposal passes, GPU top-64 seam sampling, and
-  device-resident prefix caching (including DFlash2's 5-layer sliding-window KV
-  ring) with `usage.prompt_tokens_details.cached_tokens`.
-- **Measured on 2× R9700 (`v0.12.0`, HIP Graphs ON, W4A8 + DFlash2
-  `block_size=8`, `11.48 GiB`/rank VRAM @ 32K ctx / 2 slots):** `4/4` exact
-  greedy parity vs CPU BF16 reference (`qwen4-quality`), `64/64` exact DFlash2
-  and HIP-Graph vs `--no-capture` parity, **190.8–253.1 tok/s** GSM8K decode
-  (`AL=3.86–5.01`, 3/3 exact), **156.7 tok/s** HumanEval code (`AL=3.25`),
-  **98.0 tok/s** sampled streaming chat (`T=0.7`), `0.64 s` XML tool calls +
-  `0.38 s` cached follow-up, and exact needle retrieval at `3,072` tokens under
-  sparse QSA (`88.3 tok/s`).
+- **Execution:** TP2/EP2 MXFP4 W4A8 weights (`lm_head=w4`, `mxfp4_gemm_folded`
+  for `MAX_ROWS > 64`), host-streamed `PleTier` LRU cache (buffered OS page
+  cache by default, `--ple-direct` opt-in, `PLE_CACHE_MIB=4096`, `PLE_QD=32`,
+  anchor PLE prefetch overlapped with DFlash2 GPU proposal), zero-rollback
+  multi-row GDN (`conv_slots = 2 + 8`) & PLE (`PLE_HIST = 17`) verification,
+  true sparse top-512 QSA attention above 2,050 tokens (`flashnext_qsa128`
+  re-tiled decode selection + multi-CTA `q4_qsa_attn_prefill_h256_gqa8_bf16kv_bq32`
+  with `Skip::Wave` at `MAX_ROWS=256`), 8-wave parallel DFlash2 sliding-window
+  attention (`q4_dflash_attn_h128_gqa8_causal_w8`), lossless shared-exponential-race
+  coupled drafting for sampled requests (`--no-spec-couple` opt-out), tuned MoE
+  verify widths (`--spec-verify-width 6` greedy, `--spec-sampled-width 5`
+  sampled), HIP-Graph capture (`--no-capture` opt-out) across both dense and
+  banded sparse-QSA decode/verify + DFlash2 proposal passes, GPU top-64 seam
+  sampling with batched pinned transfers, and device-resident prefix caching
+  (`PREFIX_CACHE_MIB=8192`, including DFlash2's 5-layer sliding-window KV ring)
+  with `usage.prompt_tokens_details.cached_tokens`.
+- **Measured on 2× R9700 (HIP Graphs ON, W4A8 + DFlash2, `13.15 GiB`/rank VRAM
+  @ 262K ctx / 1 slot):**
+  - Short context (46–48 tok): **181.2 tok/s** greedy (`T=0`), **137.5 tok/s**
+    sampled (`T=1.0, top_p=0.95, top_k=20`).
+  - Sparse QSA 8.5K–8.8K context: **4,650 tok/s** prefill, **157.9 tok/s**
+    greedy decode, **119.1–142.6 tok/s** sampled decode (`T=1.0`).
+  - Sparse QSA 31.8K context: **4,408 tok/s** prefill (**5.0×** over `v0.12.0`),
+    **113.4 tok/s** sampled decode (`T=1.0`, **+55%** over `v0.12.0`).
+  - Parity (`v0.12.0`+): `4/4` exact greedy parity vs CPU BF16 reference
+    (`qwen4-quality`), `64/64` exact DFlash2 and HIP-Graph parity, exact
+    `max_rows=256` vs `64` sparse-QSA greedy parity, and bit-exact seeded
+    sampling parity between coupled ON and `--no-spec-couple`.
 
 ## Ripple-65B Preview TP2 (experimental)
 

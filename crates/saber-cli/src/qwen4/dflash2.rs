@@ -20,6 +20,144 @@ use saber_kernels::abi::{self, SigArg};
 use saber_kernels::rules::{ArgValue, LaunchDescriptor, Shape as BindingShape, Slot};
 use saber_mem::pack::PackReader;
 use saber_model::qwen4_moe::Qwen4Dflash2Config;
+use saber_serve::sampler::{NoiseSource, SeededNoise};
+
+/// Parameters for lossless shared-exponential-race coupled drafting (mirroring Flash-Next's LR-N).
+/// When provided on a sampled request (`temperature > 0`), rank 0 downloads the 7 KiB selector
+/// lattice `df.scores` (`[7, 16, 16]` f32) and walks it using the exact same
+/// `SeededNoise(seed, base_out_pos + step, 0)` draws that the target sampler will consume.
+#[derive(Clone, Copy, Debug)]
+pub struct CoupleParams {
+    pub seed: u64,
+    pub base_out_pos: u64,
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub min_p: f32,
+}
+
+const SEL_STAGE_UNARY: usize = 0; // 7 * 16 * 4 = 448 B
+const SEL_STAGE_CAND: usize = 512; // 7 * 16 * 8 = 896 B
+const SEL_STAGE_ANCHOR: usize = 1536; // 4 B
+const SEL_STAGE_WALK: usize = 1600; // 7 * 8 = 56 B
+const SEL_STAGE_SCORES: usize = 2048; // 7 * 16 * 16 * 4 = 7168 B
+const SEL_STAGE_INGEST_POS: usize = 9216; // up to 64 * 8 = 512 B
+const SEL_STAGE_BYTES: usize = 9728;
+
+/// Walk a `[DRAFT_STEPS, SEL_TOPK, SEL_TOPK]` conditioned selector score lattice using the shared
+/// exponential race `argmax_i (s_i / T - ln E(seed, base_out_pos + d, tok_i))` with `min_p`,
+/// `top_k`, and `top_p` filtering over the 16 candidates at each step.
+pub fn coupled_selector_walk(
+    scores: &[f32],
+    cands: &[i64],
+    cp: CoupleParams,
+) -> Vec<u32> {
+    let mut drafts = Vec::with_capacity(DRAFT_STEPS);
+    let inv_t = 1.0f32 / cp.temperature.max(1e-2);
+    let mut prev = 0usize;
+    let mut scaled = [0.0f32; SEL_TOPK];
+    let mut alive = [false; SEL_TOPK];
+    let mut probs = [0.0f64; SEL_TOPK];
+    let mut order = [0usize; SEL_TOPK];
+
+    for d in 0..DRAFT_STEPS {
+        let row = &scores[(d * SEL_TOPK + prev) * SEL_TOPK..(d * SEL_TOPK + prev + 1) * SEL_TOPK];
+        let ids = &cands[d * SEL_TOPK..(d + 1) * SEL_TOPK];
+        let mut max_s = f32::NEG_INFINITY;
+        for i in 0..SEL_TOPK {
+            let s = row[i] * inv_t;
+            scaled[i] = s;
+            alive[i] = s.is_finite();
+            if s > max_s {
+                max_s = s;
+            }
+            order[i] = i;
+        }
+        // Sort candidate indices descending by scaled score (tie-break: lower token id).
+        order.sort_by(|&a, &b| {
+            scaled[b]
+                .total_cmp(&scaled[a])
+                .then_with(|| ids[a].cmp(&ids[b]))
+        });
+
+        // 1. min_p (applied before top_k / top_p, matching Saber's Sampler::sample order)
+        if cp.min_p > 0.0 && max_s.is_finite() {
+            let thresh = max_s + cp.min_p.ln();
+            for i in 0..SEL_TOPK {
+                if scaled[i] < thresh {
+                    alive[i] = false;
+                }
+            }
+            alive[order[0]] = true;
+        }
+
+        // 2. top_k (keep ties at the k-th value)
+        if cp.top_k > 0 && cp.top_k < SEL_TOPK {
+            let kth = scaled[order[cp.top_k - 1]];
+            for i in 0..SEL_TOPK {
+                if scaled[i] < kth {
+                    alive[i] = false;
+                }
+            }
+            alive[order[0]] = true;
+        }
+
+        // 3. top_p over surviving candidates
+        if cp.top_p > 0.0 && cp.top_p < 1.0 && max_s.is_finite() {
+            let mut sum = 0.0f64;
+            for i in 0..SEL_TOPK {
+                if alive[i] {
+                    let p = f64::from(scaled[i] - max_s).exp();
+                    probs[i] = p;
+                    sum += p;
+                } else {
+                    probs[i] = 0.0;
+                }
+            }
+            if sum > 0.0 {
+                let target_mass = f64::from(cp.top_p) * sum;
+                let mut cum = 0.0f64;
+                let mut reached = false;
+                for &idx in &order {
+                    if !alive[idx] {
+                        continue;
+                    }
+                    if reached {
+                        alive[idx] = false;
+                    } else {
+                        cum += probs[idx];
+                        if cum >= target_mass {
+                            reached = true;
+                        }
+                    }
+                }
+                alive[order[0]] = true;
+            }
+        }
+
+        // 4. Shared exponential race: argmax_i (scaled[i] - ln(Exp(1)))
+        let mut noise = SeededNoise::new(cp.seed, cp.base_out_pos + d as u64, 0);
+        let mut best_i = order[0];
+        let mut best_z = f32::NEG_INFINITY;
+        let mut best_id = i64::MAX;
+        for i in 0..SEL_TOPK {
+            if !alive[i] {
+                continue;
+            }
+            let tok = ids[i];
+            let e = noise.exponential(tok as usize);
+            let z = scaled[i] - e.ln();
+            if z > best_z || (z == best_z && tok < best_id) {
+                best_z = z;
+                best_i = i;
+                best_id = tok;
+            }
+        }
+        drafts.push(ids[best_i] as u32);
+        prev = best_i;
+    }
+    drafts
+}
 
 const H: usize = 2048;
 const NQ: usize = 16;
@@ -120,6 +258,7 @@ pub struct Qwen4Dflash2 {
     max_ctx_chunk: usize,
     stage_done: Event,
     stage_pos: PinnedBuf,
+    sel_stage: PinnedBuf,
     stage_recorded: bool,
     bufs: BTreeMap<String, DevicePtr>,
     /// Per-slot cached context length in the DFlash2 sliding-window ring.
@@ -237,6 +376,7 @@ impl Qwen4Dflash2 {
 
         hip.sync_stream(stream)?;
         let stage_pos = hip.host_malloc((BLOCK_SIZE * 8) as u64)?;
+        let sel_stage = hip.host_malloc(SEL_STAGE_BYTES as u64)?;
         let stage_done = hip.create_event(EventFlags::DisableTiming)?;
         println!(
             "qwen4 rank{rank}: loaded DFlash2 ({} layers, block={}, taps={:?}, {:.2} MiB weights)",
@@ -252,6 +392,7 @@ impl Qwen4Dflash2 {
             max_ctx_chunk,
             stage_done,
             stage_pos,
+            sel_stage,
             stage_recorded: false,
             bufs,
             ctx_lens: vec![0; slots],
@@ -398,26 +539,49 @@ impl Qwen4Dflash2 {
         ensure!(tap_ptrs.len() == n_taps, "expected {n_taps} tap pointers");
         let mut done = 0usize;
         while done < n_tokens {
-            let chunk = (n_tokens - done).min(self.max_ctx_chunk);
+            let chunk = (n_tokens - done).min(self.max_ctx_chunk).min(64);
             let dst_buf = &self.bufs["df.aux_cat"];
             let row_bytes = (H * 2) as u64;
             let cat_stride = (n_taps * H * 2) as u64;
+            if self.stage_recorded {
+                hip.sync_event(&self.stage_done)?;
+            }
+            {
+                let host = &mut self.sel_stage.as_mut_slice()
+                    [SEL_STAGE_INGEST_POS..SEL_STAGE_INGEST_POS + chunk * 8];
+                for i in 0..chunk {
+                    host[i * 8..(i + 1) * 8]
+                        .copy_from_slice(&((start_pos + done + i) as i64).to_le_bytes());
+                }
+            }
+            let mut jobs = Vec::with_capacity(chunk * n_taps + 2);
             for r in 0..chunk {
                 for (t_idx, tap_ptr) in tap_ptrs.iter().enumerate() {
-                    hip.run_batch(&[Job::MemcpyD2d {
+                    jobs.push(Job::MemcpyD2d {
                         dst: dst_buf,
                         dst_offset: r as u64 * cat_stride + t_idx as u64 * row_bytes,
                         src: tap_ptr,
                         src_offset: (done + r) as u64 * row_bytes,
                         bytes: row_bytes,
                         stream,
-                    }])?;
+                    });
                 }
             }
-            let pos_bytes: Vec<u8> = (0..chunk)
-                .flat_map(|i| ((start_pos + done + i) as i64).to_le_bytes())
-                .collect();
-            hip.memcpy_h2d_blocking(&self.bufs["df.pos"], &pos_bytes, stream)?;
+            jobs.push(Job::MemcpyPinned {
+                dev: &self.bufs["df.pos"],
+                dev_offset: 0,
+                host: &self.sel_stage,
+                host_offset: SEL_STAGE_INGEST_POS as u64,
+                bytes: (chunk * 8) as u64,
+                kind: MemcpyKind::HostToDevice,
+                stream,
+            });
+            jobs.push(Job::RecordEvent {
+                event: &self.stage_done,
+                stream,
+            });
+            hip.run_batch(&jobs)?;
+            self.stage_recorded = true;
 
             // fc: [chunk, 5*H] -> [chunk, H]
             self.bf16_gemm(
@@ -638,9 +802,9 @@ impl Qwen4Dflash2 {
             self.launch_with(stream, ctx, launcher, &qk, &[])?;
             let attn = desc(
                 "qwen4_dflash",
-                "q4_dflash_attn_h128_gqa8_causal",
+                "q4_dflash_attn_h128_gqa8_causal_w8",
                 [BLOCK_SIZE as u32, NQ as u32, 1],
-                32,
+                256,
                 abi::SIG_Q4_DF_ATTN,
                 vec![
                     buf("df.q"),
@@ -836,10 +1000,15 @@ impl Qwen4Dflash2 {
     }
 
     /// Given local-shard top-16 `(vals, global_ids)` for the 7 draft rows from both ranks,
-    /// merge to global top-16, run `dflash_selector_score_r256_k16` + `dflash_selector_walk_greedy`,
-    /// and return the 7 proposed draft token IDs.
+    /// merge to global top-16, run `dflash_selector_score_r256_k16`, and either:
+    /// - when `couple` is `None`: run `dflash_selector_walk_greedy` on device (greedy T=0), or
+    /// - when `couple` is `Some(cp)`: download the 7 KiB `df.scores` lattice and run the lossless
+    ///   shared-exponential-race coupled walk on CPU (`coupled_selector_walk`).
+    ///
+    /// When `broadcast` is false, rank 0 returns the 7 draft tokens without an extra TCP exchange
+    /// (allowing the caller to bundle drafts + PLE bytes in a single IPC round-trip).
     pub fn select_draft_tokens(
-        &self,
+        &mut self,
         hip: &HipThread,
         stream: &Stream,
         ctx: &LaunchCtx,
@@ -848,6 +1017,8 @@ impl Qwen4Dflash2 {
         anchor: u32,
         local_vals: &[f32],
         local_ids: &[i64],
+        couple: Option<CoupleParams>,
+        broadcast: bool,
     ) -> anyhow::Result<Vec<u32>> {
         ensure!(local_vals.len() == DRAFT_STEPS * SEL_TOPK);
         ensure!(local_ids.len() == DRAFT_STEPS * SEL_TOPK);
@@ -860,33 +1031,63 @@ impl Qwen4Dflash2 {
         }
         let other = peer.exchange().xchg_bytes("qwen4.df.topk", &frame)?;
         if self.rank == 0 {
-            let mut merged_vals = Vec::with_capacity(DRAFT_STEPS * SEL_TOPK);
             let mut merged_ids = Vec::with_capacity(DRAFT_STEPS * SEL_TOPK);
-            for step in 0..DRAFT_STEPS {
-                let mut pairs: Vec<(f32, i64)> = Vec::with_capacity(2 * SEL_TOPK);
-                for k in 0..SEL_TOPK {
-                    let idx = step * SEL_TOPK + k;
-                    pairs.push((local_vals[idx], local_ids[idx]));
-                    let off = idx * 12;
-                    let ov = f32::from_le_bytes(other[off..off + 4].try_into().unwrap());
-                    let oid = i64::from_le_bytes(other[off + 4..off + 12].try_into().unwrap());
-                    pairs.push((ov, oid));
+            {
+                let host = self.sel_stage.as_mut_slice();
+                let mut val_off = SEL_STAGE_UNARY;
+                let mut id_off = SEL_STAGE_CAND;
+                for step in 0..DRAFT_STEPS {
+                    let mut pairs: Vec<(f32, i64)> = Vec::with_capacity(2 * SEL_TOPK);
+                    for k in 0..SEL_TOPK {
+                        let idx = step * SEL_TOPK + k;
+                        pairs.push((local_vals[idx], local_ids[idx]));
+                        let off = idx * 12;
+                        let ov = f32::from_le_bytes(other[off..off + 4].try_into().unwrap());
+                        let oid = i64::from_le_bytes(other[off + 4..off + 12].try_into().unwrap());
+                        pairs.push((ov, oid));
+                    }
+                    pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    for &(v, id) in pairs.iter().take(SEL_TOPK) {
+                        host[val_off..val_off + 4].copy_from_slice(&v.to_le_bytes());
+                        host[id_off..id_off + 8].copy_from_slice(&id.to_le_bytes());
+                        val_off += 4;
+                        id_off += 8;
+                        merged_ids.push(id);
+                    }
                 }
-                pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                for &(v, id) in pairs.iter().take(SEL_TOPK) {
-                    merged_vals.push(v);
-                    merged_ids.push(id);
-                }
+                host[SEL_STAGE_ANCHOR..SEL_STAGE_ANCHOR + 4]
+                    .copy_from_slice(&(anchor as i32).to_le_bytes());
             }
-            let val_bytes: Vec<u8> = merged_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let id_bytes: Vec<u8> = merged_ids.iter().flat_map(|v| v.to_le_bytes()).collect();
-            hip.memcpy_h2d_blocking(&self.bufs["df.unary"], &val_bytes, stream)?;
-            hip.memcpy_h2d_blocking(&self.bufs["df.cand"], &id_bytes, stream)?;
-            hip.memcpy_h2d_blocking(
-                &self.bufs["df.anchor"],
-                &(anchor as i32).to_le_bytes(),
-                stream,
-            )?;
+            // Batch all three small H2D copies into one async submission (zero blocking syncs).
+            hip.run_batch(&[
+                Job::MemcpyPinned {
+                    dev: &self.bufs["df.unary"],
+                    dev_offset: 0,
+                    host: &self.sel_stage,
+                    host_offset: SEL_STAGE_UNARY as u64,
+                    bytes: (DRAFT_STEPS * SEL_TOPK * 4) as u64,
+                    kind: MemcpyKind::HostToDevice,
+                    stream,
+                },
+                Job::MemcpyPinned {
+                    dev: &self.bufs["df.cand"],
+                    dev_offset: 0,
+                    host: &self.sel_stage,
+                    host_offset: SEL_STAGE_CAND as u64,
+                    bytes: (DRAFT_STEPS * SEL_TOPK * 8) as u64,
+                    kind: MemcpyKind::HostToDevice,
+                    stream,
+                },
+                Job::MemcpyPinned {
+                    dev: &self.bufs["df.anchor"],
+                    dev_offset: 0,
+                    host: &self.sel_stage,
+                    host_offset: SEL_STAGE_ANCHOR as u64,
+                    bytes: 4,
+                    kind: MemcpyKind::HostToDevice,
+                    stream,
+                },
+            ])?;
 
             // hidden_projection: [7, 2048] -> [7, 256] bf16
             self.bf16_gemm(
@@ -922,40 +1123,133 @@ impl Qwen4Dflash2 {
                 ],
             )?;
             self.launch_with(stream, ctx, launcher, &score, &[])?;
-            let walk = desc(
-                "dflash_walk",
-                "dflash_selector_walk_greedy",
-                [1, 1, 1],
-                32,
-                abi::SIG_DFLASH_WALK,
-                vec![
-                    buf("df.scores"),
-                    buf("df.cand"),
-                    buf("df.req_state"),
-                    buf("df.walk_toks"),
-                    buf("df.walk_real"),
-                    scalar(1),
-                    scalar(DRAFT_STEPS as i64),
-                    scalar(SEL_TOPK as i64),
-                ],
-            )?;
-            self.launch_with(stream, ctx, launcher, &walk, &[])?;
-            let mut raw = vec![0u8; DRAFT_STEPS * 8];
-            hip.memcpy_d2h_blocking(&mut raw, &self.bufs["df.walk_toks"], stream)?;
-            let drafts: Vec<u32> = raw
-                .chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()) as u32)
-                .collect();
-            let reply: Vec<u8> = drafts.iter().flat_map(|t| t.to_le_bytes()).collect();
-            let _ = peer.exchange().xchg_bytes("qwen4.df.drafts", &reply)?;
+
+            let drafts = if let Some(cp) = couple {
+                let score_bytes = DRAFT_STEPS * SEL_TOPK * SEL_TOPK * 4;
+                hip.run_batch(&[Job::MemcpyPinned {
+                    dev: &self.bufs["df.scores"],
+                    dev_offset: 0,
+                    host: &self.sel_stage,
+                    host_offset: SEL_STAGE_SCORES as u64,
+                    bytes: score_bytes as u64,
+                    kind: MemcpyKind::DeviceToHost,
+                    stream,
+                }])?;
+                hip.sync_stream(stream)?;
+                let raw =
+                    &self.sel_stage.as_slice()[SEL_STAGE_SCORES..SEL_STAGE_SCORES + score_bytes];
+                let scores: Vec<f32> = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                coupled_selector_walk(&scores, &merged_ids, cp)
+            } else {
+                let walk = desc(
+                    "dflash_walk",
+                    "dflash_selector_walk_greedy",
+                    [1, 1, 1],
+                    32,
+                    abi::SIG_DFLASH_WALK,
+                    vec![
+                        buf("df.scores"),
+                        buf("df.cand"),
+                        buf("df.req_state"),
+                        buf("df.walk_toks"),
+                        buf("df.walk_real"),
+                        scalar(1),
+                        scalar(DRAFT_STEPS as i64),
+                        scalar(SEL_TOPK as i64),
+                    ],
+                )?;
+                self.launch_with(stream, ctx, launcher, &walk, &[])?;
+                let walk_bytes = DRAFT_STEPS * 8;
+                hip.run_batch(&[Job::MemcpyPinned {
+                    dev: &self.bufs["df.walk_toks"],
+                    dev_offset: 0,
+                    host: &self.sel_stage,
+                    host_offset: SEL_STAGE_WALK as u64,
+                    bytes: walk_bytes as u64,
+                    kind: MemcpyKind::DeviceToHost,
+                    stream,
+                }])?;
+                hip.sync_stream(stream)?;
+                let raw = &self.sel_stage.as_slice()[SEL_STAGE_WALK..SEL_STAGE_WALK + walk_bytes];
+                raw.chunks_exact(8)
+                    .map(|c| i64::from_le_bytes(c.try_into().unwrap()) as u32)
+                    .collect()
+            };
+            if broadcast {
+                let reply: Vec<u8> = drafts.iter().flat_map(|t| t.to_le_bytes()).collect();
+                let _ = peer.exchange().xchg_bytes("qwen4.df.drafts", &reply)?;
+            }
             Ok(drafts)
-        } else {
+        } else if broadcast {
             let reply = peer.exchange().xchg_bytes("qwen4.df.drafts", &[])?;
             ensure!(reply.len() == DRAFT_STEPS * 4);
             Ok(reply
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                 .collect())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coupled_walk_matches_seeded_exponential_race() {
+        // Construct a 7x16x16 score lattice where step 0 has two nearly tied candidates and
+        // confirm coupled_selector_walk picks the exact same token as SeededNoise::exponential
+        // under the same (seed, pos) key, and varies cleanly across seeds.
+        let mut scores = vec![-100.0f32; DRAFT_STEPS * SEL_TOPK * SEL_TOPK];
+        let mut cands = vec![0i64; DRAFT_STEPS * SEL_TOPK];
+        for d in 0..DRAFT_STEPS {
+            for i in 0..SEL_TOPK {
+                cands[d * SEL_TOPK + i] = (1000 * d + i + 10) as i64;
+            }
+            for prev in 0..SEL_TOPK {
+                let base = (d * SEL_TOPK + prev) * SEL_TOPK;
+                scores[base] = 5.0;
+                scores[base + 1] = 4.9;
+                scores[base + 2] = 4.8;
+            }
+        }
+        let cp = CoupleParams {
+            seed: 42,
+            base_out_pos: 7,
+            temperature: 1.0,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+        };
+        let d1 = coupled_selector_walk(&scores, &cands, cp);
+        let d2 = coupled_selector_walk(&scores, &cands, cp);
+        assert_eq!(d1, d2);
+        assert_eq!(d1.len(), DRAFT_STEPS);
+
+        // Verify step 0 directly against SeededNoise(42, 7, 0).
+        let mut noise = SeededNoise::new(42, 7, 0);
+        let mut best_id = 0u32;
+        let mut best_z = f32::NEG_INFINITY;
+        for i in 0..3 {
+            let tok = cands[i] as u32;
+            let z = scores[i] - noise.exponential(tok as usize).ln();
+            if z > best_z {
+                best_z = z;
+                best_id = tok;
+            }
+        }
+        assert_eq!(d1[0], best_id);
+
+        // Respect top_k=1 (always picks the top candidate regardless of noise).
+        let cp_k1 = CoupleParams { top_k: 1, ..cp };
+        let dk1 = coupled_selector_walk(&scores, &cands, cp_k1);
+        for d in 0..DRAFT_STEPS {
+            assert_eq!(dk1[d], cands[d * SEL_TOPK] as u32);
         }
     }
 }

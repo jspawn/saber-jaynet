@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "qwen4_qsa_attn"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/qwen4_qsa_attn.hip"
-source_sha256 = "76d3f449db159f6bc9876fbfb12857b2665075380a51dd93395a383eb02db9e6"
+source_sha256 = "4410bf4c5cc919631b35dc20b9e5c86da428f19eeea636cd2df73adfad93bc90"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "68a140725b429bf45cca1810cd041ff2fe070925c1316d935e7ffd572ad9d6d3"
+build_hash = "97fba9d88fab27aa0a5c900489cbbe4429cfa18f896137c4828b820f5c70aaa8"
 hsaco = "qwen4_qsa_attn.hsaco"
-hsaco_sha256 = "b7f424a635baec59ded9f3ca20b4b454161466db1454b8b80d125756fc56e17f"
+hsaco_sha256 = "bd667ea1580706f7a70570023581bb4141d8be1817579f8514e9589714c5c9ba"
 
 [[kernel]]
 name = "q4_qsa_attn_decode_h256_gqa8_bf16kv_nw1"
@@ -15,8 +15,8 @@ kernarg_segment_size = 176
 kernarg_segment_align = 8
 group_segment_fixed_size = 12288
 private_segment_fixed_size = 0
-vgpr_count = 255
-sgpr_count = 30
+vgpr_count = 256
+sgpr_count = 31
 wavefront_size = 32
 max_flat_workgroup_size = 32
 
@@ -44,9 +44,9 @@ symbol = "q4_qsa_attn_decode_h256_gqa8_bf16kv_nw4.kd"
 kernarg_segment_size = 176
 kernarg_segment_align = 8
 group_segment_fixed_size = 12288
-private_segment_fixed_size = 12
+private_segment_fixed_size = 8
 vgpr_count = 256
-sgpr_count = 34
+sgpr_count = 31
 wavefront_size = 32
 max_flat_workgroup_size = 128
 
@@ -74,9 +74,33 @@ symbol = "q4_qsa_attn_prefill_h256_gqa8_bf16kv.kd"
 kernarg_segment_size = 424
 kernarg_segment_align = 8
 group_segment_fixed_size = 54016
-private_segment_fixed_size = 16
+private_segment_fixed_size = 0
+vgpr_count = 239
+sgpr_count = 33
+wavefront_size = 32
+max_flat_workgroup_size = 768
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 32
+value_kind = "by_value"
+name = "qa"
+
+[[kernel]]
+name = "q4_qsa_attn_prefill_h256_gqa8_bf16kv_bq32"
+symbol = "q4_qsa_attn_prefill_h256_gqa8_bf16kv_bq32.kd"
+kernarg_segment_size = 424
+kernarg_segment_align = 8
+group_segment_fixed_size = 54016
+private_segment_fixed_size = 12
 vgpr_count = 240
-sgpr_count = 31
+sgpr_count = 33
 wavefront_size = 32
 max_flat_workgroup_size = 768
 

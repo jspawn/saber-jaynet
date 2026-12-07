@@ -15,14 +15,13 @@ use saber_serve::engine::{
     Engine, EngineError, EngineRequest, EngineStats, FinishReason, ModelInfo, RequestId,
     SampledLogprobs, StepEvent, Submission,
 };
-use saber_serve::sampler::{
-    EntropyNoise, NoiseSource, PenaltyContext, RowParams, Sampler, SeededNoise,
-};
+use saber_serve::sampler::{PenaltyContext, RowParams, Sampler, SeededNoise};
 use saber_serve::sampling::{DefaultSampling, SamplingParams};
 use saber_serve::state::{
     ReasoningParserKind, ServerState, TemplateRenderer, ToolArguments, ToolParserKind,
 };
 
+use super::dflash2::CoupleParams;
 use super::exec::{
     accepted_draft_count, connect_peer, load_plugins, ExecArgs, Qwen4Runtime, DFLASH_BLOCK,
 };
@@ -34,6 +33,23 @@ pub struct ServeArgs {
     pub port: u16,
     pub served_name: String,
     pub chat_template: Option<PathBuf>,
+    pub spec_couple: bool,
+    pub spec_verify_width: usize,
+    pub spec_sampled_width: usize,
+}
+
+const COMMIT_TAG: u32 = 0x8000_0000;
+
+fn next_random_seed() -> u64 {
+    static TICK: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let tick = TICK.fetch_add(1, Ordering::Relaxed);
+    let mut x = nanos ^ tick.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
 }
 
 const CMD_STOP: u8 = 0;
@@ -196,6 +212,10 @@ struct RequestState {
     slot: usize,
     prompt: Vec<u32>,
     params: SamplingParams,
+    /// Per-request seed for schedule-invariant `SeededNoise` (explicit `params.seed` if set,
+    /// else a fresh random u64 per request so unseeded requests stay independent while enabling
+    /// lossless coupled speculative drafting).
+    sample_seed: u64,
     events: tokio::sync::mpsc::Sender<StepEvent>,
     max_tokens: usize,
     prefilled: usize,
@@ -209,6 +229,10 @@ struct RequestState {
     decode_started: Option<std::time::Instant>,
     spec_steps: usize,
     spec_tokens: usize,
+    prof_propose_us: u64,
+    prof_verify_us: u64,
+    prof_sample_us: u64,
+    prof_commit_us: u64,
 }
 
 impl RequestState {
@@ -216,11 +240,13 @@ impl RequestState {
         let prompt = job.request.prompt_token_ids;
         let room = max_ctx.saturating_sub(prompt.len());
         let max_tokens = job.request.params.max_tokens.unwrap_or(room).min(room);
+        let sample_seed = job.request.params.seed.unwrap_or_else(next_random_seed);
         Self {
             id: job.id,
             slot,
             prompt,
             params: job.request.params,
+            sample_seed,
             events: job.events,
             max_tokens,
             prefilled: 0,
@@ -234,16 +260,28 @@ impl RequestState {
             decode_started: None,
             spec_steps: 0,
             spec_tokens: 0,
+            prof_propose_us: 0,
+            prof_verify_us: 0,
+            prof_sample_us: 0,
+            prof_commit_us: 0,
         }
     }
 }
 
-fn encode_cmd(cmd: u8, slot: usize, pos: usize, flag: u8, tokens: &[u32]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(14 + tokens.len() * 4);
+fn encode_cmd(
+    cmd: u8,
+    slot: usize,
+    pos: usize,
+    flag: u8,
+    temp: f32,
+    tokens: &[u32],
+) -> Vec<u8> {
+    let mut b = Vec::with_capacity(18 + tokens.len() * 4);
     b.push(cmd);
     b.push(flag);
     b.extend_from_slice(&(slot as u32).to_le_bytes());
     b.extend_from_slice(&(pos as u32).to_le_bytes());
+    b.extend_from_slice(&temp.to_le_bytes());
     b.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
     for &t in tokens {
         b.extend_from_slice(&t.to_le_bytes());
@@ -251,37 +289,36 @@ fn encode_cmd(cmd: u8, slot: usize, pos: usize, flag: u8, tokens: &[u32]) -> Vec
     b
 }
 
-fn decode_cmd(frame: &[u8]) -> anyhow::Result<(u8, u8, usize, usize, Vec<u32>)> {
-    ensure!(frame.len() >= 14, "short cmd frame");
+fn decode_cmd(frame: &[u8]) -> anyhow::Result<(u8, u8, usize, usize, f32, Vec<u32>)> {
+    ensure!(frame.len() >= 18, "short cmd frame");
     let cmd = frame[0];
     let flag = frame[1];
     let slot = u32::from_le_bytes(frame[2..6].try_into()?) as usize;
     let pos = u32::from_le_bytes(frame[6..10].try_into()?) as usize;
-    let len = u32::from_le_bytes(frame[10..14].try_into()?) as usize;
-    ensure!(frame.len() == 14 + len * 4, "truncated cmd tokens");
+    let temp = f32::from_le_bytes(frame[10..14].try_into()?);
+    let len = u32::from_le_bytes(frame[14..18].try_into()?) as usize;
+    ensure!(frame.len() == 18 + len * 4, "truncated cmd tokens");
     let mut toks = Vec::with_capacity(len);
-    for c in frame[14..].chunks_exact(4) {
+    for c in frame[18..].chunks_exact(4) {
         toks.push(u32::from_le_bytes(c.try_into()?));
     }
-    Ok((cmd, flag, slot, pos, toks))
+    Ok((cmd, flag, slot, pos, temp, toks))
 }
 
 fn sample_logits(
     vocab_size: usize,
     mut logits: Vec<f32>,
     params: &SamplingParams,
+    sample_seed: u64,
     prompt: &[u32],
     output: &[u32],
     step_offset: u64,
 ) -> anyhow::Result<(u32, Option<SampledLogprobs>)> {
     let row = RowParams::resolve(params, vocab_size);
     let penalty = PenaltyContext { prompt, output };
-    let mut noise: Box<dyn NoiseSource> = match params.seed {
-        Some(seed) => Box::new(SeededNoise::new(seed, step_offset, 0)),
-        None => Box::new(EntropyNoise::new()),
-    };
+    let mut noise = SeededNoise::new(sample_seed, step_offset, 0);
     let sampled = Sampler::new()
-        .sample_dense(&mut logits, &row, &penalty, noise.as_mut())
+        .sample_dense(&mut logits, &row, &penalty, &mut noise)
         .map_err(|e| anyhow::anyhow!(e))?;
     Ok((sampled.token_id, sampled.logprobs))
 }
@@ -300,25 +337,28 @@ fn can_use_seam(params: &SamplingParams) -> bool {
         && (params.repetition_penalty - 1.0).abs() < 1e-6
 }
 
+/// Sample `rows` rows via GPU top-64 seam extraction on both ranks.
+/// When `drafts` is non-empty (speculative verify), stops early on the first draft mismatch so
+/// rejected tail rows never incur fallback logit downloads, and leaves the closing `seam_fb`
+/// message for the caller to send `COMMIT_TAG | committed` (saving one full TCP RTT).
 fn sample_rows_seam(
     hip: &HipThread,
     stream: &Stream,
     ctx: &LaunchCtx<'_>,
     launcher: &mut Launcher,
     peer: &mut RankPeer,
-    rt: &Qwen4Runtime,
+    rt: &mut Qwen4Runtime,
     rows: usize,
     vocab_size: usize,
     params: &SamplingParams,
+    sample_seed: u64,
     prompt: &[u32],
     base_generated: &[u32],
     drafts: &[u32],
+    send_done: bool,
 ) -> anyhow::Result<(Vec<u32>, Vec<Option<SampledLogprobs>>)> {
     let row_params = RowParams::resolve(params, vocab_size);
     let temp = row_params.temperature;
-    let _ = peer
-        .exchange()
-        .xchg_bytes("qwen4.serve.seam_temp", &temp.to_le_bytes())?;
     let empty_pens = vec![Vec::new(); rows];
     let device_rows =
         rt.sample_seam_rows(hip, stream, ctx, launcher, peer, rows, temp, &empty_pens)?;
@@ -330,56 +370,69 @@ fn sample_rows_seam(
             prompt,
             output: &hist,
         };
-        let mut noise: Box<dyn NoiseSource> = match params.seed {
-            Some(seed) => Box::new(SeededNoise::new(seed, hist.len() as u64, 0)),
-            None => Box::new(EntropyNoise::new()),
-        };
-        let (t, lp) = match Sampler::new().sample(drow, &row_params, &penalty, noise.as_mut()) {
+        let mut noise = SeededNoise::new(sample_seed, hist.len() as u64, 0);
+        let (t, lp) = match Sampler::new().sample(drow, &row_params, &penalty, &mut noise) {
             Ok(s) => (s.token_id, s.logprobs),
             Err(_) => {
                 let _ = peer
                     .exchange()
                     .xchg_bytes("qwen4.serve.seam_fb", &(r as u32).to_le_bytes())?;
                 let logits = rt.download_logits_row(hip, stream, peer, r)?;
-                sample_logits(vocab_size, logits, params, prompt, &hist, hist.len() as u64)?
+                sample_logits(
+                    vocab_size,
+                    logits,
+                    params,
+                    sample_seed,
+                    prompt,
+                    &hist,
+                    hist.len() as u64,
+                )?
             }
         };
         toks.push(t);
         lps.push(lp);
         if r < drafts.len() {
+            if t != drafts[r] {
+                break;
+            }
             hist.push(drafts[r]);
         }
     }
-    let _ = peer
-        .exchange()
-        .xchg_bytes("qwen4.serve.seam_fb", &u32::MAX.to_le_bytes())?;
+    if send_done {
+        let _ = peer
+            .exchange()
+            .xchg_bytes("qwen4.serve.seam_fb", &u32::MAX.to_le_bytes())?;
+    }
     Ok((toks, lps))
 }
 
+/// Follower counterpart of `sample_rows_seam`. Returns `Some(committed)` when the closing
+/// `seam_fb` frame carries `COMMIT_TAG | committed` (speculative verify), or `None` on
+/// `u32::MAX` (prefill / single-row decode).
 fn follower_seam_rows(
     hip: &HipThread,
     stream: &Stream,
     ctx: &LaunchCtx<'_>,
     launcher: &mut Launcher,
     peer: &mut RankPeer,
-    rt: &Qwen4Runtime,
+    rt: &mut Qwen4Runtime,
     rows: usize,
-) -> anyhow::Result<()> {
-    let tf = peer.exchange().xchg_bytes("qwen4.serve.seam_temp", &[])?;
-    ensure!(tf.len() == 4, "short seam_temp frame");
-    let temp = f32::from_le_bytes(tf[0..4].try_into()?);
+    temp: f32,
+) -> anyhow::Result<Option<usize>> {
     let empty_pens = vec![Vec::new(); rows];
     let _ = rt.sample_seam_rows(hip, stream, ctx, launcher, peer, rows, temp, &empty_pens)?;
     loop {
         let fb = peer.exchange().xchg_bytes("qwen4.serve.seam_fb", &[])?;
         ensure!(fb.len() == 4, "short seam_fb frame");
-        let row = u32::from_le_bytes(fb[0..4].try_into()?);
-        if row == u32::MAX {
-            break;
+        let code = u32::from_le_bytes(fb[0..4].try_into()?);
+        if code == u32::MAX {
+            return Ok(None);
         }
-        let _ = rt.download_logits_row(hip, stream, peer, row as usize)?;
+        if (code & COMMIT_TAG) != 0 {
+            return Ok(Some((code & !COMMIT_TAG) as usize));
+        }
+        let _ = rt.download_logits_row(hip, stream, peer, code as usize)?;
     }
-    Ok(())
 }
 
 fn spawn_http(
@@ -430,7 +483,7 @@ fn follower_loop(
         if frame.is_empty() {
             return Ok(());
         }
-        let (cmd, flag, slot, pos, toks) = decode_cmd(&frame)?;
+        let (cmd, flag, slot, pos, temp, toks) = decode_cmd(&frame)?;
         match cmd {
             CMD_STOP => return Ok(()),
             CMD_RESET => rt.reset_slot(hip, stream, slot)?,
@@ -452,7 +505,8 @@ fn follower_loop(
                     if fast_greedy {
                         let _ = rt.pick_greedy_rows(hip, stream, peer, 1)?;
                     } else if use_seam {
-                        follower_seam_rows(hip, stream, ctx, launcher, peer, rt, 1)?;
+                        let _ =
+                            follower_seam_rows(hip, stream, ctx, launcher, peer, rt, 1, temp)?;
                     } else {
                         let _ = rt.download_logits_row(hip, stream, peer, 0)?;
                     }
@@ -468,7 +522,7 @@ fn follower_loop(
                 if fast_greedy {
                     let _ = rt.pick_greedy_rows(hip, stream, peer, 1)?;
                 } else if use_seam {
-                    follower_seam_rows(hip, stream, ctx, launcher, peer, rt, 1)?;
+                    let _ = follower_seam_rows(hip, stream, ctx, launcher, peer, rt, 1, temp)?;
                 } else {
                     let _ = rt.download_logits_row(hip, stream, peer, 0)?;
                 }
@@ -476,28 +530,41 @@ fn follower_loop(
             CMD_SPEC_STEP => {
                 let fast_greedy = (flag & 2) != 0;
                 let use_seam = (flag & 4) != 0;
+                let verify_w = ((flag >> 3) & 0x0f) as usize;
+                let verify_w = if (2..=DFLASH_BLOCK).contains(&verify_w) {
+                    verify_w
+                } else {
+                    DFLASH_BLOCK
+                };
                 let anchor = toks[0];
-                let drafts =
-                    rt.propose_dflash2(hip, stream, ctx, launcher, peer, slot, pos, anchor)?;
-                let mut verify_in = Vec::with_capacity(DFLASH_BLOCK);
+                let (drafts, ple_bytes) = rt.propose_dflash2_with_ple(
+                    hip, stream, ctx, launcher, peer, slot, pos, anchor, verify_w, None,
+                )?;
+                let mut verify_in = Vec::with_capacity(verify_w);
                 verify_in.push(anchor);
                 verify_in.extend_from_slice(&drafts);
-                rt.forward_step(
-                    hip, stream, ctx, launcher, peer, slot, &verify_in, pos, true, false, true,
+                rt.forward_step_with_ple(
+                    hip, stream, ctx, launcher, slot, &verify_in, &ple_bytes, pos, true, true,
                     None,
                 )?;
-                if fast_greedy {
-                    let _ = rt.pick_greedy_rows(hip, stream, peer, DFLASH_BLOCK)?;
+                let committed = if fast_greedy {
+                    let _ = rt.pick_greedy_rows(hip, stream, peer, verify_w)?;
+                    let commit_frame = peer.exchange().xchg_bytes("qwen4.serve.commit", &[])?;
+                    ensure!(commit_frame.len() == 4);
+                    u32::from_le_bytes(commit_frame[0..4].try_into()?) as usize
                 } else if use_seam {
-                    follower_seam_rows(hip, stream, ctx, launcher, peer, rt, DFLASH_BLOCK)?;
+                    follower_seam_rows(
+                        hip, stream, ctx, launcher, peer, rt, verify_w, temp,
+                    )?
+                    .context("missing commit code in seam_fb")?
                 } else {
-                    for r in 0..DFLASH_BLOCK {
+                    for r in 0..verify_w {
                         let _ = rt.download_logits_row(hip, stream, peer, r)?;
                     }
-                }
-                let commit_frame = peer.exchange().xchg_bytes("qwen4.serve.commit", &[])?;
-                ensure!(commit_frame.len() == 4);
-                let committed = u32::from_le_bytes(commit_frame[0..4].try_into()?) as usize;
+                    let commit_frame = peer.exchange().xchg_bytes("qwen4.serve.commit", &[])?;
+                    ensure!(commit_frame.len() == 4);
+                    u32::from_le_bytes(commit_frame[0..4].try_into()?) as usize
+                };
                 rt.commit_verify(hip, stream, ctx, launcher, slot, pos, &verify_in, committed)?;
             }
             other => anyhow::bail!("qwen4 follower: unknown cmd {other}"),
@@ -585,6 +652,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
     let mut closed = false;
     let prefix_enabled = args.exec.prefix_cache_mib > 0;
     let vocab_size = rt.config.vocab_size as usize;
+    let profile_steps = std::env::var("SABER_QWEN4_PROFILE").as_deref() == Ok("1");
 
     let is_stop = |tok: u32, params: &SamplingParams| -> bool {
         (!params.ignore_eos && eos_token_ids.contains(&tok)) || params.stop_token_ids.contains(&tok)
@@ -604,16 +672,17 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
             let prefilled = if prefix_enabled {
                 let _ = peer.exchange().xchg_bytes(
                     "qwen4.serve.cmd",
-                    &encode_cmd(CMD_RESTORE, slot, 0, 0, &job.request.prompt_token_ids),
+                    &encode_cmd(CMD_RESTORE, slot, 0, 0, 0.0, &job.request.prompt_token_ids),
                 )?;
                 rt.restore_prefix(hip, &stream, slot, &job.request.prompt_token_ids)?
             } else {
                 0
             };
             if prefilled == 0 {
-                let _ = peer
-                    .exchange()
-                    .xchg_bytes("qwen4.serve.cmd", &encode_cmd(CMD_RESET, slot, 0, 0, &[]))?;
+                let _ = peer.exchange().xchg_bytes(
+                    "qwen4.serve.cmd",
+                    &encode_cmd(CMD_RESET, slot, 0, 0, 0.0, &[]),
+                )?;
                 rt.reset_slot(hip, &stream, slot)?;
             }
             let id = job.id;
@@ -670,10 +739,15 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                     let greedy = is_fast_greedy(&st.params);
                     let seam = !greedy && can_use_seam(&st.params);
                     let flag = u8::from(is_last) | (u8::from(greedy) << 1) | (u8::from(seam) << 2);
+                    let temp = if is_last && seam {
+                        RowParams::resolve(&st.params, vocab_size).temperature
+                    } else {
+                        0.0
+                    };
                     let slice = &st.prompt[start..end];
                     let _ = peer.exchange().xchg_bytes(
                         "qwen4.serve.cmd",
-                        &encode_cmd(CMD_PREFILL, st.slot, start, flag, slice),
+                        &encode_cmd(CMD_PREFILL, st.slot, start, flag, temp, slice),
                     )?;
                     rt.forward_step(
                         hip,
@@ -694,7 +768,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                         if end == cut && !is_last {
                             let _ = peer.exchange().xchg_bytes(
                                 "qwen4.serve.cmd",
-                                &encode_cmd(CMD_CAPTURE, st.slot, 0, 0, &st.prompt[..cut]),
+                                &encode_cmd(CMD_CAPTURE, st.slot, 0, 0, 0.0, &st.prompt[..cut]),
                             )?;
                             rt.capture_prefix(hip, &stream, st.slot, &st.prompt[..cut])?;
                             st.next_cut += 1;
@@ -712,13 +786,15 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                                 &ctx,
                                 &mut launcher,
                                 &mut peer,
-                                &rt,
+                                &mut rt,
                                 1,
                                 vocab_size,
                                 &st.params,
+                                st.sample_seed,
                                 &st.prompt,
                                 &st.generated,
                                 &[],
+                                true,
                             )?;
                             (toks[0], lps[0].clone())
                         } else {
@@ -727,6 +803,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                                 vocab_size,
                                 logits,
                                 &st.params,
+                                st.sample_seed,
                                 &st.prompt,
                                 &st.generated,
                                 0,
@@ -764,17 +841,55 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                     let greedy = is_fast_greedy(&st.params);
                     let seam = !greedy && can_use_seam(&st.params);
                     let remaining = st.max_tokens.saturating_sub(st.generated.len());
-                    let use_spec = rt.dflash2.is_some()
-                        && remaining >= 2
-                        && cur_pos + DFLASH_BLOCK <= args.exec.max_ctx;
+                    let verify_w = {
+                        let env_w = std::env::var("SABER_QWEN4_VERIFY_WIDTH")
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .filter(|&w| (2..=DFLASH_BLOCK).contains(&w));
+                        let configured = if greedy {
+                            args.spec_verify_width
+                        } else {
+                            args.spec_sampled_width
+                        };
+                        let base_w = env_w.unwrap_or(configured).clamp(2, DFLASH_BLOCK);
+                        base_w.min(args.exec.max_ctx.saturating_sub(cur_pos))
+                    };
+                    let use_spec = rt.dflash2.is_some() && remaining >= 2 && verify_w >= 2;
 
                     if use_spec {
-                        let flag = (u8::from(greedy) << 1) | (u8::from(seam) << 2);
+                        let t_s0 = if profile_steps {
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        };
+                        let row_params = RowParams::resolve(&st.params, vocab_size);
+                        let flag = (u8::from(greedy) << 1)
+                            | (u8::from(seam) << 2)
+                            | ((verify_w as u8) << 3);
                         let _ = peer.exchange().xchg_bytes(
                             "qwen4.serve.cmd",
-                            &encode_cmd(CMD_SPEC_STEP, st.slot, cur_pos, flag, &[cur_tok]),
+                            &encode_cmd(
+                                CMD_SPEC_STEP,
+                                st.slot,
+                                cur_pos,
+                                flag,
+                                row_params.temperature,
+                                &[cur_tok],
+                            ),
                         )?;
-                        let drafts = rt.propose_dflash2(
+                        let couple = if args.spec_couple && !row_params.is_greedy() {
+                            Some(CoupleParams {
+                                seed: st.sample_seed,
+                                base_out_pos: st.generated.len() as u64,
+                                temperature: row_params.temperature,
+                                top_k: row_params.top_k,
+                                top_p: row_params.top_p,
+                                min_p: row_params.min_p,
+                            })
+                        } else {
+                            None
+                        };
+                        let (drafts, ple_bytes) = rt.propose_dflash2_with_ple(
                             hip,
                             &stream,
                             &ctx,
@@ -783,28 +898,40 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                             st.slot,
                             cur_pos,
                             cur_tok,
+                            verify_w,
+                            couple,
                         )?;
-                        let mut verify_in = Vec::with_capacity(DFLASH_BLOCK);
+                        let t_s1 = t_s0.map(|t0| {
+                            st.prof_propose_us += t0.elapsed().as_micros() as u64;
+                            std::time::Instant::now()
+                        });
+                        let mut verify_in = Vec::with_capacity(verify_w);
                         verify_in.push(cur_tok);
                         verify_in.extend_from_slice(&drafts);
-                        rt.forward_step(
+                        rt.forward_step_with_ple(
                             hip,
                             &stream,
                             &ctx,
                             &mut launcher,
-                            &mut peer,
                             st.slot,
                             &verify_in,
+                            &ple_bytes,
                             cur_pos,
                             true,
-                            false,
                             true,
                             None,
                         )?;
+                        let t_s2 = if let Some(t1) = t_s1 {
+                            hip.sync_stream(&stream)?;
+                            st.prof_verify_us += t1.elapsed().as_micros() as u64;
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        };
                         let (target_toks, target_lps) = if greedy {
                             let toks =
-                                rt.pick_greedy_rows(hip, &stream, &mut peer, DFLASH_BLOCK)?;
-                            (toks, vec![None; DFLASH_BLOCK])
+                                rt.pick_greedy_rows(hip, &stream, &mut peer, verify_w)?;
+                            (toks, vec![None; verify_w])
                         } else if seam {
                             sample_rows_seam(
                                 hip,
@@ -812,24 +939,27 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                                 &ctx,
                                 &mut launcher,
                                 &mut peer,
-                                &rt,
-                                DFLASH_BLOCK,
+                                &mut rt,
+                                verify_w,
                                 vocab_size,
                                 &st.params,
+                                st.sample_seed,
                                 &st.prompt,
                                 &st.generated,
                                 &drafts,
+                                false,
                             )?
                         } else {
-                            let mut toks = Vec::with_capacity(DFLASH_BLOCK);
-                            let mut lps = Vec::with_capacity(DFLASH_BLOCK);
+                            let mut toks = Vec::with_capacity(verify_w);
+                            let mut lps = Vec::with_capacity(verify_w);
                             let mut hist = st.generated.clone();
-                            for r in 0..DFLASH_BLOCK {
+                            for r in 0..verify_w {
                                 let logits = rt.download_logits_row(hip, &stream, &mut peer, r)?;
                                 let (t, lp) = sample_logits(
                                     vocab_size,
                                     logits,
                                     &st.params,
+                                    st.sample_seed,
                                     &st.prompt,
                                     &hist,
                                     hist.len() as u64,
@@ -842,13 +972,33 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                             }
                             (toks, lps)
                         };
-                        let acc_drafts = accepted_draft_count(&target_toks, &drafts);
+                        let acc_drafts = if seam {
+                            target_toks
+                                .iter()
+                                .zip(&drafts)
+                                .take_while(|(t, d)| t == d)
+                                .count()
+                        } else {
+                            accepted_draft_count(&target_toks, &drafts)
+                        };
                         let committed = acc_drafts + 1;
                         st.spec_steps += 1;
                         st.spec_tokens += committed;
-                        let _ = peer
-                            .exchange()
-                            .xchg_bytes("qwen4.serve.commit", &(committed as u32).to_le_bytes())?;
+                        if seam {
+                            let code = COMMIT_TAG | (committed as u32);
+                            let _ = peer
+                                .exchange()
+                                .xchg_bytes("qwen4.serve.seam_fb", &code.to_le_bytes())?;
+                        } else {
+                            let _ = peer.exchange().xchg_bytes(
+                                "qwen4.serve.commit",
+                                &(committed as u32).to_le_bytes(),
+                            )?;
+                        }
+                        let t_s3 = t_s2.map(|t2| {
+                            st.prof_sample_us += t2.elapsed().as_micros() as u64;
+                            std::time::Instant::now()
+                        });
                         rt.commit_verify(
                             hip,
                             &stream,
@@ -859,6 +1009,10 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                             &verify_in,
                             committed,
                         )?;
+                        if let Some(t3) = t_s3 {
+                            hip.sync_stream(&stream)?;
+                            st.prof_commit_us += t3.elapsed().as_micros() as u64;
+                        }
 
                         let mut req_done = false;
                         for step_i in 0..committed {
@@ -895,9 +1049,14 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                         req_done
                     } else {
                         let flag = (u8::from(greedy) << 1) | (u8::from(seam) << 2);
+                        let temp = if seam {
+                            RowParams::resolve(&st.params, vocab_size).temperature
+                        } else {
+                            0.0
+                        };
                         let _ = peer.exchange().xchg_bytes(
                             "qwen4.serve.cmd",
-                            &encode_cmd(CMD_DECODE_STEP, st.slot, cur_pos, flag, &[cur_tok]),
+                            &encode_cmd(CMD_DECODE_STEP, st.slot, cur_pos, flag, temp, &[cur_tok]),
                         )?;
                         rt.forward_step(
                             hip,
@@ -923,13 +1082,15 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                                 &ctx,
                                 &mut launcher,
                                 &mut peer,
-                                &rt,
+                                &mut rt,
                                 1,
                                 vocab_size,
                                 &st.params,
+                                st.sample_seed,
                                 &st.prompt,
                                 &st.generated,
                                 &[],
+                                true,
                             )?;
                             (toks[0], lps[0].clone())
                         } else {
@@ -938,6 +1099,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                                 vocab_size,
                                 logits,
                                 &st.params,
+                                st.sample_seed,
                                 &st.prompt,
                                 &st.generated,
                                 st.generated.len() as u64,
@@ -991,6 +1153,18 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                     st.spec_steps,
                     al,
                 );
+                if profile_steps && st.spec_steps > 0 {
+                    let n = st.spec_steps as f64 * 1000.0;
+                    println!(
+                        "qwen4-profile req={}: propose={:.2}ms verify={:.2}ms sample={:.2}ms commit={:.2}ms (sum={:.2}ms/step)",
+                        st.id.0,
+                        st.prof_propose_us as f64 / n,
+                        st.prof_verify_us as f64 / n,
+                        st.prof_sample_us as f64 / n,
+                        st.prof_commit_us as f64 / n,
+                        (st.prof_propose_us + st.prof_verify_us + st.prof_sample_us + st.prof_commit_us) as f64 / n,
+                    );
+                }
                 free_slots.push(st.slot);
                 aborted
                     .lock()
@@ -1003,8 +1177,27 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
 
     let _ = peer
         .exchange()
-        .xchg_bytes("qwen4.serve.cmd", &encode_cmd(CMD_STOP, 0, 0, 0, &[]));
+        .xchg_bytes("qwen4.serve.cmd", &encode_cmd(CMD_STOP, 0, 0, 0, 0.0, &[]));
     http.join()
         .map_err(|_| anyhow::anyhow!("HTTP thread panicked"))??;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_decode_cmd_roundtrips_temp_flag_and_tokens() {
+        let flag = (1u8 << 2) | (5u8 << 3);
+        let frame = encode_cmd(CMD_SPEC_STEP, 1, 8192, flag, 0.95, &[42, 100, 999]);
+        let (cmd, got_flag, slot, pos, temp, toks) = decode_cmd(&frame).expect("decode_cmd");
+        assert_eq!(cmd, CMD_SPEC_STEP);
+        assert_eq!(got_flag, flag);
+        assert_eq!((got_flag >> 3) & 0x0f, 5);
+        assert_eq!(slot, 1);
+        assert_eq!(pos, 8192);
+        assert!((temp - 0.95).abs() < 1e-6);
+        assert_eq!(toks, vec![42, 100, 999]);
+    }
 }

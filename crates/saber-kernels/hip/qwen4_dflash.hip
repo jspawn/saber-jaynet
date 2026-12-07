@@ -252,6 +252,163 @@ extern "C" __global__ __launch_bounds__(32) void q4_dflash_attn_h128_gqa8_causal
   *(uint2 *)(out + ((long)qr * nq + qh) * 128 + 4 * lane) = ov.u2;
 }
 
+// Fast 8-wave split-K causal sliding-window GQA8 attention for DFlash2 (block 256 = 8 waves/WG,
+// grid (q_len, nq) = 128 WGs = 1,024 waves across 64 CUs). Uses hardware `v_exp_f32` (`exp2f`
+// with log2(e) folded into Q), power-of-2 ring masking, lazy rescale (skipping `acc * alpha`
+// whenever `dot <= m_max`), and 8-wave LDS reduction.
+extern "C" __global__ __launch_bounds__(256) void q4_dflash_attn_h128_gqa8_causal_w8(
+    const __bf16 *__restrict__ q, const __bf16 *__restrict__ k_ring,
+    const __bf16 *__restrict__ v_ring, const __bf16 *__restrict__ k_blk,
+    const __bf16 *__restrict__ v_blk, __bf16 *__restrict__ out, const long *__restrict__ pos_ptr,
+    int q_len, int nq, int nkv, int window) {
+  const int qr = blockIdx.x, qh = blockIdx.y;
+  if (qr >= q_len || qh >= nq) return;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const long ctx_len = pos_ptr[0];
+  const int kvh = qh / (nq / nkv);
+  // 1 / sqrt(128) * log2(e)
+  const float scale_l2 = 0.08838834764831845f * 1.4426950408889634f;
+  Q4D4 qv;
+  qv.u2 = *(const uint2 *)(q + ((long)qr * nq + qh) * 128 + 4 * lane);
+  float qf[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) qf[j] = (float)qv.h[j] * scale_l2;
+
+  const long q_pos = ctx_len + qr;
+  const long win_start = q_pos + 1 > (long)window ? q_pos + 1 - (long)window : 0;
+  const long win_mask = ((window & (window - 1)) == 0) ? (long)(window - 1) : -1L;
+
+  float m_max = -1e30f;
+  float l_sum = 0.f;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+
+  // Context keys: wave-strided by 8 across [win_start .. ctx_len), unrolled x2 for load overlap.
+  long kp = win_start + wave;
+  const long kvh_off = (long)kvh * 128 + 4 * lane;
+  const long slot_stride = (long)nkv * 128;
+  for (; kp + 8 < ctx_len; kp += 16) {
+    const long s0 = win_mask >= 0 ? (kp & win_mask) : (kp % (long)window);
+    const long s1 = win_mask >= 0 ? ((kp + 8) & win_mask) : ((kp + 8) % (long)window);
+    Q4D4 k0, v0, k1, v1;
+    k0.u2 = *(const uint2 *)(k_ring + s0 * slot_stride + kvh_off);
+    v0.u2 = *(const uint2 *)(v_ring + s0 * slot_stride + kvh_off);
+    k1.u2 = *(const uint2 *)(k_ring + s1 * slot_stride + kvh_off);
+    v1.u2 = *(const uint2 *)(v_ring + s1 * slot_stride + kvh_off);
+
+    float d0 = 0.f, d1 = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      d0 = d0 + qf[j] * (float)k0.h[j];
+      d1 = d1 + qf[j] * (float)k1.h[j];
+    }
+    for (int o = 16; o; o >>= 1) {
+      d0 = d0 + __shfl_xor(d0, o, 32);
+      d1 = d1 + __shfl_xor(d1, o, 32);
+    }
+    const float pair_m = fmaxf(d0, d1);
+    if (pair_m > m_max) {
+      const float alpha = __builtin_amdgcn_exp2f(m_max - pair_m);
+      const float p0 = __builtin_amdgcn_exp2f(d0 - pair_m);
+      const float p1 = __builtin_amdgcn_exp2f(d1 - pair_m);
+      l_sum = l_sum * alpha + (p0 + p1);
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        acc[j] = acc[j] * alpha + p0 * (float)v0.h[j] + p1 * (float)v1.h[j];
+      m_max = pair_m;
+    } else {
+      const float p0 = __builtin_amdgcn_exp2f(d0 - m_max);
+      const float p1 = __builtin_amdgcn_exp2f(d1 - m_max);
+      l_sum = l_sum + (p0 + p1);
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+        acc[j] = acc[j] + p0 * (float)v0.h[j] + p1 * (float)v1.h[j];
+    }
+  }
+  if (kp < ctx_len) {
+    const long s0 = win_mask >= 0 ? (kp & win_mask) : (kp % (long)window);
+    Q4D4 kv, vv;
+    kv.u2 = *(const uint2 *)(k_ring + s0 * slot_stride + kvh_off);
+    vv.u2 = *(const uint2 *)(v_ring + s0 * slot_stride + kvh_off);
+    float dot = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) dot = dot + qf[j] * (float)kv.h[j];
+    for (int o = 16; o; o >>= 1) dot = dot + __shfl_xor(dot, o, 32);
+    if (dot > m_max) {
+      const float alpha = __builtin_amdgcn_exp2f(m_max - dot);
+      l_sum = l_sum * alpha + 1.f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) acc[j] = acc[j] * alpha + (float)vv.h[j];
+      m_max = dot;
+    } else {
+      const float p = __builtin_amdgcn_exp2f(dot - m_max);
+      l_sum = l_sum + p;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) acc[j] = acc[j] + p * (float)vv.h[j];
+    }
+  }
+
+  // Causal block keys [0 ..= qr]: wave 0 handles all <= 8 block keys.
+  if (wave == 0) {
+    for (int br = 0; br <= qr; ++br) {
+      Q4D4 kv, vv;
+      kv.u2 = *(const uint2 *)(k_blk + (long)br * slot_stride + kvh_off);
+      vv.u2 = *(const uint2 *)(v_blk + (long)br * slot_stride + kvh_off);
+      float dot = 0.f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) dot = dot + qf[j] * (float)kv.h[j];
+      for (int o = 16; o; o >>= 1) dot = dot + __shfl_xor(dot, o, 32);
+      if (dot > m_max) {
+        const float alpha = __builtin_amdgcn_exp2f(m_max - dot);
+        l_sum = l_sum * alpha + 1.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[j] = acc[j] * alpha + (float)vv.h[j];
+        m_max = dot;
+      } else {
+        const float p = __builtin_amdgcn_exp2f(dot - m_max);
+        l_sum = l_sum + p;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[j] = acc[j] + p * (float)vv.h[j];
+      }
+    }
+  }
+
+  __shared__ float sm_m[8];
+  __shared__ float sm_l[8];
+  __shared__ float sm_acc[8][128];
+  if (lane == 0) {
+    sm_m[wave] = m_max;
+    sm_l[wave] = l_sum;
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) sm_acc[wave][4 * lane + j] = acc[j];
+  __syncthreads();
+
+  if (wave == 0) {
+    float gmax = sm_m[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) gmax = fmaxf(gmax, sm_m[w]);
+    float gl = 0.f;
+    float oacc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const float lw = sm_l[w];
+      if (lw > 0.f) {
+        const float s = __builtin_amdgcn_exp2f(sm_m[w] - gmax);
+        gl = gl + lw * s;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) oacc[j] = oacc[j] + sm_acc[w][4 * lane + j] * s;
+      }
+    }
+    const float inv_l = 1.f / gl;
+    Q4D4 ov;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) ov.h[j] = (__bf16)(oacc[j] * inv_l);
+    *(uint2 *)(out + ((long)qr * nq + qh) * 128 + 4 * lane) = ov.u2;
+  }
+}
+
 // SwiGLU over merged [rows, 2 * inter] bf16 -> [rows, inter] bf16.
 // grid (ceil(rows * inter / 256)), block 256.
 extern "C" __global__ __launch_bounds__(256) void q4_dflash_swiglu_bf16(

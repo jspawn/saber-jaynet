@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "qwen4_dflash"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/qwen4_dflash.hip"
-source_sha256 = "b4430afeb596bb8727ce7f99d8654fe10811b34dc318d72c0b084af76876b606"
+source_sha256 = "23aeb5c2f2dce722d634f3c36d81bacd825a7bd539afe1d05c516cf7b5350e6e"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "50c5f105a623522187fdd3f94306c7015f3768509453336927f64083f19eca19"
+build_hash = "27d0493ef953da029c417490416103f191f12805ed549f3677664413a086d8b4"
 hsaco = "qwen4_dflash.hsaco"
-hsaco_sha256 = "3ccf5337ada44d3945fbda6cc77cf6010f275b01200012c883380d55241f3e0c"
+hsaco_sha256 = "626c5f3486983dca509e9f67e40d96ab307eb565b8f6e4574fb3c6a7f446ffd3"
 
 [[kernel]]
 name = "q4_dflash_act_quant_bf16"
@@ -15,8 +15,8 @@ kernarg_segment_size = 28
 kernarg_segment_align = 8
 group_segment_fixed_size = 32
 private_segment_fixed_size = 0
-vgpr_count = 13
-sgpr_count = 18
+vgpr_count = 12
+sgpr_count = 16
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -52,7 +52,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 32
 private_segment_fixed_size = 0
 vgpr_count = 29
-sgpr_count = 23
+sgpr_count = 28
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -111,10 +111,88 @@ kernarg_segment_size = 72
 kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
-vgpr_count = 32
+vgpr_count = 33
 sgpr_count = 38
 wavefront_size = 32
 max_flat_workgroup_size = 32
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "k_ring"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "v_ring"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "k_blk"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "v_blk"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "out"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "pos_ptr"
+
+[[kernel.arg]]
+offset = 56
+size = 4
+value_kind = "by_value"
+name = "q_len"
+
+[[kernel.arg]]
+offset = 60
+size = 4
+value_kind = "by_value"
+name = "nq"
+
+[[kernel.arg]]
+offset = 64
+size = 4
+value_kind = "by_value"
+name = "nkv"
+
+[[kernel.arg]]
+offset = 68
+size = 4
+value_kind = "by_value"
+name = "window"
+
+[[kernel]]
+name = "q4_dflash_attn_h128_gqa8_causal_w8"
+symbol = "q4_dflash_attn_h128_gqa8_causal_w8.kd"
+kernarg_segment_size = 72
+kernarg_segment_align = 8
+group_segment_fixed_size = 4160
+private_segment_fixed_size = 0
+vgpr_count = 43
+sgpr_count = 47
+wavefront_size = 32
+max_flat_workgroup_size = 256
 
 [[kernel.arg]]
 offset = 0
@@ -190,7 +268,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
 vgpr_count = 25
-sgpr_count = 36
+sgpr_count = 34
 wavefront_size = 32
 max_flat_workgroup_size = 32
 
@@ -268,7 +346,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
 vgpr_count = 23
-sgpr_count = 30
+sgpr_count = 24
 wavefront_size = 32
 max_flat_workgroup_size = 32
 
@@ -352,7 +430,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 32
 private_segment_fixed_size = 0
 vgpr_count = 29
-sgpr_count = 20
+sgpr_count = 18
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -400,7 +478,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
 vgpr_count = 13
-sgpr_count = 24
+sgpr_count = 25
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
