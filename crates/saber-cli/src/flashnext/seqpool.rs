@@ -16,7 +16,9 @@
 //! SPARE: the pad rows and the swaps use it every step) are carved into whole expert strides; a
 //! stride is lendable while every sequence slot it overlaps is free.
 
+#[cfg(test)]
 use super::plan::{self, LAYERS};
+#[cfg(test)]
 use saber_model::qwen4_exp::LayerKind;
 
 /// The layout of the per-sequence state pools (`--fn-pools-layout`).
@@ -70,12 +72,20 @@ pub struct SeqGeom {
 }
 
 impl SeqGeom {
+    #[cfg(test)]
     #[must_use]
     pub fn new(cb: u64, hb: u64, pool_w: u32) -> SeqGeom {
-        let mut off = vec![[0u64; 3]; LAYERS as usize + 1];
+        Self::new_with_passes(cb, hb, pool_w, 1)
+    }
+
+    /// Looped Flash-Next: [`SeqGeom::new`] extended with `12 * (passes - 1)` extra core GDN layers.
+    #[must_use]
+    pub fn new_with_passes(cb: u64, hb: u64, pool_w: u32, passes: u32) -> SeqGeom {
+        let len = super::looped::pool_len(passes);
+        let mut off = vec![[0u64; 3]; len];
         let mut at = 0u64;
-        for (l, o) in off.iter_mut().enumerate().take(LAYERS as usize) {
-            if plan::kind(l as u32) != LayerKind::Qsa {
+        for (l, o) in off.iter_mut().enumerate() {
+            if !super::looped::pool_is_qsa(l) {
                 *o = [at, at + cb, at + cb + hb];
                 at += cb + hb + u64::from(pool_w) * hb;
             }
@@ -150,18 +160,32 @@ pub fn lendable(spans: &[Span], nseq: u32, stride: u64, free: u32) -> u64 {
 /// The lendable spans of a layout (`nseq` = MAX_SEQS sequence slots: the SPARE is never lent).
 /// `layer`: every GDN layer's snapshot pool from slot 1 and live pool from slot 1 (the conv
 /// pools hold 8 x cb, under one stride: none); `seq`: the regions from region 0.
+#[cfg(test)]
 #[must_use]
 pub fn spans(layout: PoolsLayout, cb: u64, hb: u64, pool_w: u32) -> Vec<Span> {
+    spans_with_passes(layout, cb, hb, pool_w, 1)
+}
+
+/// Looped Flash-Next: [`spans`] with `passes >= 1` (`1` = stock Flash-Next).
+#[must_use]
+pub fn spans_with_passes(
+    layout: PoolsLayout,
+    cb: u64,
+    hb: u64,
+    pool_w: u32,
+    passes: u32,
+) -> Vec<Span> {
+    let len = super::looped::pool_len(passes);
     match layout {
         PoolsLayout::Seq => {
-            let g = SeqGeom::new(cb, hb, pool_w);
+            let g = SeqGeom::new_with_passes(cb, hb, pool_w, passes);
             vec![Span {
                 off: g.lead,
                 seq_bytes: g.s,
             }]
         }
-        PoolsLayout::Layer => (0..LAYERS)
-            .filter(|&l| plan::kind(l) != LayerKind::Qsa)
+        PoolsLayout::Layer => (0..len)
+            .filter(|&l| !super::looped::pool_is_qsa(l))
             .flat_map(|_| {
                 [
                     Span {

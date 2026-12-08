@@ -160,12 +160,14 @@ pub fn admit_slab_bytes(max_ctx: u32) -> u64 {
 }
 
 /// FN68: [`admit_slab_bytes`] at the page dtype `dt` (the same tokens; fp8 = half the bytes).
+#[cfg(test)]
 #[must_use]
 pub fn admit_slab_bytes_dt(max_ctx: u32, dt: KvDtype) -> u64 {
     admit_slab_bytes_tokens(admit_slab_tokens(max_ctx), dt)
 }
 
 /// LR-K: an admission slab of `tokens` a rank at the page dtype `dt` (every QSA layer's blocks).
+#[cfg(test)]
 #[must_use]
 pub fn admit_slab_bytes_tokens(tokens: u64, dt: KvDtype) -> u64 {
     u64::from(QSA_LAYERS) * tokens.div_ceil(u64::from(PAGE_TOKENS)) * page_bytes(dt)
@@ -251,6 +253,7 @@ impl KvGeom {
 
     /// FN68: [`KvGeom::new`] at the page dtype `dt` (the same tokens; `--fn-kv-hot-gib` /
     /// `--fn-kv-ram-gib` stay byte budgets).
+    #[cfg(test)]
     #[must_use]
     pub fn new_dt(
         max_ctx: u32,
@@ -259,13 +262,26 @@ impl KvGeom {
         ram_gib: Option<f64>,
         dt: KvDtype,
     ) -> KvGeom {
+        Self::new_dt_layers(max_ctx, max_chunk, hot_gib, ram_gib, dt, QSA_LAYERS)
+    }
+
+    /// Looped Flash-Next: [`KvGeom::new_dt`] with an explicit total QSA layer count (`13 + 4*(T-1)`).
+    #[must_use]
+    pub fn new_dt_layers(
+        max_ctx: u32,
+        max_chunk: u32,
+        hot_gib: Option<f64>,
+        ram_gib: Option<f64>,
+        dt: KvDtype,
+        qsa_layers: u32,
+    ) -> KvGeom {
         let bb = page_bytes(dt);
         let flat_nb = u64::from(max_ctx.min(WINDOW_MAX).div_ceil(PAGE_TOKENS) + 1);
-        let hot = u64::from(QSA_LAYERS) * 9 * flat_nb * bb;
+        let hot = u64::from(qsa_layers) * 9 * flat_nb * bb;
         let window = ((flat_nb as u32 - 1) * PAGE_TOKENS)
             .saturating_sub(128)
             .max(PAGE_TOKENS);
-        let ram = 8 * u64::from(QSA_LAYERS) * u64::from(max_ctx.div_ceil(PAGE_TOKENS)) * bb;
+        let ram = 8 * u64::from(qsa_layers) * u64::from(max_ctx.div_ceil(PAGE_TOKENS)) * bb;
         let gib = |g: f64| ((g * (1u64 << 30) as f64) as u64 / bb) * bb;
         KvGeom {
             max_ctx,
@@ -280,7 +296,7 @@ impl KvGeom {
             admit: false,
             first_admit: max_ctx,
             dt,
-            layers: QSA_LAYERS,
+            layers: qsa_layers,
             mtp: None,
             lazy: false,
         }
@@ -343,9 +359,7 @@ impl KvGeom {
     #[must_use]
     pub fn token_bytes_all(&self) -> u64 {
         u64::from(self.layers) * self.dt.token_layer_bytes()
-            + self.mtp.map_or(0, |t| {
-                u64::from(QSA_LAYERS - self.layers) * t.dt.token_layer_bytes()
-            })
+            + self.mtp.map_or(0, |t| t.dt.token_layer_bytes())
     }
 
     /// FN68d: `kv.hot` of both tiers (this tier's [`KvGeom::hot_alloc`] + the twin's).
@@ -379,7 +393,14 @@ impl KvGeom {
         let bb = self.bb();
         let gib = |g: f64| ((g * (1u64 << 30) as f64) as u64 / bb) * bb;
         self.admit = true;
-        self.ram_bytes = ram_gib.map_or_else(|| admit_slab_bytes_dt(self.max_ctx, self.dt), gib);
+        self.ram_bytes = ram_gib.map_or_else(
+            || {
+                u64::from(self.layers)
+                    * admit_slab_tokens(self.max_ctx).div_ceil(u64::from(PAGE_TOKENS))
+                    * bb
+            },
+            gib,
+        );
         self.first_admit = first.clamp(PAGE_TOKENS, self.max_ctx);
         self
     }
@@ -389,7 +410,8 @@ impl KvGeom {
     /// call after [`KvGeom::with_admission`], before [`KvGeom::split_mtp`]).
     #[must_use]
     pub fn with_admit_slab_tokens(mut self, tokens: u64) -> KvGeom {
-        self.ram_bytes = admit_slab_bytes_tokens(tokens, self.dt);
+        self.ram_bytes =
+            u64::from(self.layers) * tokens.div_ceil(u64::from(PAGE_TOKENS)) * self.bb();
         self
     }
 
@@ -700,7 +722,8 @@ pub fn step_tables_of(
     rows: &[(u32, u32)],
     per_row: bool,
 ) -> (Vec<u8>, Vec<u8>) {
-    let mut ks = Vec::with_capacity(QSA_LAYERS as usize * rows.len() * 8);
+    let total_layers: usize = tables.iter().map(|t| t.layers() as usize).sum();
+    let mut ks = Vec::with_capacity(total_layers * rows.len() * 8);
     let mut br = Vec::new();
     for t in tables {
         for l in 0..t.layers() {
@@ -806,10 +829,9 @@ impl KvDev {
             "--fn-kv-mtp-dtype: the MTP layer's twin tier runs on the two tiers only (no drive)"
         );
         ensure!(
-            geom.layers + u32::from(geom.mtp.is_some()) == QSA_LAYERS || geom.layers == 1,
-            "the tiers hold {} + {} of the {QSA_LAYERS} QSA layers",
-            geom.layers,
-            u32::from(geom.mtp.is_some())
+            geom.layers >= 1,
+            "the tier must hold at least 1 QSA layer (got {})",
+            geom.layers
         );
         let mtp = match geom.twin() {
             Some(t) => {

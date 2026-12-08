@@ -27,6 +27,7 @@ pub mod kern;
 pub mod kvscale;
 pub mod kvwire;
 pub mod lazyset;
+pub mod looped;
 pub mod model;
 pub mod mtp8;
 pub mod mtpx4;

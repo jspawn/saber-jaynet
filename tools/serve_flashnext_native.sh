@@ -19,6 +19,7 @@ Usage: tools/serve_flashnext_native.sh [--no-build] [--record-routes] [saber eng
   --record-routes  Record served expert routes under SABER_NVME/saber-kv/routes.
 
 Common overrides: SABER_NVME, SABER_SHARED, PACK, FN_TRUNK, FN_KV, FN_EXPERTS,
+FN_LOOP_ADAPTER, FN_LOOP_PASSES, FN_LOOP_CD_OMEGA,
 FN_AGENT_DEFAULTS, FN_PREFIX_TREE_CUTS, CHAT_TEMPLATE, FN_OUT, HIP_DEVICES,
 ROCM_PATH, SABER_BIN, PREBUILT, HOST, PORT, MODEL. HOST defaults to loopback.
 The server uses both GPUs and runs in the foreground (stop with Ctrl-C).
@@ -92,6 +93,16 @@ fi
 
 if [ -n "$CHAT_TEMPLATE" ] && [ -f "$CHAT_TEMPLATE" ] && ! has_flag --fn-chat-template "${ARGS[@]}"; then
   ARGS+=(--fn-chat-template "$CHAT_TEMPLATE")
+fi
+
+if [ -n "${FN_LOOP_ADAPTER:-}" ] && ! has_flag --fn-loop-adapter "${ARGS[@]}" && ! has_flag --loop-adapter "${ARGS[@]}"; then
+  ARGS+=(--fn-loop-adapter "$FN_LOOP_ADAPTER")
+fi
+if [ -n "${FN_LOOP_PASSES:-}" ] && ! has_flag --fn-loop-passes "${ARGS[@]}" && ! has_flag --loop-passes "${ARGS[@]}"; then
+  ARGS+=(--fn-loop-passes "$FN_LOOP_PASSES")
+fi
+if [ -n "${FN_LOOP_CD_OMEGA:-}" ] && ! has_flag --fn-loop-cd-omega "${ARGS[@]}" && ! has_flag --loop-cd-omega "${ARGS[@]}"; then
+  ARGS+=(--fn-loop-cd-omega "$FN_LOOP_CD_OMEGA")
 fi
 
 REC_ARGS=()

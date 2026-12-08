@@ -15,7 +15,7 @@ use saber_kernels::manifest::{KernelDecl, Manifest};
 use saber_model::qwen4_exp::layer_graph::Group;
 
 /// The code objects the Flash-Next prefill forward launches (FN4-FN6, FN9b, FN11, the 27B's AR).
-pub const PLUGINS: [&str; 60] = [
+pub const PLUGINS: [&str; 61] = [
     "flashnext_hc",
     "flashnext_glue",
     "flashnext_attn",
@@ -107,6 +107,8 @@ pub const PLUGINS: [&str; 60] = [
     "moe_macfn7",
     // MACFN9: the MACaQ prefill tiles (`--fn-macaq-prefill wc`)
     "moe_macfn9",
+    // Looped Flash-Next: recurrent-depth HC entry/mixer + rank-16 LoRA + LoopCD (`--fn-loop-adapter`).
+    "flashnext_loop",
     "saber_ar_exact",
     "saber_ar_wht",
 ];

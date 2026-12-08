@@ -2038,6 +2038,107 @@ pub const SIG_FN_KV_APPEND_RING_FP8: &[SigArg] = &[
     a("v_scale", F32),
 ];
 
+/// Looped Flash-Next: 4-stream GroupedRMSNorm of (s_prev, anchor) + anchor per-stream RMS.
+pub const SIG_FN_LOOP_ENTRY_NORM_F32: &[SigArg] = &[
+    p("s_prev", 2),
+    p("anchor", 2),
+    p("norm_s", 4),
+    p("norm_a", 4),
+    p("cat_out", 4),
+    p("a_rms_out", 4),
+    a("m", I32),
+    a("eps", F32),
+];
+
+/// Looped Flash-Next: FP32 [m, K] @ [R, K]^T -> [m, R].
+pub const SIG_FN_LOOP_F32_GEMM_NT: &[SigArg] = &[
+    p("x", 4),
+    p("w", 4),
+    p("out", 4),
+    a("m", I32),
+    a("k", I32),
+    a("r", I32),
+];
+
+/// Looped Flash-Next: HCPreFoldedWorkspaceEntry residual combine -> BF16.
+pub const SIG_FN_LOOP_ENTRY_OUT_BF16: &[SigArg] = &[
+    p("anchor", 2),
+    p("cat", 4),
+    p("a_rms", 4),
+    p("h", 4),
+    p("entry_b_t", 4),
+    p("tanh_gs", 4),
+    p("gm", 4),
+    p("out", 2),
+    a("m", I32),
+    a("rank", I32),
+];
+
+/// Looped Flash-Next: 4-stream GroupedRMSNorm of m_prev -> FP32.
+pub const SIG_FN_LOOP_MIXER_NORM_F32: &[SigArg] = &[
+    p("m_prev", 2),
+    p("norm_w", 4),
+    p("u_out", 4),
+    a("m", I32),
+    a("eps", F32),
+];
+
+/// Looped Flash-Next: HCPreFoldedCrossPassMixer residual combine -> BF16.
+pub const SIG_FN_LOOP_MIXER_OUT_BF16: &[SigArg] = &[
+    p("x", 2),
+    p("h", 4),
+    p("mix_b_t", 4),
+    p("g_eff", 4),
+    p("dk_eff", 4),
+    p("out", 2),
+    a("m", I32),
+    a("rank", I32),
+];
+
+/// Looped Flash-Next: BF16 [m, K] @ [R, K]^T -> [m, R] BF16.
+pub const SIG_FN_LORA_PROJ_A_BF16: &[SigArg] = &[
+    p("x", 2),
+    p("a", 2),
+    p("h_out", 2),
+    a("m", I32),
+    a("k", I32),
+    a("r", I32),
+];
+
+/// Looped Flash-Next: shared-expert down_proj LoRA A from packed `gu` at `meta[2]`.
+pub const SIG_FN_LORA_SHARED_DOWN_PROJ_A_BF16: &[SigArg] = &[
+    p("gu", 2),
+    p("meta", 4),
+    p("a", 2),
+    p("h_out", 2),
+    a("m", I32),
+    a("inter", I32),
+    a("r", I32),
+];
+
+/// Looped Flash-Next: accumulate h @ B_t into `out[(row0+t)*ld + col_off + j]`.
+pub const SIG_FN_LORA_ADD_B_BF16: &[SigArg] = &[
+    p("h", 2),
+    p("b_t", 2),
+    p("out", 2),
+    p("meta", 4),
+    a("m", I32),
+    a("r", I32),
+    a("n", I32),
+    a("col_off", I32),
+    a("ld_out", I32),
+];
+
+/// Looped Flash-Next: FP32 LoopCD-Hidden extrapolation with optional RMS match.
+pub const SIG_FN_LOOP_CD_HIDDEN_BF16: &[SigArg] = &[
+    p("m_curr", 2),
+    p("m_ref", 2),
+    a("m", I32),
+    a("omega", F32),
+    a("rms_match", I32),
+    a("eps", F32),
+];
+
 /// ATTN-OPT-3 `fn_attnfuse_front_h256_bf16` (`--fn-fuse f6`): `fn_qk_norm_rope_h256_rot64_mi1_v2`'s
 /// arguments (sec_t dropped), then `fn_idx_q_compress_h128`'s not already named, then
 /// `fn_kv_append_ring_h256_*`'s not already named (the bf16 form ignores the two scales).
@@ -5982,6 +6083,24 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_FN_ATTNFUSE_COMBINE_GATE_Q8
     } else if kernel == "fn_kv_append_ring_h256_fp8" {
         SIG_FN_KV_APPEND_RING_FP8
+    } else if kernel == "fn_loop_entry_norm_f32" {
+        SIG_FN_LOOP_ENTRY_NORM_F32
+    } else if kernel == "fn_loop_f32_gemm_nt" {
+        SIG_FN_LOOP_F32_GEMM_NT
+    } else if kernel == "fn_loop_entry_out_bf16" {
+        SIG_FN_LOOP_ENTRY_OUT_BF16
+    } else if kernel == "fn_loop_mixer_norm_f32" {
+        SIG_FN_LOOP_MIXER_NORM_F32
+    } else if kernel == "fn_loop_mixer_out_bf16" {
+        SIG_FN_LOOP_MIXER_OUT_BF16
+    } else if kernel == "fn_lora_proj_a_bf16" {
+        SIG_FN_LORA_PROJ_A_BF16
+    } else if kernel == "fn_lora_shared_down_proj_a_bf16" {
+        SIG_FN_LORA_SHARED_DOWN_PROJ_A_BF16
+    } else if kernel == "fn_lora_add_b_bf16" {
+        SIG_FN_LORA_ADD_B_BF16
+    } else if kernel == "fn_loop_cd_hidden_bf16" {
+        SIG_FN_LOOP_CD_HIDDEN_BF16
     } else if kernel == "fn_idx_q_compress_h128" || kernel == "fn_idx_q_compress_h128_v2" {
         // FN21: the v2 indexer (four rows a workgroup) takes the same kernargs.
         SIG_FN_IDX_Q_COMPRESS

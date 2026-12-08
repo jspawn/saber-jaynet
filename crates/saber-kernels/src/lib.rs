@@ -208,6 +208,8 @@ pub fn rule_table_for_plugin(plugin: &str) -> Option<&'static str> {
         "flashnext_ar" => "noop_gfx1201.toml",
         // FN114d: the global-parity one-shot reduces (`--fn-ar gp`); the executor names them.
         "flashnext_ar_gp" => "noop_gfx1201.toml",
+        // Looped Flash-Next: recurrent-depth HC entry/mixer + rank-16 LoRA + LoopCD.
+        "flashnext_loop" => "noop_gfx1201.toml",
         // FN50: the MTP experts' mixed-table GEMMs (FN6's bodies, one skip line each). No policy
         // row binds them: the fp8 arm's geometry is FN6's (16-row tiles, the bf16 split rows).
         "flashnext_mtp8" => "noop_gfx1201.toml",

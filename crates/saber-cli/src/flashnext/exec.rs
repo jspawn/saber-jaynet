@@ -1484,6 +1484,16 @@ pub struct Emitter<'d> {
     pub route163_n: [[u64; 2]; 2],
     pub pf124_twins: u64,
     pub pf124_twin: Option<u64>,
+    /// Looped Flash-Next: active layer's pre-folded LoRA hooks (`None` = unmodified base layer).
+    pub lora: Option<super::looped::LayerLoraW>,
+    /// Looped Flash-Next: override KV tier layer index for extra pass QSA / shifted MTP layer.
+    pub kv_tl_override: Option<u32>,
+    /// Looped Flash-Next: suppress FN85 `moe_rp` on layers whose pending HC will be materialized.
+    pub loop_no_rp: bool,
+    /// Looped Flash-Next: skip `glue_ids` on extra passes (`p >= 1`) so `idlog` stays 48-layer.
+    pub loop_skip_glue_ids: bool,
+    /// Looped Flash-Next: extra kernel launches added by LoRA hooks in the layer being emitted.
+    pub loop_added: u32,
 }
 
 /// FN47b: the capture log's rows per (method, layer) slot (decode / verify steps of more rows are
@@ -1993,6 +2003,11 @@ impl<'d> Emitter<'d> {
             route163_n: [[0; 2]; 2],
             pf124_twins: 0,
             pf124_twin: None,
+            lora: None,
+            kv_tl_override: None,
+            loop_no_rp: false,
+            loop_skip_glue_ids: false,
+            loop_added: 0,
         }
     }
 
@@ -2110,10 +2125,11 @@ impl<'d> Emitter<'d> {
             "the tiered KV is on but the step carries no per-layer tables (layer {})",
             self.layer
         );
-        let tl = u64::from(
-            super::kvwire::tier_layer(self.layer)
+        let tl = u64::from(match self.kv_tl_override {
+            Some(tl) => tl,
+            None => super::kvwire::tier_layer(self.layer)
                 .with_context(|| format!("layer {} is not a QSA layer", self.layer))?,
-        );
+        });
         let kb = u64::from(super::kvwire::KBTR);
         // FN68d: the MTP layer in its own one-layer tier reads ITS table (layer 0 of it); the
         // step constants' append slots / per-row tables keep the 13-layer layout (row 12)
@@ -2186,6 +2202,9 @@ impl<'d> Emitter<'d> {
     /// inside the run's seed region (layer `l` at `l x m x 40`, the log's own layout), so ONE
     /// copy a run replaces the per-layer copy; None = the ids are an ordinary zero seed.
     fn glue_ids(&mut self, bytes: u64) -> Option<u64> {
+        if self.loop_skip_glue_ids {
+            return None;
+        }
         let l = u64::try_from(self.layer).ok()?;
         let g = self.glue.as_ref().filter(|g| g.on && g.ids_stride > 0)?;
         (l < u64::from(super::plan::LAYERS) && bytes == g.ids_stride)
@@ -3088,6 +3107,280 @@ impl<'d> Emitter<'d> {
         r
     }
 
+    /// Forward-pass HC combine (`fn_hc_combine`, non-capture) for looped core boundaries.
+    pub fn materialize_fwd(&mut self, p: &Pending, m: u64, out: u64) -> anyhow::Result<()> {
+        self.run(
+            "fn_hc_combine",
+            [cdiv(m * W / 8, 256), 1, 1],
+            256,
+            vec![
+                Arg::P(p.hid),
+                Arg::P(p.mo),
+                Arg::P(p.injo),
+                Arg::P(out),
+                Arg::I(m as i32),
+            ],
+            Group::Hc,
+        )
+    }
+
+    // ------------------------------------------------------------------------ Looped Flash-Next ops
+    fn lora_add(
+        &mut self,
+        sl: &super::looped::LoraSliceW,
+        x: u64,
+        out: u64,
+        m: u64,
+        ld_out: u64,
+        meta: u64,
+        group: Group,
+    ) -> anyhow::Result<()> {
+        let h = self.s(m * u64::from(sl.r) * 2)?;
+        self.run(
+            "fn_lora_proj_a_bf16",
+            [u64::from(sl.r), m, 1],
+            256,
+            vec![
+                Arg::P(x),
+                Arg::P(sl.a),
+                Arg::P(h),
+                Arg::I(m as i32),
+                Arg::I(sl.k as i32),
+                Arg::I(sl.r as i32),
+            ],
+            group,
+        )?;
+        self.run(
+            "fn_lora_add_b_bf16",
+            [cdiv(u64::from(sl.n), 256), m, 1],
+            256,
+            vec![
+                Arg::P(h),
+                Arg::P(sl.b_t),
+                Arg::P(out),
+                Arg::P(meta),
+                Arg::I(m as i32),
+                Arg::I(sl.r as i32),
+                Arg::I(sl.n as i32),
+                Arg::I(sl.col_off as i32),
+                Arg::I(ld_out as i32),
+            ],
+            group,
+        )?;
+        self.loop_added += 2;
+        Ok(())
+    }
+
+    fn lora_shared_down_add(
+        &mut self,
+        sl: &super::looped::LoraSliceW,
+        gu: u64,
+        y: u64,
+        meta: u64,
+        m: u64,
+    ) -> anyhow::Result<()> {
+        let h = self.s(m * u64::from(sl.r) * 2)?;
+        self.run(
+            "fn_lora_shared_down_proj_a_bf16",
+            [u64::from(sl.r), m, 1],
+            256,
+            vec![
+                Arg::P(gu),
+                Arg::P(meta),
+                Arg::P(sl.a),
+                Arg::P(h),
+                Arg::I(m as i32),
+                Arg::I(sl.k as i32),
+                Arg::I(sl.r as i32),
+            ],
+            Group::Moe,
+        )?;
+        self.run(
+            "fn_lora_add_b_bf16",
+            [cdiv(u64::from(sl.n), 256), m, 1],
+            256,
+            vec![
+                Arg::P(h),
+                Arg::P(sl.b_t),
+                Arg::P(y),
+                Arg::P(meta),
+                Arg::I(m as i32),
+                Arg::I(sl.r as i32),
+                Arg::I(sl.n as i32),
+                Arg::I(sl.col_off as i32),
+                Arg::I(H as i32),
+            ],
+            Group::Moe,
+        )?;
+        self.loop_added += 2;
+        Ok(())
+    }
+
+    /// Emit `HCPreFoldedWorkspaceEntry(anchor, s_prev) -> out` (`[m, W]` BF16), tiled in chunks
+    /// of <= 512 rows so FP32 scratch stays <= 42 MiB even at `max_chunk = 8192`.
+    pub fn loop_workspace_entry(
+        &mut self,
+        w: &super::looped::EntryW,
+        anchor: u64,
+        s_prev: u64,
+        out: u64,
+        m: u64,
+    ) -> anyhow::Result<()> {
+        const TILE: u64 = 512;
+        let mut r0 = 0u64;
+        while r0 < m {
+            let tm = (m - r0).min(TILE);
+            self.arena.new_layer();
+            let cat = self.s(tm * 2 * W * 4)?;
+            let a_rms = self.s(tm * 4 * 4)?;
+            let h = self.s(tm * u64::from(w.rank) * 4)?;
+            let row_off = r0 * W * 2;
+            self.run(
+                "fn_loop_entry_norm_f32",
+                [tm, 4, 1],
+                256,
+                vec![
+                    Arg::P(s_prev + row_off),
+                    Arg::P(anchor + row_off),
+                    Arg::P(w.norm_s),
+                    Arg::P(w.norm_a),
+                    Arg::P(cat),
+                    Arg::P(a_rms),
+                    Arg::I(tm as i32),
+                    Arg::F(EPS),
+                ],
+                Group::Hc,
+            )?;
+            self.run(
+                "fn_loop_f32_gemm_nt",
+                [u64::from(w.rank), tm, 1],
+                256,
+                vec![
+                    Arg::P(cat),
+                    Arg::P(w.entry_a),
+                    Arg::P(h),
+                    Arg::I(tm as i32),
+                    Arg::I((2 * W) as i32),
+                    Arg::I(w.rank as i32),
+                ],
+                Group::Hc,
+            )?;
+            self.run(
+                "fn_loop_entry_out_bf16",
+                [cdiv(W, 256), tm, 1],
+                256,
+                vec![
+                    Arg::P(anchor + row_off),
+                    Arg::P(cat),
+                    Arg::P(a_rms),
+                    Arg::P(h),
+                    Arg::P(w.entry_b_t),
+                    Arg::P(w.tanh_gs),
+                    Arg::P(w.gm),
+                    Arg::P(out + row_off),
+                    Arg::I(tm as i32),
+                    Arg::I(w.rank as i32),
+                ],
+                Group::Hc,
+            )?;
+            r0 += tm;
+        }
+        Ok(())
+    }
+
+    /// Emit `HCPreFoldedCrossPassMixer(x, m_prev) -> out` (`[m, W]` BF16; `x == out` safe), tiled.
+    pub fn loop_cross_pass_mixer(
+        &mut self,
+        w: &super::looped::MixerLoopW,
+        x: u64,
+        m_prev: u64,
+        out: u64,
+        m: u64,
+    ) -> anyhow::Result<()> {
+        const TILE: u64 = 512;
+        let mut r0 = 0u64;
+        while r0 < m {
+            let tm = (m - r0).min(TILE);
+            self.arena.new_layer();
+            let u = self.s(tm * W * 4)?;
+            let h = self.s(tm * u64::from(w.rank) * 4)?;
+            let row_off = r0 * W * 2;
+            self.run(
+                "fn_loop_mixer_norm_f32",
+                [tm, 4, 1],
+                256,
+                vec![
+                    Arg::P(m_prev + row_off),
+                    Arg::P(w.norm),
+                    Arg::P(u),
+                    Arg::I(tm as i32),
+                    Arg::F(EPS),
+                ],
+                Group::Hc,
+            )?;
+            self.run(
+                "fn_loop_f32_gemm_nt",
+                [u64::from(w.rank), tm, 1],
+                256,
+                vec![
+                    Arg::P(u),
+                    Arg::P(w.mix_a),
+                    Arg::P(h),
+                    Arg::I(tm as i32),
+                    Arg::I(W as i32),
+                    Arg::I(w.rank as i32),
+                ],
+                Group::Hc,
+            )?;
+            self.run(
+                "fn_loop_mixer_out_bf16",
+                [cdiv(W, 256), tm, 1],
+                256,
+                vec![
+                    Arg::P(x + row_off),
+                    Arg::P(h),
+                    Arg::P(w.mix_b_t),
+                    Arg::P(w.g_eff),
+                    Arg::P(w.dk_eff),
+                    Arg::P(out + row_off),
+                    Arg::I(tm as i32),
+                    Arg::I(w.rank as i32),
+                ],
+                Group::Hc,
+            )?;
+            r0 += tm;
+        }
+        Ok(())
+    }
+
+    /// Emit in-place FP32 LoopCD-Hidden on `m_curr` against `m_ref` (`[m, W]` BF16).
+    pub fn loop_cd_hidden(
+        &mut self,
+        m_curr: u64,
+        m_ref: u64,
+        m: u64,
+        omega: f32,
+        rms_match: bool,
+    ) -> anyhow::Result<()> {
+        if omega == 0.0 {
+            return Ok(());
+        }
+        self.run(
+            "fn_loop_cd_hidden_bf16",
+            [m, 1, 1],
+            256,
+            vec![
+                Arg::P(m_curr),
+                Arg::P(m_ref),
+                Arg::I(m as i32),
+                Arg::F(omega),
+                Arg::I(i32::from(rms_match)),
+                Arg::F(EPS),
+            ],
+            Group::Hc,
+        )
+    }
+
     // ------------------------------------------------------------------------ GDN core
     fn gdn_core(
         &mut self,
@@ -3131,6 +3424,11 @@ impl<'d> Emitter<'d> {
                 H,
                 Group::Proj,
             )?;
+        }
+        if let Some(lora) = self.lora {
+            for sl in lora.attn_in.iter().flatten() {
+                self.lora_add(sl, bi, o, m, gn, 0, Group::Proj)?;
+            }
         }
         let q = self.s(m * hk * 128 * 2)?;
         let k = self.s(m * hk * 128 * 2)?;
@@ -3325,7 +3623,12 @@ impl<'d> Emitter<'d> {
                     }
                 };
                 self.w8_gemm_q(q8, s8, t.wo, t.so, out, m, H, dm.zn, H, Group::Proj)?;
-                self.df_fold(r0)?;
+                if let Some(sl) = self.lora.and_then(|l| l.attn_out) {
+                    self.lora_add(&sl, nrm, out, m, H, 0, Group::Proj)?;
+                }
+                if self.lora.is_none() {
+                    self.df_fold(r0)?;
+                }
                 if self.layer == self.tap_layer {
                     self.taps.push(("nrm".into(), nrm, m * dm.zn * 2));
                     self.taps.push(("out".into(), out, m * H * 2));
@@ -3363,6 +3666,9 @@ impl<'d> Emitter<'d> {
                 dm.zn,
                 Group::Proj,
             )?;
+        }
+        if let Some(sl) = self.lora.and_then(|l| l.attn_out) {
+            self.lora_add(&sl, nrm, out, m, H, 0, Group::Proj)?;
         }
         if self.layer == self.tap_layer {
             self.taps.push(("nrm".into(), nrm, m * dm.zn * 2));
@@ -3638,6 +3944,11 @@ impl<'d> Emitter<'d> {
                 H,
                 Group::Proj,
             )?;
+        }
+        if let Some(lora) = self.lora {
+            for sl in lora.attn_in.iter().flatten() {
+                self.lora_add(sl, bi, qk, m, qn, 0, Group::Proj)?;
+            }
         }
         let qo = self.s(m * nq * HD * 2)?;
         let ko = self.s(m * nkv * HD * 2)?;
@@ -3967,6 +4278,9 @@ impl<'d> Emitter<'d> {
             }
             out
         };
+        if let Some(sl) = self.lora.and_then(|l| l.attn_out) {
+            self.lora_add(&sl, gated, out, m, H, 0, Group::Proj)?;
+        }
         if self.layer == self.tap_layer {
             // FN15b's per-op tap of a QSA layer (the MTP pass's bisect): the block input, the merged
             // projection, q / k after norm + rope, the K/V pages (the sequence's first `nb` blocks),
@@ -4401,7 +4715,10 @@ impl<'d> Emitter<'d> {
         let dm = self.dims;
         let logits = self.s(m * 512 * 2)?;
         // the one predicate the declared counts share (`fused` already means a decode step)
-        let front = fused && moe_block_front(self.moe_train, true, m as u32);
+        let router_lora = self.lora.and_then(|l| l.router);
+        let front = fused
+            && router_lora.is_none()
+            && moe_block_front(self.moe_train, true, m as u32);
         if !front {
             self.gemm(
                 "moe.router",
@@ -4413,6 +4730,9 @@ impl<'d> Emitter<'d> {
                 H,
                 Group::Moe,
             )?;
+            if let Some(sl) = router_lora {
+                self.lora_add(&sl, mx.bi, logits, m, 512, 0, Group::Moe)?;
+            }
         }
         let sg = self.s(m * 2)?;
         if !fused {
@@ -4732,6 +5052,11 @@ impl<'d> Emitter<'d> {
             H,
             rt.gu_ks,
         )?;
+        if let Some(lora) = self.lora {
+            for sl in lora.shared_gu.iter().flatten() {
+                self.lora_add(sl, mx.bi, gu, m, 2 * inter, meta, Group::Moe)?;
+            }
+        }
         let q = self.s(pcap * inter)?;
         let sc = self.s(pcap * 4)?;
         self.run(
@@ -4750,6 +5075,9 @@ impl<'d> Emitter<'d> {
         )?;
         let y = self.s(pcap * H * 2)?;
         grouped(self, MoeGemm::Down, q, sc, xdn, y, H, inter, rt.dn_ks)?;
+        if let Some(sl) = self.lora.and_then(|l| l.shared_down) {
+            self.lora_shared_down_add(&sl, gu, y, meta, m)?;
+        }
         if self.tap_moe && self.layer == self.tap_layer {
             for (n, a_, b_) in [
                 ("moe.gu", gu, pcap * 2 * inter * 2),
@@ -6023,6 +6351,7 @@ pub fn emit_layer(
         em.df_saved = 0;
         em.pf122_added = 0;
         em.mq3_added = 0;
+        em.loop_added = 0;
     }
     // FN85: an incoming MoE partial (the previous layer's `Pending.rp`) is reduced by this layer's
     // attention-side combine down over the channel
@@ -6049,6 +6378,7 @@ pub fn emit_layer(
         let red = ar.as_mut().context("TP=2 needs the reduce")?;
         let arm = red.mix_arm();
         let asked = arm != super::dev::MixPush::Off
+            && !ems.iter().any(|e| e.lora.is_some_and(|l| l.attn_out.is_some()))
             && (0..n).all(|r| {
                 cc[r].decode
                     && !lws[r].mtp
@@ -6219,7 +6549,9 @@ pub fn emit_layer(
         }
         // FN30: the target's MoE block at a decode / verify step of <= 64 rows runs FN26's
         // fused train (the drafter's bf16 experts and prefill chunks keep the seven)
-        let fused = !lws[r].mtp && moe_block_fused(em.moe_train, cc[r].decode, m as u32);
+        let fused = !lws[r].mtp
+            && !em.lora.is_some_and(|l| l.has_moe_lora())
+            && moe_block_fused(em.moe_train, cc[r].decode, m as u32);
         if !lws[r].mtp {
             em.moe_blocks[usize::from(!fused)] += 1;
         }
@@ -6245,6 +6577,7 @@ pub fn emit_layer(
     // layer is a target layer without PLE (the PLE layer's combine and the final mixer keep the
     // standalone reduce), at the arm's form; it then lives in the carry like the reduced output
     let moe_rp = rp_form
+        && !ems.iter().any(|e| e.loop_no_rp || e.lora.is_some())
         && l + 1 < super::plan::LAYERS
         && l + 1 != super::plan::PLE_LAYER
         && ems.iter().all(|e| {

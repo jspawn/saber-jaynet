@@ -112,6 +112,8 @@ const EXTRA_FLAGS: &[(&str, &str)] = &[
     // FN114b: the flag-in-data exact reduce carries the reference's `vadd` verbatim and must inherit the
     // `saber_ar_` row's flag so its fp32 add lowers as the one-shot's does.
     ("flashnext_ar", "-ffp-contract=off"),
+    // Looped Flash-Next: FP32 HC workspace entry / cross-pass mixer / rank-16 LoRA / LoopCD.
+    ("flashnext_loop", "-ffp-contract=off"),
     // P27-W2-2: the 27B drafter's device candidate seam -- comparisons only, built like every
     // exact law.
     ("p27_dstep", "-ffp-contract=off"),

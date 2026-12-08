@@ -100,6 +100,8 @@ pub(super) struct Pools {
     pub(super) kv_dt: saber_mem::kv_tier::KvDtype,
     /// FN68d: the MTP layer's page dtype (`--fn-kv-mtp-dtype`; == `kv_dt` = one dtype).
     pub(super) kv_mtp_dt: saber_mem::kv_tier::KvDtype,
+    /// Looped Flash-Next: recurrent core pass count (`1` = stock Flash-Next).
+    pub(super) passes: u32,
 }
 
 impl Pools {
@@ -116,6 +118,7 @@ impl Pools {
         kv_dt: saber_mem::kv_tier::KvDtype,
         kv_mtp_dt: saber_mem::kv_tier::KvDtype,
         layout: super::seqpool::PoolsLayout,
+        passes: u32,
     ) -> anyhow::Result<Pools> {
         // MAX_SEQS sequences + the spare slot (the serve plane's swap)
         let n = u64::from(MAX_SEQS) + 1;
@@ -138,24 +141,25 @@ impl Pools {
         // FN96: the sequence-major regions (one allocation: lead + n regions)
         let sg = match layout {
             super::seqpool::PoolsLayout::Seq => {
-                let g = super::seqpool::SeqGeom::new(cb, hb, pool_w);
+                let g = super::seqpool::SeqGeom::new_with_passes(cb, hb, pool_w, passes);
                 let a = take(g.bytes(n))?;
                 let r0 = a + g.lead;
                 Some((g, r0))
             }
             super::seqpool::PoolsLayout::Layer => None,
         };
+        let len = super::looped::pool_len(passes);
         let (mut conv, mut g, mut kv, mut ring, mut ringp, mut comp) = (
-            vec![0; 49],
-            vec![[0; 2]; 49],
-            vec![0; 49],
-            vec![0; 49],
-            vec![0; 49],
-            vec![0; 49],
+            vec![0; len],
+            vec![[0; 2]; len],
+            vec![0; len],
+            vec![0; len],
+            vec![0; len],
+            vec![0; len],
         );
-        // index 48: the MTP layer's own KV pages + indexer ring / store (FN15; a QSA layer)
-        for l in 0..=LAYERS as usize {
-            if l == LAYERS as usize || plan::kind(l as u32) == LayerKind::Qsa {
+        // index 48: MTP layer; indices 49..len: extra core passes (p >= 1)
+        for l in 0..len {
+            if super::looped::pool_is_qsa(l) {
                 // FN45b2: under the tier the pages live in its slabs (`attach_kv` sets the base)
                 if !kv_tier {
                     kv[l] = take(n * if l == LAYERS as usize { kvb_mtp } else { kvb })?;
@@ -200,6 +204,7 @@ impl Pools {
             ix_paged: ix_pages > 0,
             kv_dt,
             kv_mtp_dt,
+            passes,
         })
     }
     /// FN45b2: attach the tier: every QSA layer's (and the MTP layer's) `kv` is the tier's base.
@@ -229,8 +234,8 @@ impl Pools {
             }
             None => k.base(),
         };
-        for l in 0..=LAYERS as usize {
-            if l == LAYERS as usize || plan::kind(l as u32) == LayerKind::Qsa {
+        for l in 0..self.kv.len() {
+            if super::looped::pool_is_qsa(l) {
                 ensure!(self.kv[l] == 0, "a flat KV pool beside the tier");
                 self.kv[l] = if l == LAYERS as usize {
                     mtp_base
@@ -267,8 +272,8 @@ impl Pools {
             ));
             return Ok(out);
         }
-        for l in 0..LAYERS as usize {
-            if plan::kind(l as u32) == LayerKind::Qsa {
+        for l in 0..self.conv.len() {
+            if super::looped::pool_is_qsa(l) {
                 continue;
             }
             // slot 0 = the null slot; sequence s from slot s + 1 (pool 0: 1 + s x pool_w)
@@ -320,6 +325,7 @@ impl Pools {
         kv_dt: saber_mem::kv_tier::KvDtype,
         kv_mtp_dt: saber_mem::kv_tier::KvDtype,
         layout: super::seqpool::PoolsLayout,
+        passes: u32,
     ) -> u64 {
         let n = u64::from(MAX_SEQS) + 1;
         let nbs = u64::from(max_ctx.div_ceil(16) + 1);
@@ -330,9 +336,10 @@ impl Pools {
         let kvb_mtp = nbs * dm.nkv * 16 * 512 * kv_mtp_dt.elem_bytes();
         let pb = PLE_HIST * W * 2;
         let t = |b: u64| b.max(256);
+        let len = super::looped::pool_len(passes);
         let mut sum = 0;
-        for l in 0..=LAYERS as usize {
-            if l == LAYERS as usize || plan::kind(l as u32) == LayerKind::Qsa {
+        for l in 0..len {
+            if super::looped::pool_is_qsa(l) {
                 let kvp = if kv_tier {
                     0
                 } else if l == LAYERS as usize {
@@ -351,7 +358,7 @@ impl Pools {
             }
         }
         if layout == super::seqpool::PoolsLayout::Seq {
-            sum += t(super::seqpool::SeqGeom::new(cb, hb, pool_w).bytes(n));
+            sum += t(super::seqpool::SeqGeom::new_with_passes(cb, hb, pool_w, passes).bytes(n));
         }
         sum + 2 * t(n * pb)
     }
@@ -362,7 +369,7 @@ impl Pools {
         let gdn = |x: usize| -> Option<u64> {
             self.sg
                 .as_ref()
-                .filter(|_| l < LAYERS as usize && plan::kind(l as u32) != LayerKind::Qsa)
+                .filter(|_| !super::looped::pool_is_qsa(l))
                 .map(|(g, r0)| r0 + s * g.s + g.off[l][x])
         };
         LayerState {
@@ -402,10 +409,9 @@ impl Pools {
             // step (no page is read before a step wrote it: the attention reads < ctx)
             k.borrow_mut().start(s, 0)?;
         }
-        for l in 0..=LAYERS as usize {
+        for l in 0..self.conv.len() {
             let v = self.seq(s, l);
-            let spans: Vec<(u64, u64)> =
-                if l == LAYERS as usize || plan::kind(l as u32) == LayerKind::Qsa {
+            let spans: Vec<(u64, u64)> = if super::looped::pool_is_qsa(l) {
                     vec![
                         (v.kv, self.kvb_of(l)),
                         (v.ring, RING * 256),
@@ -480,8 +486,8 @@ impl Pools {
         want: usize,
     ) -> anyhow::Result<()> {
         if gdn_at == 1 {
-            for l in 0..LAYERS as usize {
-                if plan::kind(l as u32) != LayerKind::Qsa {
+            for l in 0..self.conv.len() {
+                if !super::looped::pool_is_qsa(l) {
                     let v = self.seq(s, l);
                     self.copy(hip, dev, v.h[0], v.h[1], self.hb)?;
                 }
@@ -505,8 +511,8 @@ impl Pools {
         want: usize,
     ) -> anyhow::Result<()> {
         if gdn_at != want {
-            for l in 0..LAYERS as usize {
-                if plan::kind(l as u32) != LayerKind::Qsa {
+            for l in 0..self.conv.len() {
+                if !super::looped::pool_is_qsa(l) {
                     let v = self.seq(s, l);
                     self.copy(hip, dev, v.h[want], v.h[gdn_at], self.hb)?;
                 }
@@ -747,6 +753,8 @@ pub(super) struct Rank<'h, 'x> {
     last_lg: u64,
     /// FN15: the MTP drafter (`--fn-mtp K`), its buffers and per-slot first drafts.
     mtp: Option<MtpRank>,
+    /// Looped Flash-Next: recurrent-depth adapter weights + persistent inter-pass buffers.
+    looped: Option<super::looped::LoopDev>,
     /// FN15b: `--fn-tap-mtp` (the ref arm dumps the MTP pass's per-op taps).
     tap_mtp: bool,
     /// FN17: `--fn-pad-control` -- the pre-FN17 pad law (pad row `i` at pool slot `i`).
@@ -2512,6 +2520,7 @@ fn run_rank(
         dm
     };
     let kvg = f.kv_geom_for(max_ctx, super::run::harness_tokens(f, prompts));
+    let loop_passes = f.loop_passes();
     let mut pools = Pools::new(
         hip,
         &dm,
@@ -2524,6 +2533,7 @@ fn run_rank(
         f.kv_dtype(),
         f.kv_mtp_dtype(),
         f.pools_layout(),
+        loop_passes,
     )?;
     // FN18: the exact ledger's `fn.pools` class is this allocation, byte for byte
     ensure!(
@@ -2538,7 +2548,8 @@ fn run_rank(
                 kvg.map_or(0, |g| g.ix_pages()),
                 f.kv_dtype(),
                 f.kv_mtp_dtype(),
-                f.pools_layout()
+                f.pools_layout(),
+                loop_passes,
             ),
         "the pools' allocation differs from the ledger's plan"
     );
@@ -2620,7 +2631,7 @@ fn run_rank(
             );
             // FN45b2: under the tier every table carries its per-layer append slots too
             let kvx = if pools.kvt.is_some() {
-                u64::from(saber_mem::kv_tier::QSA_LAYERS) * u64::from(MAX_SEQS) * 8 + 256
+                u64::from(super::looped::total_qsa(loop_passes)) * u64::from(MAX_SEQS) * 8 + 256
             } else {
                 0
             };
@@ -3096,6 +3107,25 @@ fn run_rank(
         Some("host-keepalive") => {}
         Some(c) => bail!("--fn-control {c}: swap-arg | certified-scan | drop-carry"),
     }
+    let looped = match f.loop_config()? {
+        Some(cfg) => {
+            let t_lp = Instant::now();
+            let ld = super::looped::LoopDev::load(cfg, &dm, f.max_chunk(), hip, &dev.stream)?;
+            println!(
+                "fnloop rank{rank}: loaded {} (T={}, mode={}, {} LoRA hooks, weights {:.1} MiB + bufs {:.1} MiB, cd_omega={:.3}) in {:.2} s",
+                ld.cfg.ckpt_path.display(),
+                ld.cfg.num_passes,
+                ld.cfg.mode,
+                ld.total_hooks,
+                ld.weight_bytes as f64 / 1048576.0,
+                ld.buf_bytes as f64 / 1048576.0,
+                ld.cfg.loop_cd_omega,
+                t_lp.elapsed().as_secs_f64(),
+            );
+            Some(ld)
+        }
+        None => None,
+    };
     peer.rendezvous("fn13.boot")?;
     println!(
         "fnboot rank{rank}: WORKER-PROCESS form (pid {}, one HipThread on card {rank}); reduce scratch/flags \
@@ -3196,6 +3226,7 @@ fn run_rank(
         vis_on: vmode != super::run::VisionMode::Off,
         lazy,
         mtp,
+        looped,
         tap_mtp: f.fn_tap_mtp,
         pad_ctl: f.fn_pad_control,
         row_sha: f.fn_row_sha,
@@ -3973,7 +4004,13 @@ fn seq_lend_boot(
             .iter()
             .map(|x| x.1.seq_bytes)
             .eq(
-                super::seqpool::spans(f.pools_layout(), pools.cb, pools.hb, pools.pool_w)
+                super::seqpool::spans_with_passes(
+                    f.pools_layout(),
+                    pools.cb,
+                    pools.hb,
+                    pools.pool_w,
+                    pools.passes,
+                )
                     .iter()
                     .map(|x| x.seq_bytes)
             ),
@@ -6396,6 +6433,37 @@ fn layer(
     stat: &mut StepStat,
     gate: bool,
 ) -> anyhow::Result<super::exec::LayerOut> {
+    let (lora, no_rp) = match rk.looped.as_ref() {
+        Some(ld) => (
+            ld.coda_lora(l),
+            l + 1 == ld.cfg.core_start || l + 1 == ld.cfg.core_end,
+        ),
+        None => (None, false),
+    };
+    layer_opt(
+        rk, em, l, complete, st, input, rows, cc, stat, gate, lora, None, no_rp, false,
+    )
+}
+
+/// Core layer runner with optional LoRA hooks, KV tier-layer override, and idlog bypass
+/// (used by both pass-0/coda base layers and extra looped passes `p >= 1`).
+#[allow(clippy::too_many_arguments)]
+fn layer_opt(
+    rk: &mut Rank<'_, '_>,
+    em: &mut Emitter<'_>,
+    l: u32,
+    complete: bool,
+    st: LayerState,
+    input: LayerIn,
+    rows: u64,
+    cc: ChunkConsts,
+    stat: &mut StepStat,
+    gate: bool,
+    lora: Option<super::looped::LayerLoraW>,
+    kv_tl_override: Option<u32>,
+    loop_no_rp: bool,
+    skip_idlog: bool,
+) -> anyhow::Result<super::exec::LayerOut> {
     // a captured step gates every layer BEFORE the graph (no host work between its kernels)
     if gate {
         rk.tier
@@ -6410,27 +6478,33 @@ fn layer(
     // FN53c: this step runs the device miss flag (one `fn_xmiss` launch a layer)
     let xm = complete && rk.xmiss.as_ref().is_some_and(|x| x.step);
     let m = cc.m;
-    let ringed = rk.ring.as_ref().is_some_and(|r| r.plan.is_some());
+    let ringed = !skip_idlog && rk.ring.as_ref().is_some_and(|r| r.plan.is_some());
     // FN47b: the capture arm rides a complete tier's target decode / verify steps
     em.pregate = None;
-    if let Some(pg) = rk.pg.as_mut() {
-        if complete && !xm && cc.decode && u64::from(m) <= super::exec::PREGATE_ROWS {
-            if l == 0 {
-                pg.armed = m;
+    if !skip_idlog {
+        if let Some(pg) = rk.pg.as_mut() {
+            if complete && !xm && cc.decode && u64::from(m) <= super::exec::PREGATE_ROWS {
+                if l == 0 {
+                    pg.armed = m;
+                }
+                if pg.armed == m {
+                    let next = if l + 1 < LAYERS {
+                        rk.lws[l as usize + 1].router
+                    } else {
+                        0
+                    };
+                    em.pregate = Some((pg.log.addr().as_u64(), next));
+                }
+            } else {
+                pg.armed = 0;
             }
-            if pg.armed == m {
-                let next = if l + 1 < LAYERS {
-                    rk.lws[l as usize + 1].router
-                } else {
-                    0
-                };
-                em.pregate = Some((pg.log.addr().as_u64(), next));
-            }
-        } else {
-            pg.armed = 0;
         }
     }
-    let outs = {
+    em.lora = lora;
+    em.kv_tl_override = kv_tl_override;
+    em.loop_no_rp = loop_no_rp;
+    em.loop_skip_glue_ids = skip_idlog;
+    let outs_res = {
         let mut ar: Option<&mut dyn Reduce> = Some(&mut rk.pair);
         if complete && ringed {
             // FN43: the layer's route half runs, then the stream waits for the layer's ring
@@ -6452,7 +6526,7 @@ fn layer(
                 &[cc],
                 &mut ar,
                 &mut hook,
-            )?
+            )
         } else if xm {
             let mbox = rk.xmiss.as_ref().map_or(0, |x| x.dev);
             let mut hook = MissHook {
@@ -6469,7 +6543,7 @@ fn layer(
                 &[cc],
                 &mut ar,
                 &mut hook,
-            )?
+            )
         } else if complete {
             let mut hook = Resident(&lw);
             emit_layer(
@@ -6481,7 +6555,7 @@ fn layer(
                 &[cc],
                 &mut ar,
                 &mut hook,
-            )?
+            )
         } else {
             let mut hook = Demand {
                 devs: std::slice::from_mut(&mut rk.dev),
@@ -6500,7 +6574,7 @@ fn layer(
                 &[cc],
                 &mut ar,
                 &mut hook,
-            )?;
+            );
             stat.resident += hook.counts[0].resident;
             stat.ram += hook.counts[0].ram;
             stat.nvme += hook.counts[0].nvme;
@@ -6508,6 +6582,11 @@ fn layer(
             o
         }
     };
+    em.lora = None;
+    em.kv_tl_override = None;
+    em.loop_no_rp = false;
+    em.loop_skip_glue_ids = false;
+    let outs = outs_res?;
     let form = if cc.decode {
         saber_model::qwen4_exp::layer_graph::Form::Decode {
             // FN15b: the GDN decode form is keyed on the step's ROWS (b x verify width): the fused
@@ -6518,7 +6597,12 @@ fn layer(
     } else {
         saber_model::qwen4_exp::layer_graph::Form::Prefill
     };
-    let want = plan::declared_form_qsa(em.rules, l, 2, m, form, em.qsa_sparse(&cc), em.moe_train)
+    let moe_t = if lora.is_some_and(|x| x.has_moe_lora()) {
+        super::exec::MoeTrain::Legacy
+    } else {
+        em.moe_train
+    };
+    let want = plan::declared_form_qsa(em.rules, l, 2, m, form, em.qsa_sparse(&cc), moe_t)
         + if (cc.decode || em.t8_prefill) && lw[0].t8.is_some() {
             super::exec::T8_LAYER_EXTRA
         } else {
@@ -6538,7 +6622,9 @@ fn layer(
         // FN122c: the dequant launches the dq family added
         + em.pf122_added
         // MACFN3b: the MACaQ route's token producer + the shared expert's two MXFP4 cells
-        + em.mq3_added;
+        + em.mq3_added
+        // Looped Flash-Next: LoRA projection launches added in this layer
+        + em.loop_added;
     ensure!(
         outs[0].launches == want,
         "L{l}: launches {} vs declared {want} ({form:?})",
@@ -6553,7 +6639,7 @@ fn layer(
     // the run's end, `glue_end`); under `seeds` they sit in the glue region, not the arena
     let glue_run = em.glue.as_ref().filter(|g| g.on);
     let fold_ids = glue_run.is_some_and(|g| g.ids_stride > 0);
-    if complete && !rk.dev.dry && !fold_ids {
+    if !skip_idlog && complete && !rk.dev.dry && !fold_ids {
         rk.copies += 1;
         // FN100: a lent tail is never written (the route log of more rows than the heads refuses)
         buf_check(rk, m, "the route-id log")?;
@@ -6573,6 +6659,133 @@ fn layer(
         }])?;
     }
     outs.into_iter().next().context("one rank")
+}
+
+/// Looped Flash-Next boundary hook run immediately after physical layer `l` finishes.
+/// * When `rk.looped` is `None`: returns `LayerIn::Pending(pend)` (zero overhead).
+/// * After prelude (`l == core_start - 1`): materializes `anchor` and hands `LayerIn::Stream(anchor)`.
+/// * After core pass 0 (`l == core_end - 1`): materializes `m_prev`, runs passes `1..T` with
+///   `HCPreFoldedWorkspaceEntry`, `HCPreFoldedCrossPassMixer`, per-pass isolated KV/GDN states,
+///   and per-pass LoRAs, applies optional `LoopCD-Hidden`, and hands `LayerIn::Stream(m_prev)`.
+#[allow(clippy::too_many_arguments)]
+fn loop_after_layer(
+    rk: &mut Rank<'_, '_>,
+    em: &mut Emitter<'_>,
+    l: u32,
+    complete: bool,
+    pend: super::exec::Pending,
+    rows: u64,
+    cc: ChunkConsts,
+    stat: &mut StepStat,
+    prefill_slot: Option<u32>,
+    dp: usize,
+) -> anyhow::Result<LayerIn> {
+    let Some((cs, ce, t_passes, anchor, m_prev, x_buf, m_ref, cd_omega, cd_ref_first, cd_rms)) =
+        rk.looped.as_ref().map(|ld| {
+            (
+                ld.cfg.core_start,
+                ld.cfg.core_end,
+                ld.cfg.num_passes,
+                ld.anchor,
+                ld.m_prev,
+                ld.x_buf,
+                ld.m_ref,
+                ld.cfg.loop_cd_omega,
+                ld.cfg.loop_cd_ref_first,
+                ld.cfg.loop_cd_rms_match,
+            )
+        })
+    else {
+        return Ok(LayerIn::Pending(pend));
+    };
+
+    let m = u64::from(cc.m);
+    if l + 1 == cs {
+        em.materialize_fwd(&pend, m, anchor)?;
+        rk.dev.exec(&rk.table, em)?;
+        return Ok(LayerIn::Stream(anchor));
+    }
+    if l + 1 != ce {
+        return Ok(LayerIn::Pending(pend));
+    }
+
+    // End of core pass 0 -> materialize `m0` into `m_prev`
+    em.materialize_fwd(&pend, m, m_prev)?;
+    rk.dev.exec(&rk.table, em)?;
+
+    let copy_m_ref = |rk: &mut Rank<'_, '_>| -> anyhow::Result<()> {
+        let bytes = m * W * 2;
+        super::dev::fnv(&mut rk.dev.digest, &m_ref.to_le_bytes());
+        super::dev::fnv(&mut rk.dev.digest, &m_prev.to_le_bytes());
+        super::dev::fnv(&mut rk.dev.digest, &bytes.to_le_bytes());
+        if rk.dev.dry {
+            return Ok(());
+        }
+        let ld = rk.looped.as_ref().context("looped")?;
+        ld.copy_buf(rk.hip, &rk.dev.stream, m_ref, m_prev, bytes)?;
+        rk.copies += 1;
+        Ok(())
+    };
+
+    if cd_omega != 0.0 && cd_ref_first {
+        copy_m_ref(rk)?;
+    }
+
+    let core_len = ce - cs;
+    for p in 1..t_passes {
+        if cd_omega != 0.0 && !cd_ref_first && p + 1 == t_passes {
+            copy_m_ref(rk)?;
+        }
+        let entry_w = rk.looped.as_ref().context("looped")?.entries[p as usize - 1];
+        em.loop_workspace_entry(&entry_w, anchor, m_prev, x_buf, m)?;
+        rk.dev.exec(&rk.table, em)?;
+
+        for i in 0..core_len {
+            let base_l = cs + i;
+            let pool_l = super::looped::pool_index(p, base_l);
+            let (mixer_w, lora_w) = {
+                let ld = rk.looped.as_ref().context("looped")?;
+                (
+                    ld.mixers[p as usize - 1][i as usize],
+                    ld.core_loras[p as usize - 1][i as usize],
+                )
+            };
+            em.loop_cross_pass_mixer(&mixer_w, x_buf, m_prev, x_buf, m)?;
+            rk.dev.exec(&rk.table, em)?;
+
+            let st_p = match prefill_slot {
+                Some(slot) => rk.pools.seq(slot, pool_l),
+                None => rk.pools.batch(pool_l, dp),
+            };
+            let tl_p = super::looped::tier_layer_of_pool(pool_l, t_passes);
+            let o_p = layer_opt(
+                rk,
+                em,
+                base_l,
+                complete,
+                st_p,
+                LayerIn::Stream(x_buf),
+                rows,
+                cc,
+                stat,
+                false,
+                Some(lora_w),
+                tl_p,
+                true,
+                true,
+            )?;
+            let dst = if i + 1 == core_len { m_prev } else { x_buf };
+            em.materialize_fwd(&o_p.pend, m, dst)?;
+            rk.dev.exec(&rk.table, em)?;
+        }
+    }
+
+    if cd_omega != 0.0 {
+        em.loop_cd_hidden(m_prev, m_ref, m, cd_omega, cd_rms)?;
+        rk.dev.exec(&rk.table, em)?;
+    }
+
+    Ok(LayerIn::Stream(m_prev))
 }
 
 /// FN53c: the valve's device miss flag, host half -- the coherent mailbox `fn_xmiss` raises, the
@@ -7283,8 +7496,8 @@ fn prefill_with(
         )?;
         let cc = kv_consts(rk, m, lv.len + a, chunk, lv.slot)?;
         if em.ctl == Ctl::DropCarry && chunk > 0 {
-            for l in 0..LAYERS as usize {
-                if plan::kind(l as u32) != LayerKind::Qsa {
+            for l in 0..rk.pools.conv.len() {
+                if !super::looped::pool_is_qsa(l) {
                     let v = rk.pools.seq(lv.slot, l);
                     rk.pools
                         .memset(rk.hip, &rk.dev, v.h[(chunk % 2) as usize], rk.pools.hb)?;
@@ -7370,7 +7583,18 @@ fn prefill_with(
                     std::fs::write(d.join(format!("c{ci}_a{a}_m{m}_{n}.bin")), b)?;
                 }
             }
-            input = LayerIn::Pending(o.pend);
+            input = loop_after_layer(
+                rk,
+                em,
+                l,
+                complete,
+                o.pend,
+                rows,
+                cc,
+                &mut stat,
+                Some(lv.slot),
+                0,
+            )?;
         }
         let LayerIn::Pending(pend) = input else {
             unreachable!()
@@ -7876,7 +8100,10 @@ fn front_issue_at(
     let w = rk.mtp.as_ref().context("mtp")?.w;
     let n0 = em.forward_launches();
     let x = em.mtp_pre(&w, rk.emb.addr().as_u64(), hid, u64::from(mc))?;
-    super::exec::emit_layer_kv_front(em, &w.lw, &st, x, &cc)?;
+    em.kv_tl_override = Some(super::looped::total_qsa(rk.pools.passes) - 1);
+    let r_kvf = super::exec::emit_layer_kv_front(em, &w.lw, &st, x, &cc);
+    em.kv_tl_override = None;
+    r_kvf?;
     let got = em.forward_launches() - n0;
     let want = saber_kernels::fn6::MTP_PRE_LAYER_LAUNCHES as u32
         + plan::declared_qsa_kv_front(
@@ -9220,7 +9447,18 @@ fn lazy_capture(
                     }
                     let st = rk.pools.batch(l as usize, dp);
                     let o = layer(rk, em, l, complete, st, input, rows, cc, stat, false)?;
-                    input = LayerIn::Pending(o.pend);
+                    input = loop_after_layer(
+                        rk,
+                        em,
+                        l,
+                        complete,
+                        o.pend,
+                        rows,
+                        cc,
+                        stat,
+                        None,
+                        dp,
+                    )?;
                 }
                 if e > LAYERS {
                     // FN98: the head rides the step's last exec
@@ -9744,7 +9982,7 @@ fn step_body(
     for l in 0..LAYERS {
         let st = rk.pools.batch(l as usize, dp);
         let o = layer(rk, em, l, complete, st, input, rows, cc, stat, gate)?;
-        input = LayerIn::Pending(o.pend);
+        input = loop_after_layer(rk, em, l, complete, o.pend, rows, cc, stat, None, dp)?;
     }
     let LayerIn::Pending(pend) = input else {
         unreachable!()
@@ -10240,6 +10478,7 @@ pub(super) fn mtp_pass(
         em.taps.clear();
     }
     let x = em.mtp_pre(&w, emb, hid, u64::from(m))?;
+    em.kv_tl_override = Some(super::looped::total_qsa(rk.pools.passes) - 1);
     let outs = {
         let mut ar: Option<&mut dyn Reduce> = Some(&mut rk.pair);
         let mut hook = Resident(std::slice::from_ref(&w.lw));
@@ -10252,8 +10491,10 @@ pub(super) fn mtp_pass(
             &[cc],
             &mut ar,
             &mut hook,
-        )?
+        )
     };
+    em.kv_tl_override = None;
+    let outs = outs?;
     let o = outs.into_iter().next().context("one rank")?;
     let (fin, lg, strm) = emit_post_tail(rk, em, &w.fm, &o.pend, m, all_rows, tail)?;
     let got = em.forward_launches() - n0;
@@ -10341,6 +10582,7 @@ fn mtp_emit(
     let w = rk.mtp.as_ref().context("mtp")?.w;
     let n0 = em.forward_launches();
     let x = em.mtp_pre(&w, emb, hid, u64::from(m))?;
+    em.kv_tl_override = Some(super::looped::total_qsa(rk.pools.passes) - 1);
     let outs = {
         let mut ar: Option<&mut dyn Reduce> = Some(&mut rk.pair);
         let mut hook = Resident(std::slice::from_ref(&w.lw));
@@ -10353,8 +10595,10 @@ fn mtp_emit(
             &[cc],
             &mut ar,
             &mut hook,
-        )?
+        )
     };
+    em.kv_tl_override = None;
+    let outs = outs?;
     let o = outs.into_iter().next().context("one rank")?;
     let (_, lg, strm) = emit_post_tail(rk, em, &w.fm, &o.pend, m, all_rows, tail)?;
     let got = em.forward_launches() - n0;
@@ -10739,7 +10983,10 @@ fn mtp_kv_rows(
             hid + u64::from(a) * W * 2,
             u64::from(mc),
         )?;
-        super::exec::emit_layer_kv_front(em, &w.lw, &st, x, &cc)?;
+        em.kv_tl_override = Some(super::looped::total_qsa(rk.pools.passes) - 1);
+        let r_kvf = super::exec::emit_layer_kv_front(em, &w.lw, &st, x, &cc);
+        em.kv_tl_override = None;
+        r_kvf?;
         let got = em.forward_launches() - n0;
         let want = saber_kernels::fn6::MTP_PRE_LAYER_LAUNCHES as u32
             + plan::declared_qsa_kv_front(
@@ -13402,14 +13649,26 @@ pub(super) fn decode_step_with(
                 let rows = rk.rows.addr().as_u64();
                 for l in 0..LAYERS {
                     let st = rk.pools.batch(l as usize, dp);
-                    let mut out = None;
+                    let mut next_in = None;
                     let (e, g, n) = cap(rk, &mut |rk| {
-                        out = Some(layer(
+                        let o = layer(
                             rk, em, l, complete, st, input, rows, cc, &mut stat, false,
+                        )?;
+                        next_in = Some(loop_after_layer(
+                            rk,
+                            em,
+                            l,
+                            complete,
+                            o.pend,
+                            rows,
+                            cc,
+                            &mut stat,
+                            None,
+                            dp,
                         )?);
                         Ok(())
                     })?;
-                    input = LayerIn::Pending(out.context("layer")?.pend);
+                    input = next_in.context("layer")?;
                     nodes += n;
                     segs.push((e, g));
                 }
@@ -13928,11 +14187,10 @@ impl Pools {
             // FN45b2: the tier moves the sequence's page rows, no K/V byte
             k.borrow_mut().move_seq(from, to)?;
         }
-        // index 48 = the MTP drafter's own KV / indexer pools (FN15b: they move with the slot)
-        for l in 0..=LAYERS as usize {
+        // index 48 = MTP drafter; indices 49.. = extra core passes (p >= 1)
+        for l in 0..self.conv.len() {
             let (a, z) = (self.seq(from, l), self.seq(to, l));
-            let spans: Vec<(u64, u64, u64)> =
-                if l == LAYERS as usize || plan::kind(l as u32) == LayerKind::Qsa {
+            let spans: Vec<(u64, u64, u64)> = if super::looped::pool_is_qsa(l) {
                     vec![
                         (z.kv, a.kv, self.kvb_of(l)),
                         (z.ring, a.ring, RING * 256),

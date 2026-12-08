@@ -363,6 +363,9 @@ target/release/saber serve --help
 | `FN_PREFIX_TREE_CUTS` | `asst` | Assistant-boundary prefix-tree cut rule (isolated in drive-cache keys via `pcache_tree_tag`) |
 | `CHAT_TEMPLATE` | `$SABER_REPO/tools/templates/daisyrose_trailing_system.jinja` | Trailing-system template passed as `--fn-chat-template` |
 | `FN_OUT` | `$SABER_SHARED/serve-flashnext/run` | Engine result/output directory |
+| `FN_LOOP_ADAPTER` | Unset | Optional Looped-Qwen3.8-Flash-Next adapter `ckpt_final.safetensors` (`--fn-loop-adapter`) |
+| `FN_LOOP_PASSES` | `2` (when adapter set) | Recurrent loop pass count `T >= 2` (`--fn-loop-passes`) |
+| `FN_LOOP_CD_OMEGA` | `0.0` | Optional contrastive-decoding weight across loop passes (`--fn-loop-cd-omega`) |
 | `HIP_DEVICES` | `0,1` | Exactly two physical HIP device indices |
 | `HOST` | `127.0.0.1` | HTTP bind address passed as `--fn-host` |
 | `MODEL` | `Qwen3.8-Flash-Next` | Served model ID passed as `--fn-served-name` |
@@ -391,6 +394,9 @@ Useful pass-through serving options:
 | `--fn-thinking on\|off` | `on` | Default thinking behavior; requests can override it |
 | `--fn-prefix-tree off` | On in the agent-default boot | Disable the tiered prefix tree |
 | `--fn-vision off\|lazy\|on` | Lazy where supported | Vision mode; text-only is `off` |
+| `--fn-loop-adapter FILE` | None | Load a `Looped-Qwen3.8-Flash-Next` recurrent-depth adapter (auto-disables prefix tree/pcache) |
+| `--fn-loop-passes T` | `2` | Number of recurrent passes through layers `16..31` when `--fn-loop-adapter` is set |
+| `--fn-loop-cd-omega W` | `0.0` | Optional hidden-state contrastive-decoding scale between final and penultimate loop passes |
 | `--fn-image-cache on\|off` | `on` | Content-hash image prompts in the prefix cache |
 | `--fn-kv-ram-gib N` | Derived | Explicit pinned-RAM KV slab per rank; replaces lazy/admission-slab defaults |
 | `--fn-kv-pcache-gib N` | `16` with prefix tree | Drive prompt-cache size per rank in GiB |
@@ -540,7 +546,14 @@ released.
 ./target/release/saber qwen4-dflash2-pack \
   --checkpoint /srv/models/radconv/qwen4-35b-a3b-dflash2 \
   --out /srv/models/saber-models/saber-packs/qwen4-35b-a3b-dflash2
+
+# Optional: pack BF16 native vision tower from unsloth/Qwen4-35B-A3B-GGUF mmproj-F32.gguf
+./target/release/saber qwen4-pack-vision \
+  --gguf /path/to/mmproj-F32.gguf \
+  --out /srv/models/saber-models/saber-packs/qwen4-35b-a3b-mxfp4-w4a8/vision
 ```
+
+When `<pack>/vision/rank0.pack` is present, `tools/serve_qwen4_native.sh` auto-enables native multimodal `image_url` serving (`852 MiB`/rank BF16, 3D M-RoPE); pass `--no-vision` (or `USE_VISION=0`) to disable or `--vision-max-patches N` (`VISION_MAX_PATCHES`) to cap image patch count.
 
 ### Capabilities and measured performance
 

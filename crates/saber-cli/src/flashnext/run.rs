@@ -286,12 +286,14 @@ impl FnFlags {
             );
         }
         ensure!(
-            self.fn_prefix_tree_cuts == "today" || self.prefix_tree(),
+            self.fn_prefix_tree_cuts == "today" || self.prefix_tree() || self.loop_active(),
             "--fn-prefix-tree-cuts {}: the tree is off (--fn-prefix-tree on --fn-serve PORT)",
             self.fn_prefix_tree_cuts
         );
         ensure!(
-            self.fn_prefix_tree_end == DEFAULT_FN_PREFIX_TREE_END || self.prefix_tree(),
+            self.fn_prefix_tree_end == DEFAULT_FN_PREFIX_TREE_END
+                || self.prefix_tree()
+                || self.loop_active(),
             "--fn-prefix-tree-end {}: the tree is off (--fn-prefix-tree on --fn-serve PORT)",
             self.fn_prefix_tree_end
         );
@@ -386,12 +388,13 @@ impl FnFlags {
     #[must_use]
     pub fn kv_geom_for(&self, max_ctx: u32, first: u32) -> Option<super::kvwire::KvGeom> {
         self.kv_tier().then(|| {
-            let mut g = super::kvwire::KvGeom::new_dt(
+            let mut g = super::kvwire::KvGeom::new_dt_layers(
                 max_ctx,
                 self.max_chunk(),
                 self.fn_kv_hot_gib,
                 self.fn_kv_ram_gib,
                 self.kv_dtype(),
+                super::looped::total_qsa(self.loop_passes()),
             );
             let mut lent = 0;
             if self.vram_elastic() {
@@ -444,7 +447,7 @@ impl FnFlags {
     /// `--no-fn-kv-pcache` (None = off).
     #[must_use]
     pub fn pcache_gib(&self) -> Option<f64> {
-        if self.no_fn_kv_pcache {
+        if self.no_fn_kv_pcache || self.loop_active() {
             return None;
         }
         if self.prefix_tree() {
@@ -466,6 +469,9 @@ impl FnFlags {
     /// `--warm-prompts`).
     #[must_use]
     pub fn prefix_tree(&self) -> bool {
+        if self.loop_active() {
+            return false;
+        }
         self.fn_serve.is_some()
             && match self.fn_prefix_tree.as_deref() {
                 Some(v) => v == "on",
@@ -1832,6 +1838,18 @@ pub struct FnFlags {
     /// FN69: the merge law's bar -- the match length (extended backwards) the lookup needs.
     #[arg(long, default_value_t = 3)]
     pub spec_lookup_min_match: u32,
+    /// Flash-Next recurrent-depth adapter checkpoint (`ckpt_final.safetensors` from
+    /// `alesha-pro/Looped-Qwen3.8-Flash-Next`; sibling `.json` auto-read). Absent = stock base model.
+    #[arg(long, alias = "loop-adapter")]
+    pub fn_loop_adapter: Option<PathBuf>,
+    /// Number of core passes `T >= 1` when `--fn-loop-adapter` is set (default `2`; `1` = exact
+    /// unmodified stock Flash-Next bypass).
+    #[arg(long, alias = "loop-passes")]
+    pub fn_loop_passes: Option<u32>,
+    /// Optional `LoopCD-Hidden` extrapolation weight override (`0.0` = disabled, default from
+    /// adapter `.json`).
+    #[arg(long, alias = "loop-cd-omega")]
+    pub fn_loop_cd_omega: Option<f32>,
     #[command(flatten)]
     pub xtier: XtierFlags,
 }
@@ -1851,6 +1869,32 @@ impl FnFlags {
         saber_engine::LookupConfig::parse(&self.spec_lookup_ngram, self.spec_lookup_min_match)
             .map(Some)
             .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// Active recurrent-depth pass count (`1` when no `--fn-loop-adapter` is set).
+    #[must_use]
+    pub fn loop_passes(&self) -> u32 {
+        if self.fn_loop_adapter.is_some() {
+            self.fn_loop_passes.unwrap_or(2)
+        } else {
+            1
+        }
+    }
+
+    /// Whether recurrent-depth looping (`T > 1`) is active.
+    #[must_use]
+    pub fn loop_active(&self) -> bool {
+        self.fn_loop_adapter.is_some() && self.loop_passes() > 1
+    }
+
+    /// Resolve the adapter's [`super::looped::LoopConfig`] when `--fn-loop-adapter` is set and
+    /// `T > 1` (`Ok(None)` for stock bypass or `T == 1`).
+    pub fn loop_config(&self) -> anyhow::Result<Option<super::looped::LoopConfig>> {
+        let Some(p) = self.fn_loop_adapter.as_deref() else {
+            return Ok(None);
+        };
+        let cfg = super::looped::LoopConfig::load(p, self.fn_loop_passes, self.fn_loop_cd_omega)?;
+        Ok(cfg.active().then_some(cfg))
     }
 }
 
@@ -5398,6 +5442,7 @@ pub fn exact_runtime(
         f.kv_dtype(),
         f.kv_mtp_dtype(),
         f.pools_layout(),
+        f.loop_passes(),
     );
     let (h, w, rows) = (super::exec::H, super::exec::W, u64::from(f.max_chunk()));
     let mtp = if f.fn_mtp.on() || f.fn_mtp_ref.is_some() {
@@ -5425,6 +5470,18 @@ pub fn exact_runtime(
         // FN68d: both tiers' (the MTP layer's twin beside the main)
         kvc.push(mk(saber_mem::kv_tier::KV_HOT, g.hot_alloc_all()));
         kvc.push(mk(saber_mem::kv_tier::KV_INDEX, g.table_bytes_all()));
+    }
+    if f.loop_active() {
+        let passes = f.loop_passes();
+        let omega = f
+            .loop_config()
+            .ok()
+            .flatten()
+            .map_or(f.fn_loop_cd_omega.unwrap_or(0.0), |c| c.loop_cd_omega);
+        let bufs = super::looped::persistent_buf_bytes(f.max_chunk(), passes, omega);
+        // Conservative per-rank budget for pre-folded entry/mixer FP32 + sharded BF16 LoRAs
+        let weights = u64::from(passes - 1) * (192 << 20) + (16 << 20);
+        kvc.push(mk("fn.loop", bufs + weights));
     }
     Ok(vec![
         mk("fn.pools", pools),
