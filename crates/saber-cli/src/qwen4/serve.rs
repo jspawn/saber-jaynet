@@ -12,8 +12,8 @@ use saber_exec::{LaunchCounters, LaunchCtx, Launcher, RankPeer};
 use saber_hip::{HipThread, Stream, StreamFlags};
 use saber_serve::detok::ModelCodec;
 use saber_serve::engine::{
-    Engine, EngineError, EngineRequest, EngineStats, FinishReason, ModelInfo, RequestId,
-    SampledLogprobs, StepEvent, Submission,
+    Engine, EngineError, EngineRequest, EngineStats, FinishReason, ImageBatch, ModelInfo,
+    RequestId, SampledLogprobs, StepEvent, Submission, TEXT_ONLY_REFUSAL,
 };
 use saber_serve::sampler::{PenaltyContext, RowParams, Sampler, SeededNoise};
 use saber_serve::sampling::{DefaultSampling, SamplingParams};
@@ -24,6 +24,9 @@ use saber_serve::state::{
 use super::dflash2::CoupleParams;
 use super::exec::{
     accepted_draft_count, connect_peer, load_plugins, ExecArgs, Qwen4Runtime, DFLASH_BLOCK,
+};
+use super::vision::{
+    decode_vision_frame, encode_vision_frame, tower_groups, Qwen4ImgFacts, Qwen4Vision,
 };
 
 #[derive(Debug, Clone)]
@@ -36,6 +39,8 @@ pub struct ServeArgs {
     pub spec_couple: bool,
     pub spec_verify_width: usize,
     pub spec_sampled_width: usize,
+    pub no_vision: bool,
+    pub vision_max_patches: u32,
 }
 
 const COMMIT_TAG: u32 = 0x8000_0000;
@@ -59,11 +64,13 @@ const CMD_CAPTURE: u8 = 3;
 const CMD_PREFILL: u8 = 4;
 const CMD_DECODE_STEP: u8 = 5;
 const CMD_SPEC_STEP: u8 = 6;
+const CMD_ENCODE_VISION: u8 = 7;
 
 #[derive(Debug)]
 struct Job {
     id: RequestId,
     request: EngineRequest,
+    images: Option<(ImageBatch, Qwen4ImgFacts)>,
     events: tokio::sync::mpsc::Sender<StepEvent>,
 }
 
@@ -74,6 +81,8 @@ struct Qwen4Engine {
     next_id: AtomicU64,
     running: Arc<AtomicU64>,
     aborted: Arc<Mutex<BTreeSet<RequestId>>>,
+    has_vision: bool,
+    vision_max_patches: u32,
 }
 
 impl Qwen4Engine {
@@ -82,6 +91,8 @@ impl Qwen4Engine {
         model: ModelInfo,
         running: Arc<AtomicU64>,
         aborted: Arc<Mutex<BTreeSet<RequestId>>>,
+        has_vision: bool,
+        vision_max_patches: u32,
     ) -> Self {
         Self {
             tx,
@@ -89,12 +100,12 @@ impl Qwen4Engine {
             next_id: AtomicU64::new(1),
             running,
             aborted,
+            has_vision,
+            vision_max_patches,
         }
     }
-}
 
-impl Engine for Qwen4Engine {
-    fn submit(&self, request: EngineRequest) -> Result<Submission, EngineError> {
+    fn validate_request(&self, request: &EngineRequest) -> Result<(), EngineError> {
         if request.prompt_token_ids.is_empty() {
             return Err(EngineError::Other("empty prompts are not supported".into()));
         }
@@ -116,12 +127,21 @@ impl Engine for Qwen4Engine {
                 message: "Qwen4 does not expose prompt logprobs".into(),
             });
         }
+        Ok(())
+    }
+
+    fn enqueue(
+        &self,
+        request: EngineRequest,
+        images: Option<(ImageBatch, Qwen4ImgFacts)>,
+    ) -> Result<Submission, EngineError> {
         let id = RequestId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (events, receiver) = tokio::sync::mpsc::channel(16);
         self.tx
             .send(Job {
                 id,
                 request,
+                images,
                 events,
             })
             .map_err(|_| EngineError::ShuttingDown)?;
@@ -133,6 +153,32 @@ impl Engine for Qwen4Engine {
             id,
             events: Box::pin(stream),
         })
+    }
+}
+
+impl Engine for Qwen4Engine {
+    fn submit(&self, request: EngineRequest) -> Result<Submission, EngineError> {
+        self.validate_request(&request)?;
+        self.enqueue(request, None)
+    }
+
+    fn submit_with_images(
+        &self,
+        request: EngineRequest,
+        images: ImageBatch,
+    ) -> Result<Submission, EngineError> {
+        if !self.has_vision {
+            return Err(EngineError::Unsupported {
+                param: "image",
+                message: TEXT_ONLY_REFUSAL.to_owned(),
+            });
+        }
+        self.validate_request(&request)?;
+        let facts = Qwen4ImgFacts::from_prompt(&request.prompt_token_ids, &images.grids)
+            .map_err(|e| EngineError::Other(e.to_string()))?;
+        tower_groups(&images.grids, self.vision_max_patches)
+            .map_err(|e| EngineError::Other(e.to_string()))?;
+        self.enqueue(request, Some((images, facts)))
     }
 
     fn abort(&self, id: RequestId) {
@@ -474,6 +520,7 @@ fn follower_loop(
     launcher: &mut Launcher,
     peer: &mut RankPeer,
     rt: &mut Qwen4Runtime,
+    mut vision: Option<Qwen4Vision<'_>>,
 ) -> anyhow::Result<()> {
     loop {
         let frame = match peer.exchange().xchg_bytes("qwen4.serve.cmd", &[]) {
@@ -487,6 +534,15 @@ fn follower_loop(
         match cmd {
             CMD_STOP => return Ok(()),
             CMD_RESET => rt.reset_slot(hip, stream, slot)?,
+            CMD_ENCODE_VISION => {
+                let vframe = peer.exchange().xchg_bytes("qwen4.vision", &[])?;
+                let (facts, grids, pixels) = decode_vision_frame(&vframe)?;
+                let vis = vision
+                    .as_mut()
+                    .context("qwen4 follower received CMD_ENCODE_VISION without vision tower")?;
+                let (epoch, _toks) = vis.encode(hip, stream, &grids, &pixels)?;
+                rt.set_slot_vision(slot, facts.mrope(), epoch);
+            }
             CMD_RESTORE => {
                 let _ = rt.restore_prefix(hip, stream, slot, &toks)?;
             }
@@ -498,7 +554,19 @@ fn follower_loop(
                 let fast_greedy = (flag & 2) != 0;
                 let use_seam = (flag & 4) != 0;
                 rt.forward_step(
-                    hip, stream, ctx, launcher, peer, slot, &toks, pos, false, true, false, None,
+                    hip,
+                    stream,
+                    ctx,
+                    launcher,
+                    peer,
+                    slot,
+                    &toks,
+                    pos,
+                    false,
+                    true,
+                    false,
+                    vision.as_ref(),
+                    None,
                 )?;
                 if need_head {
                     rt.head_rows(hip, stream, ctx, launcher, toks.len() - 1, 1)?;
@@ -517,6 +585,7 @@ fn follower_loop(
                 let use_seam = (flag & 4) != 0;
                 rt.forward_step(
                     hip, stream, ctx, launcher, peer, slot, &toks, pos, true, true, true, None,
+                    None,
                 )?;
                 rt.slots[slot].gdn_naccept = 1;
                 if fast_greedy {
@@ -545,7 +614,7 @@ fn follower_loop(
                 verify_in.extend_from_slice(&drafts);
                 rt.forward_step_with_ple(
                     hip, stream, ctx, launcher, slot, &verify_in, &ple_bytes, pos, true, true,
-                    None,
+                    None, None,
                 )?;
                 let committed = if fast_greedy {
                     let _ = rt.pick_greedy_rows(hip, stream, peer, verify_w)?;
@@ -587,10 +656,23 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
     let launch_counters = LaunchCounters::new();
     let mut launcher = Launcher::new("qwen4-serve", &launch_counters);
     let mut rt = Qwen4Runtime::load(hip, &stream, &args.exec, rank, &mut peer)?;
+    let mut vision = if !args.no_vision && Qwen4Vision::pack_has_vision(&args.exec.pack) {
+        let vis_table = plugins.functions(hip)?;
+        let v = Qwen4Vision::boot(hip, vis_table, &args.exec.pack, rank, args.vision_max_patches)?;
+        if rank == 0 {
+            eprintln!(
+                "qwen4-serve: native vision enabled (out_hidden=2048, max_patches={})",
+                args.vision_max_patches
+            );
+        }
+        Some(v)
+    } else {
+        None
+    };
     exchange.set_read_timeout(None)?;
 
     if rank != 0 {
-        return follower_loop(hip, &stream, &ctx, &mut launcher, &mut peer, &mut rt);
+        return follower_loop(hip, &stream, &ctx, &mut launcher, &mut peer, &mut rt, vision);
     }
 
     let tokenizer = Arc::new(
@@ -626,13 +708,16 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
         root: args.exec.pack.display().to_string(),
         eos_token_ids: eos_token_ids.clone(),
     };
+    let has_vision = vision.is_some();
     let engine = Arc::new(Qwen4Engine::new(
         tx.clone(),
         info,
         Arc::clone(&running),
         Arc::clone(&aborted),
+        has_vision,
+        args.vision_max_patches,
     ));
-    let state = ServerState::builder(engine, Arc::new(ModelCodec::new(tokenizer)), renderer)
+    let mut state_builder = ServerState::builder(engine, Arc::new(ModelCodec::new(tokenizer)), renderer)
         .reasoning_parser(ReasoningParserKind::Qwen3)
         .tool_parser(ToolParserKind::Qwen3Coder)
         .enable_auto_tool_choice(true)
@@ -641,8 +726,11 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
             temperature: 0.0,
             ..DefaultSampling::STOCK
         })
-        .vocab_size(rt.config.vocab_size as usize)
-        .build();
+        .vocab_size(rt.config.vocab_size as usize);
+    if has_vision {
+        state_builder = state_builder.vision(args.vision_max_patches, 16);
+    }
+    let state = state_builder.build();
     let http = spawn_http(args.host.clone(), args.port, state)?;
     drop(tx);
 
@@ -667,9 +755,11 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
             }
         }
         while !free_slots.is_empty() && !pending.is_empty() {
-            let job = pending.pop_front().unwrap();
+            let mut job = pending.pop_front().unwrap();
             let slot = free_slots.pop().unwrap();
-            let prefilled = if prefix_enabled {
+            let job_images = job.images.take();
+            let has_job_images = job_images.is_some();
+            let prefilled = if prefix_enabled && !has_job_images {
                 let _ = peer.exchange().xchg_bytes(
                     "qwen4.serve.cmd",
                     &encode_cmd(CMD_RESTORE, slot, 0, 0, 0.0, &job.request.prompt_token_ids),
@@ -685,11 +775,24 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                 )?;
                 rt.reset_slot(hip, &stream, slot)?;
             }
+            if let Some((batch, facts)) = job_images {
+                let vframe = encode_vision_frame(&facts, &batch.grids, &batch.pixel_values);
+                let _ = peer.exchange().xchg_bytes(
+                    "qwen4.serve.cmd",
+                    &encode_cmd(CMD_ENCODE_VISION, slot, 0, 0, 0.0, &[]),
+                )?;
+                let _ = peer.exchange().xchg_bytes("qwen4.vision", &vframe)?;
+                let vis = vision
+                    .as_mut()
+                    .context("qwen4 rank0 vision tower missing for image request")?;
+                let (epoch, _toks) = vis.encode(hip, &stream, &batch.grids, &batch.pixel_values)?;
+                rt.set_slot_vision(slot, facts.mrope(), epoch);
+            }
             let id = job.id;
             let mut st = RequestState::new(job, slot, args.exec.max_ctx);
             st.prefilled = prefilled;
             st.initial_cached = prefilled;
-            if prefix_enabled {
+            if prefix_enabled && !has_job_images {
                 st.capture_cuts = prefix_capture_points(&st.prompt, prefilled, &prefix_markers);
                 st.cached_tokens = Some(prefilled as u32);
             }
@@ -761,6 +864,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                         false,
                         true,
                         false,
+                        vision.as_ref(),
                         None,
                     )?;
                     st.prefilled = end;
@@ -920,6 +1024,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                             true,
                             true,
                             None,
+                            None,
                         )?;
                         let t_s2 = if let Some(t1) = t_s1 {
                             hip.sync_stream(&stream)?;
@@ -1070,6 +1175,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                             true,
                             true,
                             true,
+                            None,
                             None,
                         )?;
                         rt.slots[st.slot].gdn_naccept = 1;

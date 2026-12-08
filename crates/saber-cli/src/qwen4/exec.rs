@@ -703,6 +703,8 @@ pub(super) struct SlotState {
     pub ple_has_init: bool,
     pub ple_drop: i32,
     pub gdn_naccept: i32,
+    pub mrope: Option<saber_exec::mrope::MropePositions>,
+    pub img_epoch: u64,
 }
 
 impl SlotState {
@@ -713,6 +715,8 @@ impl SlotState {
             ple_has_init: false,
             ple_drop: 0,
             gdn_naccept: 1,
+            mrope: None,
+            img_epoch: 0,
         }
     }
 
@@ -1669,10 +1673,14 @@ impl Qwen4Runtime {
             for (i, &t) in tokens.iter().enumerate() {
                 buf[l.tokens + i * 4..l.tokens + (i + 1) * 4].copy_from_slice(&t.to_le_bytes());
             }
-            for s in 0..3 {
-                for r in 0..rows {
+            let mrope = self.slots[slot].mrope.as_ref();
+            for r in 0..rows {
+                let p3 = mrope.map_or([(position + r) as i64; 3], |mr| {
+                    mr.at((position + r) as u32)
+                });
+                for s in 0..3 {
                     let off = l.pos3 + (s * rows + r) * 8;
-                    buf[off..off + 8].copy_from_slice(&((position + r) as i64).to_le_bytes());
+                    buf[off..off + 8].copy_from_slice(&p3[s].to_le_bytes());
                 }
             }
             for r in 0..rows {
@@ -2703,6 +2711,16 @@ impl Qwen4Runtime {
             .reduce(stream, ctx, launcher, &self.buffers, "moe", "blk", rows * H)
     }
 
+    pub(super) fn set_slot_vision(
+        &mut self,
+        slot: usize,
+        mrope: saber_exec::mrope::MropePositions,
+        img_epoch: u64,
+    ) {
+        self.slots[slot].mrope = Some(mrope);
+        self.slots[slot].img_epoch = img_epoch;
+    }
+
     /// Execute one target forward step over `tokens` at `position` (`decode = true` for 1..=8 verify/decode).
     /// When `with_head` is true, also runs `head_rows(0, rows)` inside the same captured HIP Graph
     /// so decode/verify + `lm_head` + `argmax` execute as a single `hipGraphLaunch`.
@@ -2719,6 +2737,7 @@ impl Qwen4Runtime {
         decode: bool,
         advance_ple_ctx: bool,
         with_head: bool,
+        vision: Option<&super::vision::Qwen4Vision<'_>>,
         quality_traces: Option<&mut Vec<Vec<u8>>>,
     ) -> anyhow::Result<()> {
         let ple_bytes = self.gather_ple_bytes(peer, slot, tokens, advance_ple_ctx)?;
@@ -2733,6 +2752,7 @@ impl Qwen4Runtime {
             position,
             decode,
             with_head,
+            vision,
             quality_traces,
         )
     }
@@ -2749,6 +2769,7 @@ impl Qwen4Runtime {
         position: usize,
         decode: bool,
         with_head: bool,
+        vision: Option<&super::vision::Qwen4Vision<'_>>,
         mut quality_traces: Option<&mut Vec<Vec<u8>>>,
     ) -> anyhow::Result<()> {
         let rows = tokens.len();
@@ -2791,6 +2812,7 @@ impl Qwen4Runtime {
                     true,
                     &tap_layers,
                     None,
+                    None,
                 )?;
                 self.warmed_decode.insert(warm_key);
             } else {
@@ -2811,6 +2833,7 @@ impl Qwen4Runtime {
                         qsa_band,
                         true,
                         &tap_layers,
+                        None,
                         None,
                     );
                     let graph = match hip.end_capture(stream) {
@@ -2844,6 +2867,7 @@ impl Qwen4Runtime {
                 qsa_band,
                 with_head,
                 &tap_layers,
+                vision,
                 quality_traces.as_deref_mut(),
             )?;
         }
@@ -2879,9 +2903,20 @@ impl Qwen4Runtime {
         qsa_band: usize,
         with_head: bool,
         tap_layers: &[u32],
+        vision: Option<&super::vision::Qwen4Vision<'_>>,
         mut quality_traces: Option<&mut Vec<Vec<u8>>>,
     ) -> anyhow::Result<()> {
         self.embed_tokens_body(stream, ctx, launcher, rows, "emb")?;
+        if !decode {
+            if let Some(mrope) = &self.slots[slot].mrope {
+                let runs = mrope.scatter_runs(position as u32, rows as u32);
+                if !runs.is_empty() {
+                    let vis = vision.context("qwen4 vision tower missing for image prompt")?;
+                    let emb_ptr = self.buffers.get("emb")?;
+                    vis.scatter(hip, stream, self.slots[slot].img_epoch, &runs, emb_ptr)?;
+                }
+            }
+        }
 
         // Ping-pong hid0 / hid1 and hc_inj0 / hc_inj1.
         let mut cur_hid = "hid0";
@@ -3994,6 +4029,7 @@ pub fn run(hip: &HipThread, args: &ExecArgs) -> anyhow::Result<Vec<u32>> {
             false,
             true,
             false,
+            None,
             if is_last { traces.as_mut() } else { None },
         )?;
         pos += chunk;
@@ -4054,6 +4090,7 @@ pub fn run(hip: &HipThread, args: &ExecArgs) -> anyhow::Result<Vec<u32>> {
                 true,
                 true,
                 None,
+                None,
             )?;
             let target_toks = rt.pick_greedy_rows(hip, &stream, &mut peer, verify_w)?;
             let acc_drafts = accepted_draft_count(&target_toks, &drafts);
@@ -4096,6 +4133,7 @@ pub fn run(hip: &HipThread, args: &ExecArgs) -> anyhow::Result<Vec<u32>> {
                 true,
                 true,
                 true,
+                None,
                 None,
             )?;
             rt.slots[0].gdn_naccept = 1;

@@ -1745,8 +1745,30 @@ enum Cmd {
         /// Target verify width (anchor + drafts, 2..=8) for sampled (T > 0) DFlash2 steps.
         #[arg(long, default_value_t = 5)]
         spec_sampled_width: usize,
+        /// Disable native vision even when `<pack>/vision/rank0.pack` is present.
+        #[arg(long)]
+        no_vision: bool,
+        /// Vision tower arena patch cap (default 16384 patches = 4096 image tokens).
+        #[arg(long, default_value_t = 16384)]
+        vision_max_patches: u32,
         #[arg(long, default_value = DEFAULT_HIP_SONAME, help = HIP_LIB_HELP)]
         hip_lib: String,
+    },
+
+    /// Pack a standalone Qwen4 `mmproj-F32.gguf` into `<pack>/vision/{rank0,rank1}.pack` (BF16).
+    Qwen4PackVision {
+        #[arg(
+            long,
+            default_value = "/srv/models/saber-models/saber-packs/qwen4-35b-a3b-mxfp4-w4a8"
+        )]
+        pack: PathBuf,
+        #[arg(
+            long,
+            default_value = "/srv/models/unsloth/Qwen4-35B-A3B-GGUF/mmproj-F32.gguf"
+        )]
+        mmproj: PathBuf,
+        #[arg(long)]
+        force: bool,
     },
 
     /// FN50: add Qwen's first-party fp8 MTP experts to a Flash-Next pack as an ADDITIONAL file per
@@ -5318,6 +5340,8 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             no_spec_couple,
             spec_verify_width,
             spec_sampled_width,
+            no_vision,
+            vision_max_patches,
             hip_lib,
         } => {
             anyhow::ensure!(
@@ -5363,10 +5387,20 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                     spec_couple: !no_spec_couple,
                     spec_verify_width: spec_verify_width.clamp(2, 8),
                     spec_sampled_width: spec_sampled_width.clamp(2, 8),
+                    no_vision,
+                    vision_max_patches,
                 },
             );
             drop(hip);
             result
+        }
+        Cmd::Qwen4PackVision {
+            pack,
+            mmproj,
+            force,
+        } => {
+            qwen4::vision::build_from_gguf(&pack, &mmproj, force)?;
+            Ok(())
         }
         Cmd::FlashnextPack {
             pack,

@@ -22,6 +22,8 @@ pub const PROD_RULES_TEXT: &str = include_str!("../rules/vision_gfx1201.toml");
 pub const PLUGIN: &str = "vision";
 /// FN55: Flash-Next's `vision_config.out_hidden_size` (its text hidden).
 pub const FLASHNEXT_OUT_HIDDEN: u32 = 2560;
+/// Qwen4-35B-A3B's `vision_config.out_hidden_size` (its text hidden, H=2048).
+pub const QWEN4_OUT_HIDDEN: u32 = 2048;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct VisionModel {
@@ -128,6 +130,16 @@ impl VisionRules {
         let mut r = Self::prod()?;
         r.name = "vision-gfx1201-flashnext".to_owned();
         r.model.out_hidden = FLASHNEXT_OUT_HIDDEN;
+        Ok(r)
+    }
+
+    /// Qwen4-35B-A3B's vision tower -- identical ViT architecture and kernels to the 27B/Flash-Next
+    /// tower (`depth=27, hidden=1152, heads=16, intermediate=4304, patch=16, temporal_patch=2,
+    /// spatial_merge=2`), with merger output width [`QWEN4_OUT_HIDDEN`] (2,048).
+    pub fn qwen4() -> Result<Self> {
+        let mut r = Self::prod()?;
+        r.name = "vision-gfx1201-qwen4".to_owned();
+        r.model.out_hidden = QWEN4_OUT_HIDDEN;
         Ok(r)
     }
 
@@ -1447,5 +1459,19 @@ mod tests {
         // row 1 is (h=0, w=1): h half unchanged, w half rotated
         assert_eq!(cos[36], bf16_bits(1.0));
         assert_ne!(cos[36 + 18], bf16_bits(1.0));
+    }
+
+    #[test]
+    fn qwen4_tower_differs_from_27b_only_at_the_merger_out() {
+        let p = VisionRules::prod().unwrap();
+        let q = VisionRules::qwen4().unwrap();
+        assert_eq!(q.model.out_hidden, QWEN4_OUT_HIDDEN);
+        assert_eq!(q.model.depth, p.model.depth);
+        assert_eq!(q.model.hidden, p.model.hidden);
+        assert_eq!(q.records().len(), 333);
+        let plan = plan_tower(&q, &[g(1, 48, 48)]).unwrap();
+        assert_eq!(plan.tokens, 576);
+        let arena = tower_arena(&q, 16_384).unwrap();
+        assert!(arena.bytes > 0);
     }
 }

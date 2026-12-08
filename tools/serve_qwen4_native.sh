@@ -17,6 +17,8 @@ PLE_CACHE_MIB=${PLE_CACHE_MIB:-4096}
 PLE_QD=${PLE_QD:-32}
 SERVED_NAME=${SERVED_NAME:-qwen4-35b-a3b}
 USE_DFLASH2=${USE_DFLASH2:-1}
+USE_VISION=${USE_VISION:-1}
+VISION_MAX_PATCHES=${VISION_MAX_PATCHES:-16384}
 ROCM=${ROCM_PATH:-/opt/rocm}
 DRY_RUN=0
 EXTRA_ARGS=()
@@ -66,6 +68,12 @@ CMD=(
 
 if [[ "$USE_DFLASH2" == "1" && -n "$DFLASH2_PACK" ]]; then
   CMD+=(--dflash2-pack "$DFLASH2_PACK")
+fi
+
+if [[ "$USE_VISION" == "0" ]]; then
+  CMD+=(--no-vision)
+else
+  CMD+=(--vision-max-patches "$VISION_MAX_PATCHES")
 fi
 
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
