@@ -622,6 +622,16 @@ impl FnFlags {
             && self.fn_poison_step.is_none()
             && !self.fn_diag_alias_ram
     }
+
+    /// Whether the FN43 prefill staging ring may stand at this boot.
+    /// Looped Flash-Next re-enters core layers `16..31` after layer `31`, by which point the
+    /// single-pass staging ring has already reused those buffer slots for layers `32..47` and
+    /// raced with async SDMA copies; standing the ring down keeps those slots permanently in the
+    /// resident VRAM expert tier while leaving `--fn-vision` unaffected.
+    #[must_use]
+    pub fn stage_ring_ok(&self) -> bool {
+        self.ring_default_ok() && !self.loop_active()
+    }
 }
 /// Positions the cos/sin table covers at least (FN19: the long-context contexts; 8 MiB of bf16 a
 /// rank). FN51: a boot whose pools' context is longer covers its context ([`rope_pos`]); a row of
@@ -6419,7 +6429,7 @@ pub fn plan_boot_at(
         // FN43: the staging ring comes out of the ledger's slots (line `xtier.stage_ring`) and
         // is LENT back to the tier while no staged pass runs: the L2 covers every record outside
         // the STATIC slots (a lent slot is inclusive: its record keeps its RAM shadow)
-        let ring = f.xtier.stage_ring_slots(f.ring_default_ok(), f.max_chunk());
+        let ring = f.xtier.stage_ring_slots(f.stage_ring_ok(), f.max_chunk());
         if ring > 0 {
             *b = b
                 .clone()
@@ -6432,7 +6442,7 @@ pub fn plan_boot_at(
                 .resolve(
                     (b.slots + b.stage_slots) as u32,
                     l2 as u32,
-                    f.ring_default_ok(),
+                    f.stage_ring_ok(),
                     f.max_chunk(),
                 )
                 .map_err(anyhow::Error::msg)?,
@@ -6621,9 +6631,11 @@ pub fn plan_boot_at(
             !f.fn_one_process
                 && f.fn_poison.is_none()
                 && f.fn_poison_step.is_none()
-                && !f.fn_diag_alias_ram,
-            "--xtier-stage (FN43's ring) runs in the worker form without the poison arms and the \
-             FN30b alias (they write / re-point the ring's lent slots)"
+                && !f.fn_diag_alias_ram
+                && !f.loop_active(),
+            "--xtier-stage (FN43's ring) runs in the worker form without the poison arms, the \
+             FN30b alias, or --fn-loop-adapter (single-pass ring slots are overwritten before \
+             recurrent core passes)"
         );
         ensure!(
             laws.iter()

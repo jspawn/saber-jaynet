@@ -5966,6 +5966,9 @@ fn ring_boot(
 /// ledger moved); any other pass lends it again (EMPTY: the insert law fills it behind that
 /// step's fence, after the ring's copies on the one copy stream). Returns whether the pass stages.
 fn ring_for(rk: &mut Rank<'_, '_>, rows: u32, prefill: bool) -> anyhow::Result<bool> {
+    if rk.looped.is_some() {
+        return Ok(false);
+    }
     let Some(r) = rk.ring.as_mut() else {
         return Ok(false);
     };
@@ -19832,8 +19835,8 @@ fn kv_pages_lines(rk: &Rank<'_, '_>) -> anyhow::Result<()> {
         })
     };
     for slot in 0..=MAX_SEQS {
-        for l in 0..=LAYERS as usize {
-            let Some(tl) = super::kvwire::tier_layer(l as i32) else {
+        for l in 0..super::looped::pool_len(rk.pools.passes) {
+            let Some(tl) = super::looped::tier_layer_of_pool(l, rk.pools.passes) else {
                 continue;
             };
             // FN68d: the MTP layer's pages at its own dtype
