@@ -4421,6 +4421,61 @@ mod tests {
             .experts_macaq()
             .experts_macaq_shared();
         assert!(!dsh.mtp_form().xmq_sh && !dsh.mtp_form().xmq);
+        // Looped Flash-Next + MACaQ: both MACFN3b (`moe_experts_macaq`) and MACFN5
+        // (`moe_experts_macaq_shq`) must apply `shared_gu` before SiLU and `shared_down` before
+        // combine, accounting for `mq3_added` and `loop_added` independently.
+        let sl_gu = super::super::looped::LoraSliceW {
+            a: 1 << 36,
+            b_t: 2 << 36,
+            r: 16,
+            k: 4096,
+            n: 320,
+            col_off: 0,
+        };
+        let sl_dn = super::super::looped::LoraSliceW {
+            a: 3 << 36,
+            b_t: 4 << 36,
+            r: 16,
+            k: 320,
+            n: 4096,
+            col_off: 0,
+        };
+        let lora = super::super::looped::LayerLoraW {
+            shared_gu: [Some(sl_gu), Some(super::super::looped::LoraSliceW { col_off: 320, ..sl_gu })],
+            shared_down: Some(sl_dn),
+            ..Default::default()
+        };
+        for (shq, want_mq3, silu_sym) in [
+            (false, 3u32, moe::MACFN3_SILU_MX_SYMBOL),
+            (true, 1u32, moe::MACFN3_SILU_SYMBOL),
+        ] {
+            let mut dm = Dims::new(2, 0).experts_tp2().experts_macaq();
+            if shq {
+                dm = dm.experts_macaq_shared();
+            }
+            for m in [1u64, 4, 2048] {
+                let mut e = Emitter::new(&d, &r, dm, unbounded());
+                e.layer = 16;
+                e.mq3 = Some(region);
+                e.lora = Some(lora);
+                let rt = e.moe_route(&lw, &mx, m, false).unwrap();
+                e.moe_experts(&rt, &mx, m, 1 << 32, 1 << 33, false).unwrap();
+                let syms: Vec<&str> = e.recs.iter().map(|x| x.sym.as_str()).collect();
+                assert_eq!(e.mq3_added, want_mq3, "shq {shq} m {m}");
+                assert_eq!(e.loop_added, 6, "shq {shq} m {m}: {syms:?}");
+                let pos_silu = syms.iter().position(|&s| s == silu_sym).unwrap();
+                let pos_comb = syms.iter().position(|&s| s == moe::COMBINE_SYMBOL).unwrap();
+                let gu_loras = syms[..pos_silu]
+                    .iter()
+                    .filter(|&&s| s == "fn_lora_proj_a_bf16")
+                    .count();
+                let dn_loras = syms[pos_silu..pos_comb]
+                    .iter()
+                    .filter(|&&s| s == "fn_lora_shared_down_proj_a_bf16")
+                    .count();
+                assert_eq!((gu_loras, dn_loras), (2, 1), "shq {shq} m {m}: {syms:?}");
+            }
+        }
         // MACFN7: the fused train over the MACaQ shared-expert dims -- the fused route (FN31's
         // front at T <= 8) + (`fused`) the token producer + ONE `moe_macfn7` back half, or
         // (`fused-tk`) the back half alone: the shipped MXFP4 fused block's launches (+1 without tk)

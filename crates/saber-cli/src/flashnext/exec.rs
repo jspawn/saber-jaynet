@@ -5293,6 +5293,11 @@ impl<'d> Emitter<'d> {
             gu_ks,
         )?;
         routed(self, MoeGemm::GateUp, tq, tsc, xgu, gu, 2 * inter, H)?;
+        if let Some(lora) = self.lora {
+            for sl in lora.shared_gu.iter().flatten() {
+                self.lora_add(sl, mx.bi, gu, m, 2 * inter, meta, Group::Moe)?;
+            }
+        }
         let q = self.s(pcap * inter)?;
         let sc = self.s(pcap * 4)?;
         self.run(
@@ -5316,6 +5321,9 @@ impl<'d> Emitter<'d> {
         let y = self.s(pcap * H * 2)?;
         shared(self, MoeGemm::Down, q, sc, xdn, y, H, inter, dn_ks)?;
         routed(self, MoeGemm::Down, q, sc, xdn, y, H, inter)?;
+        if let Some(sl) = self.lora.and_then(|l| l.shared_down) {
+            self.lora_shared_down_add(&sl, gu, y, meta, m)?;
+        }
         if self.tap_moe && self.layer == self.tap_layer {
             for (n, a_, b_) in [
                 ("moe.gu", gu, pcap * 2 * inter * 2),
@@ -5441,6 +5449,11 @@ impl<'d> Emitter<'d> {
         };
         let gu = self.s(pcap * 2 * inter * 2)?;
         cell(self, MoeGemm::GateUp, tq, tsc, xgu, gu, 2 * inter, H)?;
+        if let Some(lora) = self.lora {
+            for sl in lora.shared_gu.iter().flatten() {
+                self.lora_add(sl, mx.bi, gu, m, 2 * inter, meta, Group::Moe)?;
+            }
+        }
         let q = self.s(pcap * inter)?;
         let sc = self.s(pcap * 4)?;
         self.run(
@@ -5463,6 +5476,9 @@ impl<'d> Emitter<'d> {
         )?;
         let y = self.s(pcap * H * 2)?;
         cell(self, MoeGemm::Down, q, sc, xdn, y, H, inter)?;
+        if let Some(sl) = self.lora.and_then(|l| l.shared_down) {
+            self.lora_shared_down_add(&sl, gu, y, meta, m)?;
+        }
         if self.tap_moe && self.layer == self.tap_layer {
             for (n, a_, b_) in [
                 ("moe.gu", gu, pcap * 2 * inter * 2),

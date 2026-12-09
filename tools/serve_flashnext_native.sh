@@ -36,7 +36,9 @@ while [ $# -gt 0 ]; do
 done
 ARGS=("$@")
 
-if [ -d "$NVME/saber-packs/qwen38-flashnext-quark-ep2-trunk8" ]; then
+if [ -d "$NVME/saber-packs/qwen38-flashnext-macaq-tp2-trunk8" ]; then
+  PACK_DEFAULT=$NVME/saber-packs/qwen38-flashnext-macaq-tp2-trunk8
+elif [ -d "$NVME/saber-packs/qwen38-flashnext-quark-ep2-trunk8" ]; then
   PACK_DEFAULT=$NVME/saber-packs/qwen38-flashnext-quark-ep2-trunk8
 else
   PACK_DEFAULT=$NVME/saber-packs/qwen38-flashnext-quark-trunk8
