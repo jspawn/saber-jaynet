@@ -6,6 +6,8 @@
 // `mxfp4_quant.hip`.
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
+#include "macaq_had.h"
+#include "macaq_i8.h"
 
 typedef __bf16 bf16x8 __attribute__((ext_vector_type(8)));
 typedef float floatx8 __attribute__((ext_vector_type(8)));
@@ -482,5 +484,73 @@ extern "C" __global__ __launch_bounds__(256) void q4_gdn_norm_quant_sig_t256(
       hi |= (__builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0u, false) & 0xffffu) << ((j - 4) * 8);
     }
     ((uint2 *)q)[g] = make_uint2(lo, hi);
+  }
+}
+
+// Sigmoid-gated GDN RMSNorm + MACaQ per-channel scale + block-32 Hadamard + A-tiled INT8 quant
+// (SIG_GDN_NORM_QUANT_HAD ABI). Matches q4_gdn_norm_quant_sig_t256 up to bf16-rounded nv, then
+// applies macaq_had32 + macaq_i8 per-token int8 quantization stored in A-tiled fragment order.
+extern "C" __global__ __launch_bounds__(256) void q4_gdn_norm_quant_sig_hadi8_t256(
+    const __bf16 *__restrict__ x, const __bf16 *__restrict__ z, long zs,
+    const __bf16 *__restrict__ w, unsigned char *__restrict__ q, float *__restrict__ scale,
+    int N, float eps, const float *__restrict__ had_t) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  x += (long)row * N; z += (long)row * zs;
+  const int mt = row >> 4, lrow = row & 15, kst = N >> 4;
+  constexpr int ART = 256;
+  constexpr int MAXG = 5;
+  const int NV = N >> 3;
+  float sv[MAXG][8];
+  float amax = 0.f;
+#pragma unroll
+  for (int ng = 0; ng < MAXG; ++ng) {
+    const int g = tid + ng * ART;
+    if (g >= NV) break;
+    Q4Vec8 vx, vz, vw;
+    vx.u4 = ((const uint4 *)x)[g];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) sv[ng][j] = (float)vx.h[j];
+    float ssq = sv[ng][1] * sv[ng][1];
+    ssq = __builtin_fmaf(sv[ng][0], sv[ng][0], ssq);
+#pragma unroll
+    for (int j = 2; j < 8; ++j) ssq = __builtin_fmaf(sv[ng][j], sv[ng][j], ssq);
+    for (int o = 8; o; o >>= 1) ssq += __shfl_xor(ssq, o, 16);
+    const float inv = rsqrtf(ssq * (1.f / 128.f) + eps);
+    vz.u4 = ((const uint4 *)z)[g];
+    vw.u4 = ((const uint4 *)w)[g & 15];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float zz = (float)vz.h[j];
+      const float sg = 1.f / (1.f + expf(-zz));
+      sv[ng][j] = (float)(__bf16)(((sv[ng][j] * inv) * (float)vw.h[j]) * sg);
+    }
+    macaq_had32(sv[ng], had_t + 8 * g, tid);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(sv[ng][j]));
+  }
+  __shared__ float lds[ART / 32];
+  for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_down(amax, o));
+  if ((tid & 31) == 0) lds[tid >> 5] = amax;
+  __syncthreads();
+  if (tid < ART / 32) {
+    float v = lds[tid];
+    for (int o = ART / 64; o; o >>= 1) v = fmaxf(v, __shfl_down(v, o));
+    if (tid == 0) lds[0] = v;
+  }
+  __syncthreads();
+  const float sc = fmaxf(__fdiv_rn(lds[0], 127.f), 1e-30f);
+  const float inv_sc = __fdiv_rn(1.0f, sc);
+  if (tid == 0) scale[row] = sc;
+#pragma unroll
+  for (int mg = 0; mg < MAXG; ++mg) {
+    const int g = tid + mg * ART;
+    if (g >= NV) break;
+    unsigned lo = 0, hi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) lo |= macaq_i8_code_inv(sv[mg][j], inv_sc) << (j * 8);
+#pragma unroll
+    for (int j = 4; j < 8; ++j) hi |= macaq_i8_code_inv(sv[mg][j], inv_sc) << ((j - 4) * 8);
+    ((uint2 *)q)[((long)mt * kst + (g >> 1)) * 32 + lrow + 16 * (g & 1)] = make_uint2(lo, hi);
   }
 }

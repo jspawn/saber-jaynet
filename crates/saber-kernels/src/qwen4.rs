@@ -19,6 +19,7 @@ pub const PLE_CONV: &str = "q4_ple_conv";
 pub const HC_COMBINE: &str = "q4_hc_combine";
 pub const HC_STREAM_MEAN: &str = "q4_hc_stream_mean";
 pub const GDN_NORM_QUANT_SIG: &str = "q4_gdn_norm_quant_sig_t256";
+pub const GDN_NORM_QUANT_SIG_HADI8: &str = "q4_gdn_norm_quant_sig_hadi8_t256";
 
 /// Valid split-K slices per stream for `q4_hc_down_*` (`2048 / sps` must be a multiple of 64).
 #[must_use]

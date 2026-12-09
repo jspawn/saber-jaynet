@@ -1613,6 +1613,32 @@ enum Cmd {
         skip_ple_table: bool,
     },
 
+    /// Build Qwen4-35B-A3B MACaQ W4A8-iu8 TP2/EP2 pack from BF16 checkpoint + calibration dir.
+    Qwen4MacaqPack {
+        #[arg(long)]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        calibration: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional Phase-4 NARI masked-KL override safetensors directory.
+        #[arg(long)]
+        nari_override: Option<PathBuf>,
+        /// Optional existing Qwen4 pack to symlink `ple/` and `vision/` from.
+        #[arg(long)]
+        reuse_assets: Option<PathBuf>,
+    },
+
+    /// Run live GPU numerical parity self-test for all 4 Qwen4 MACaQ W4A8-iu8 kernel paths.
+    Qwen4MacaqSelftest {
+        #[arg(long, default_value = "/srv/saber-jaynet-dev/prebuilt/gfx1201")]
+        prebuilt: PathBuf,
+        #[arg(long, default_value = "/opt/rocm/lib/libamdhip64.so.7")]
+        hip_lib: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        device: i32,
+    },
+
     /// Build self-contained BF16 pack from `RadixArk/Qwen4-35B-A3B-Dflash2`. No GPU.
     Qwen4Dflash2Pack {
         #[arg(long, default_value = "/srv/models/radconv/qwen4-35b-a3b-dflash2")]
@@ -5241,6 +5267,24 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             out,
             dry_run,
         } => qwen4::w4a8_pack::run_dflash2(&checkpoint, &out, dry_run),
+        Cmd::Qwen4MacaqPack {
+            checkpoint,
+            calibration,
+            out,
+            nari_override,
+            reuse_assets,
+        } => qwen4::macaq_pack::run_pack(
+            &checkpoint,
+            &calibration,
+            &out,
+            nari_override.as_deref(),
+            reuse_assets.as_deref(),
+        ),
+        Cmd::Qwen4MacaqSelftest {
+            prebuilt,
+            hip_lib,
+            device,
+        } => qwen4::macaq_pack::run_selftest(&prebuilt, &hip_lib, device),
         Cmd::Qwen4Quality {
             checkpoint,
             tokens,

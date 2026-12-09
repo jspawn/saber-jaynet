@@ -2,11 +2,77 @@ schema_version = 1
 plugin = "qwen4_hc"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/qwen4_hc.hip"
-source_sha256 = "873821e84aa0368fd5f14d4c78054dae83b35b640aec3f75dd17a1a3af2bb9ff"
+source_sha256 = "47932132d1646d96a6e26f60740df2ed82128b9d1cef0eca0c59bb91dca245be"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "d535b87d0e9e34507fad5bf14a188b25e7bc730b50f0aa0208c75a3aeaa66939"
+build_hash = "07bc71b4cc0247aeeeebdf2c4df78d34ee4d9b4aa9fc0bc46bb22e4b99b0d2fa"
 hsaco = "qwen4_hc.hsaco"
-hsaco_sha256 = "72f4345c7eb898ea20eba30b905d7e353690d0979a3bfa5049920f7357cd7951"
+hsaco_sha256 = "0e7d95e9c75c556e0a7b0aedc41a82db532e53a8b90c0f7c33f5498457ade010"
+
+[[kernel]]
+name = "q4_gdn_norm_quant_sig_hadi8_t256"
+symbol = "q4_gdn_norm_quant_sig_hadi8_t256.kd"
+kernarg_segment_size = 64
+kernarg_segment_align = 8
+group_segment_fixed_size = 32
+private_segment_fixed_size = 0
+vgpr_count = 96
+sgpr_count = 31
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "z"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "by_value"
+name = "zs"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "scale"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "eps"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "global_buffer"
+name = "had_t"
 
 [[kernel]]
 name = "q4_gdn_norm_quant_sig_t256"

@@ -733,6 +733,7 @@ pub(super) struct Qwen4Runtime {
     pub max_requests: usize,
     pub nbs: usize,
     pub lm_head_w4: bool,
+    pub macaq_iu8: bool,
     pub conv_slots: usize,
     pub conv_bytes: usize,
     pub state_bytes: usize,
@@ -777,6 +778,7 @@ impl Qwen4Runtime {
         let shared_pack = PackReader::open(&args.pack.join("shared/dense.pack"))?;
 
         let mut lm_head_w4 = false;
+        let mut macaq_iu8 = false;
         let mut ple_mult = Vec::new();
         let mut ple_sizes = Vec::new();
         let mut ple_offs = Vec::new();
@@ -790,6 +792,9 @@ impl Qwen4Runtime {
                 reader.check_hash(index, &data)?;
                 if name == "lm_head.w4.w" {
                     lm_head_w4 = true;
+                }
+                if name == "layer.0.moe.had_t_gu" {
+                    macaq_iu8 = true;
                 }
                 if name == format!("{ple_pref}.layer_multipliers") {
                     ple_mult = data.to_vec();
@@ -806,6 +811,10 @@ impl Qwen4Runtime {
                 buffers.bytes(hip, stream, name, &data)?;
             }
         }
+        ensure!(
+            !(macaq_iu8 && lm_head_w4),
+            "qwen4 macaq_iu8 packs keep lm_head in BF16 (remove lm_head.w4.*)"
+        );
         let ple_hash = PleHash::from_buffers(
             &config.ple,
             config.eos_token_id,
@@ -884,6 +893,7 @@ impl Qwen4Runtime {
             max_requests: args.max_requests,
             nbs,
             lm_head_w4,
+            macaq_iu8,
             conv_slots,
             conv_bytes,
             state_bytes,
@@ -910,8 +920,9 @@ impl Qwen4Runtime {
         rt.allocate_scratch(hip, stream, max_verify)?;
         hip.sync_stream(stream)?;
         println!(
-            "qwen4 rank{rank}: loaded {:.2} GiB VRAM (max_ctx={}, max_rows={}, slots={}, lm_head={}, dflash2={}, graphs={})",
+            "qwen4 rank{rank}: loaded {:.2} GiB VRAM (quant={}, max_ctx={}, max_rows={}, slots={}, lm_head={}, dflash2={}, graphs={})",
             rt.buffers.bytes_total() as f64 / (1u64 << 30) as f64,
+            if rt.macaq_iu8 { "macaq-iu8" } else { "mxfp4" },
             rt.max_ctx,
             rt.max_rows,
             rt.max_requests,
@@ -951,11 +962,26 @@ impl Qwen4Runtime {
                         format!("layer.{layer}.expert.{eid}.down.w4"),
                     )
                 };
-                for suf in ["w", "ws", "wref"] {
-                    let gu_addr = self.buffers.addr(&format!("{gu_stem}.{suf}"))?.as_u64();
-                    xgu.extend_from_slice(&gu_addr.to_le_bytes());
-                    let dn_addr = self.buffers.addr(&format!("{dn_stem}.{suf}"))?.as_u64();
-                    xdn.extend_from_slice(&dn_addr.to_le_bytes());
+                if self.macaq_iu8 {
+                    let gu_w = self.buffers.addr(&format!("{gu_stem}.w"))?.as_u64();
+                    let gu_ws = self.buffers.addr(&format!("{gu_stem}.ws"))?.as_u64();
+                    xgu.extend_from_slice(&gu_w.to_le_bytes());
+                    xgu.extend_from_slice(&gu_ws.to_le_bytes());
+                    xgu.extend_from_slice(&0u64.to_le_bytes());
+
+                    let dn_w = self.buffers.addr(&format!("{dn_stem}.w"))?.as_u64();
+                    let dn_ws = self.buffers.addr(&format!("{dn_stem}.ws"))?.as_u64();
+                    let dn_tdn = self.buffers.addr(&format!("{dn_stem}.tdn"))?.as_u64();
+                    xdn.extend_from_slice(&dn_w.to_le_bytes());
+                    xdn.extend_from_slice(&dn_ws.to_le_bytes());
+                    xdn.extend_from_slice(&dn_tdn.to_le_bytes());
+                } else {
+                    for suf in ["w", "ws", "wref"] {
+                        let gu_addr = self.buffers.addr(&format!("{gu_stem}.{suf}"))?.as_u64();
+                        xgu.extend_from_slice(&gu_addr.to_le_bytes());
+                        let dn_addr = self.buffers.addr(&format!("{dn_stem}.{suf}"))?.as_u64();
+                        xdn.extend_from_slice(&dn_addr.to_le_bytes());
+                    }
                 }
             }
             self.buffers
@@ -1051,7 +1077,8 @@ impl Qwen4Runtime {
             )?;
         }
 
-        // Core activation buffers
+        // Core activation buffers (`bi_q` and `gated_q` padded to 16-row A-tile stride for macaq_iu8)
+        let m_tiled = m.div_ceil(16) * 16;
         for (name, bytes) in [
             ("emb_local", m * H * 2),
             ("emb", m * H * 2),
@@ -1066,7 +1093,7 @@ impl Qwen4Runtime {
             ("hc_amax", q4k::HC_UP_BLOCKS_X as usize * m * 4),
             ("hc_up_cnt", m.div_ceil(16) * 4),
             ("bi", m * H * 2),
-            ("bi_q", m * H),
+            ("bi_q", m_tiled * H),
             ("bi_s", m * 4),
             ("ple_emb", m * H * 2),
             ("ple_key", m * W * 2),
@@ -1082,7 +1109,7 @@ impl Qwen4Runtime {
             ("beta", m * HV * 4),
             ("a", m * HV * 64 * 4),
             ("core", m * (NQ * HD).max(Z) * 2),
-            ("gated_q", m * (NQ * HD).max(Z)),
+            ("gated_q", m_tiled * (NQ * HD).max(Z)),
             ("gated_s", m * 4),
             ("mixer", m * H * 2),
             ("blk", m * H * 2),
@@ -1336,6 +1363,87 @@ impl Qwen4Runtime {
             m > 0 && n % 128 == 0 && k % 128 == 0,
             "W4A8 dense GEMM requires M > 0 and N/K multiples of 128, got {m}x{n}x{k}"
         );
+        if self.macaq_iu8 {
+            let w_name = format!("{stem}.w");
+            let w_bytes = self.buffers.get(&w_name)?.len();
+            let is_w8 = if w_bytes == (n * k) as u64 {
+                true
+            } else if w_bytes == (n * k / 2) as u64 {
+                false
+            } else {
+                anyhow::bail!(
+                    "{w_name}: unexpected MACaQ weight size {w_bytes} B for {n}x{k} (expected {} for W4 or {} for W8)",
+                    n * k / 2,
+                    n * k
+                );
+            };
+            let wtag = if is_w8 { "w8" } else { "w4" };
+            if m > 64 {
+                let d = descriptor(
+                    "macaq_iu8",
+                    &format!("macaq_iu8_pf_{wtag}_tn4_lbk64"),
+                    [(n / 128) as u32, m.div_ceil(256) as u32, 1],
+                    256,
+                    abi::SIG_MACAQ_IU8_PF,
+                    vec![
+                        buffer(q_in),
+                        buffer(&w_name),
+                        buffer(s_in),
+                        buffer(&format!("{stem}.ws")),
+                        buffer(out),
+                        scalar(m as i64),
+                        scalar(n as i64),
+                        scalar(k as i64),
+                    ],
+                )?;
+                return self.launch(stream, ctx, launcher, &d);
+            }
+            let tm = m.div_ceil(16);
+            let ks: u32 = if n > 36_864 {
+                1
+            } else if tm == 1 {
+                if n <= 2048 {
+                    4
+                } else if n <= 6144 {
+                    2
+                } else {
+                    1
+                }
+            } else if tm == 2 && n <= 2048 {
+                2
+            } else {
+                1
+            };
+            let ks = ks.min((k / 128) as u32).max(1);
+            let d = descriptor(
+                "macaq_iu8",
+                &format!("macaq_iu8_dec_{wtag}_tm{tm}"),
+                [(n / 128) as u32, 1, ks],
+                256,
+                abi::SIG_MACAQ_IU8_DEC,
+                vec![
+                    buffer(q_in),
+                    buffer(&w_name),
+                    buffer(s_in),
+                    buffer(&format!("{stem}.ws")),
+                    if ks > 1 {
+                        buffer("w4_part")
+                    } else {
+                        null_buffer("decode_partial")
+                    },
+                    if ks > 1 {
+                        buffer("w4_cnt")
+                    } else {
+                        null_buffer("decode_counter")
+                    },
+                    buffer(out),
+                    scalar(m as i64),
+                    scalar(n as i64),
+                    scalar(k as i64),
+                ],
+            )?;
+            return self.launch(stream, ctx, launcher, &d);
+        }
         if m > 64 {
             // Prefill folded-scale GEMM: BM=256, BN=64 (TN=2 gives 2x more column blocks for
             // M <= 1024 than TN=4, matching mxfp4_gemm_folded.hip's crossover sweep).
@@ -1599,6 +1707,7 @@ impl Qwen4Runtime {
         )?;
         self.launch(stream, ctx, launcher, &down)?;
 
+        let quant = quant && !self.macaq_iu8;
         let up_hid = if mode == "mix" { src } else { hid_out };
         let up_sym = if quant {
             format!("q4_hc_up_q8_mf{mf}")
@@ -1882,6 +1991,23 @@ impl Qwen4Runtime {
         decode: bool,
     ) -> anyhow::Result<()> {
         let prefix = format!("model.language_model.layers.{layer}.linear_attn");
+        if self.macaq_iu8 {
+            let q = descriptor(
+                "dflash_hadi8",
+                "dflash_hadi8_act_t256g1",
+                [rows as u32, 1, 1],
+                256,
+                abi::SIG_DFLASH_HADI8_ACT,
+                vec![
+                    buffer("bi"),
+                    buffer("bi_q"),
+                    buffer("bi_s"),
+                    scalar(H as i64),
+                    buffer(&format!("layer.{layer}.had_t_in")),
+                ],
+            )?;
+            self.launch(stream, ctx, launcher, &q)?;
+        }
         self.dense_w4a8(
             stream,
             ctx,
@@ -2054,24 +2180,45 @@ impl Qwen4Runtime {
             )?;
         }
 
-        // Sigmoid-gated GDN norm + per-token E4M3 quant!
-        let norm = descriptor(
-            "qwen4_hc",
-            q4k::GDN_NORM_QUANT_SIG,
-            [rows as u32, 1, 1],
-            256,
-            abi::SIG_GDN_NORM_QUANT,
-            vec![
-                buffer("core"),
-                buffer(&format!("proj@{}", CONV * 2)),
-                wide(qkvz_stride as i64),
-                buffer(&format!("{prefix}.norm.weight")),
-                buffer("gated_q"),
-                buffer("gated_s"),
-                scalar(Z as i64),
-                f32_arg(self.config.rms_norm_eps as f32),
-            ],
-        )?;
+        // Sigmoid-gated GDN norm + per-token quant (MACaQ Had32+INT8 or E4M3).
+        let norm = if self.macaq_iu8 {
+            descriptor(
+                "qwen4_hc",
+                q4k::GDN_NORM_QUANT_SIG_HADI8,
+                [rows as u32, 1, 1],
+                256,
+                abi::SIG_GDN_NORM_QUANT_HAD,
+                vec![
+                    buffer("core"),
+                    buffer(&format!("proj@{}", CONV * 2)),
+                    wide(qkvz_stride as i64),
+                    buffer(&format!("{prefix}.norm.weight")),
+                    buffer("gated_q"),
+                    buffer("gated_s"),
+                    scalar(Z as i64),
+                    f32_arg(self.config.rms_norm_eps as f32),
+                    buffer(&format!("layer.{layer}.had_t_out")),
+                ],
+            )?
+        } else {
+            descriptor(
+                "qwen4_hc",
+                q4k::GDN_NORM_QUANT_SIG,
+                [rows as u32, 1, 1],
+                256,
+                abi::SIG_GDN_NORM_QUANT,
+                vec![
+                    buffer("core"),
+                    buffer(&format!("proj@{}", CONV * 2)),
+                    wide(qkvz_stride as i64),
+                    buffer(&format!("{prefix}.norm.weight")),
+                    buffer("gated_q"),
+                    buffer("gated_s"),
+                    scalar(Z as i64),
+                    f32_arg(self.config.rms_norm_eps as f32),
+                ],
+            )?
+        };
         self.launch(stream, ctx, launcher, &norm)?;
         self.dense_w4a8(
             stream,
@@ -2118,6 +2265,23 @@ impl Qwen4Runtime {
         qsa_band: usize,
     ) -> anyhow::Result<()> {
         let prefix = format!("model.language_model.layers.{layer}.self_attn");
+        if self.macaq_iu8 {
+            let q = descriptor(
+                "dflash_hadi8",
+                "dflash_hadi8_act_t256g1",
+                [rows as u32, 1, 1],
+                256,
+                abi::SIG_DFLASH_HADI8_ACT,
+                vec![
+                    buffer("bi"),
+                    buffer("bi_q"),
+                    buffer("bi_s"),
+                    scalar(H as i64),
+                    buffer(&format!("layer.{layer}.had_t_in")),
+                ],
+            )?;
+            self.launch(stream, ctx, launcher, &q)?;
+        }
         self.dense_w4a8(
             stream,
             ctx,
@@ -2471,22 +2635,42 @@ impl Qwen4Runtime {
             }
         }
 
-        let gate = descriptor(
-            "attn_glue",
-            "attn_gate_quant_t256_tiled0",
-            [rows as u32, 1, 1],
-            256,
-            abi::SIG_ATTN_GATE_QUANT,
-            vec![
-                buffer("core"),
-                buffer("proj"),
-                buffer("gated_q"),
-                buffer("gated_s"),
-                scalar((NQ * HD) as i64),
-                scalar(HD as i64),
-                scalar(QKV as i64),
-            ],
-        )?;
+        let gate = if self.macaq_iu8 {
+            descriptor(
+                "attn_glue_hadi8",
+                "attn_gate_quant_hadi8_t256_tiled1",
+                [rows as u32, 1, 1],
+                256,
+                abi::SIG_ATTN_GATE_QUANT_HAD,
+                vec![
+                    buffer("core"),
+                    buffer("proj"),
+                    buffer("gated_q"),
+                    buffer("gated_s"),
+                    scalar((NQ * HD) as i64),
+                    scalar(HD as i64),
+                    scalar(QKV as i64),
+                    buffer(&format!("layer.{layer}.had_t_o")),
+                ],
+            )?
+        } else {
+            descriptor(
+                "attn_glue",
+                "attn_gate_quant_t256_tiled0",
+                [rows as u32, 1, 1],
+                256,
+                abi::SIG_ATTN_GATE_QUANT,
+                vec![
+                    buffer("core"),
+                    buffer("proj"),
+                    buffer("gated_q"),
+                    buffer("gated_s"),
+                    scalar((NQ * HD) as i64),
+                    scalar(HD as i64),
+                    scalar(QKV as i64),
+                ],
+            )?
+        };
         self.launch(stream, ctx, launcher, &gate)?;
         self.dense_w4a8(
             stream,
@@ -2611,9 +2795,39 @@ impl Qwen4Runtime {
 
         let gu_ks: u32 = if rows == 1 { 4 } else { 1 };
         let dn_ks: u32 = if rows == 1 { 2 } else { 1 };
+        if self.macaq_iu8 {
+            let tok = descriptor(
+                "moe_macfn3",
+                saber_kernels::moe::MACFN3_TOK_SYMBOL,
+                [rows as u32, 1, 1],
+                256,
+                abi::SIG_MACFN3_TOK,
+                vec![
+                    buffer("bi"),
+                    buffer(&format!("layer.{layer}.moe.had_t_gu")),
+                    buffer("bi_q"),
+                    buffer("bi_s"),
+                    scalar(H as i64),
+                ],
+            )?;
+            self.launch(stream, ctx, launcher, &tok)?;
+        }
+        let (moe_plugin, gu_sym, dn_sym) = if self.macaq_iu8 {
+            (
+                "moe_macfn3",
+                format!("macfn3_i4_bk128_ks{gu_ks}_tm1_g1_pf"),
+                format!("macfn3_i4_bk64_ks{dn_ks}_tm1_g0_pf"),
+            )
+        } else {
+            (
+                "moe_grouped",
+                format!("moe_grouped_w4a8_bk128_ks{gu_ks}_tm1_g1_p1"),
+                format!("moe_grouped_w4a8_bk128_ks{dn_ks}_tm1_g0_p1"),
+            )
+        };
         let gate_up = descriptor(
-            "moe_grouped",
-            &format!("moe_grouped_w4a8_bk128_ks{gu_ks}_tm1_g1_p1"),
+            moe_plugin,
+            &gu_sym,
             [(2 * INTERMEDIATE / 128) as u32, ml.tile_cap as u32, gu_ks],
             256,
             abi::SIG_MOE_GROUPED,
@@ -2642,24 +2856,46 @@ impl Qwen4Runtime {
                 scalar(ml.row_cap as i64),
             ],
         )?;
-        let silu = descriptor(
-            "moe_grouped",
-            "moe_silu_mul_quant_t256",
-            [ml.row_cap as u32, 1, 1],
-            256,
-            abi::SIG_MOE_SILU,
-            vec![
-                buffer("gu"),
-                buffer("act_q"),
-                buffer("act_s"),
-                scalar(INTERMEDIATE as i64),
-                buffer("row_tok"),
-                buffer("meta"),
-            ],
-        )?;
+        let silu = if self.macaq_iu8 {
+            descriptor(
+                "moe_macfn3",
+                saber_kernels::moe::MACFN3_SILU_SYMBOL,
+                [ml.tile_cap as u32, 1, 1],
+                64,
+                abi::SIG_MACFN3_SILU,
+                vec![
+                    buffer("gu"),
+                    buffer(&format!("layer.{layer}.xdn")),
+                    buffer("tile_expert"),
+                    buffer("tile_row0"),
+                    buffer("tile_rows"),
+                    buffer("meta"),
+                    buffer("act_q"),
+                    buffer("act_s"),
+                    null_buffer("vdbg"),
+                    scalar(INTERMEDIATE as i64),
+                ],
+            )?
+        } else {
+            descriptor(
+                "moe_grouped",
+                "moe_silu_mul_quant_t256",
+                [ml.row_cap as u32, 1, 1],
+                256,
+                abi::SIG_MOE_SILU,
+                vec![
+                    buffer("gu"),
+                    buffer("act_q"),
+                    buffer("act_s"),
+                    scalar(INTERMEDIATE as i64),
+                    buffer("row_tok"),
+                    buffer("meta"),
+                ],
+            )?
+        };
         let down = descriptor(
-            "moe_grouped",
-            &format!("moe_grouped_w4a8_bk128_ks{dn_ks}_tm1_g0_p1"),
+            moe_plugin,
+            &dn_sym,
             [(H / 128) as u32, ml.tile_cap as u32, dn_ks],
             256,
             abi::SIG_MOE_GROUPED,

@@ -773,6 +773,19 @@ pub const SIG_GDN_NORM_QUANT: &[SigArg] = &[
     a("eps", F32),
 ];
 
+/// `q4_gdn_norm_quant_sig_hadi8_t256` (sigmoid-gated GDN norm + MACaQ Had32 + A-tiled INT8 quant).
+pub const SIG_GDN_NORM_QUANT_HAD: &[SigArg] = &[
+    a("x", Buffer),
+    a("z", Buffer),
+    a("zs", I64),
+    a("w", Buffer),
+    a("q", Buffer),
+    a("scale", Buffer),
+    a("n", I32),
+    a("eps", F32),
+    a("had_t", Buffer),
+];
+
 // ---------------------------------------------------------------------------- saber (plugin 2)
 
 /// `SABERArgs` (saber `ref.h:41-58`), field by field. BOTH paged attention kernels take it by
@@ -2982,6 +2995,18 @@ pub const SIG_ATTN_GATE_QUANT: &[SigArg] = &[
     a("n", I32),
     a("hd", I32),
     a("gs", I32),
+];
+
+/// `attn_gate_quant_hadi8_*` (with trailing `had_t`).
+pub const SIG_ATTN_GATE_QUANT_HAD: &[SigArg] = &[
+    a("core", Buffer),
+    a("gate", Buffer),
+    a("q", Buffer),
+    a("scale", Buffer),
+    a("n", I32),
+    a("hd", I32),
+    a("gs", I32),
+    a("had_t", Buffer),
 ];
 
 /// `kv_append_*`. One launch writes both K and V, as `triton_reshape_and_cache_flash` does; the
@@ -5894,6 +5919,8 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_Q4_HC_STREAM_MEAN
     } else if kernel == "q4_gdn_norm_quant_sig_t256" {
         SIG_GDN_NORM_QUANT
+    } else if kernel == "q4_gdn_norm_quant_sig_hadi8_t256" {
+        SIG_GDN_NORM_QUANT_HAD
     } else if kernel == "q4_dflash_rms_bf16" {
         SIG_Q4_DF_RMS
     } else if kernel == "q4_dflash_add_rms_bf16" {
