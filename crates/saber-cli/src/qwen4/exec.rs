@@ -79,10 +79,10 @@ struct MoeLayout {
     route_blocks: usize,
 }
 
-fn moe_layout(rows: usize, tile_blocks: usize) -> MoeLayout {
-    let routes = rows * TOPK;
+fn moe_layout(rows: usize, tile_blocks: usize, topk: usize) -> MoeLayout {
+    let routes = rows * topk;
     let active_experts = LOCAL_EXPERTS.min(routes);
-    // Exact upper bound on `occamy_moe_route_topk8_sort_e256`:
+    // Exact upper bound on `occamy_moe_route_topk*_sort_e256`:
     // - Routed experts: sum_e ceil(c_e / 16) * 16 <= routes + active_experts * 15 (rounded to 16)
     // - Shared expert (rank 0): ceil(rows / 16) * 16
     let routed_rows = (routes + active_experts * 15).div_ceil(16) * 16;
@@ -95,6 +95,18 @@ fn moe_layout(rows: usize, tile_blocks: usize) -> MoeLayout {
         row_cap: routed_rows + shared_rows,
         tile_cap: routed_tiles + shared_tiles,
         route_blocks: rows.div_ceil(32),
+    }
+}
+
+fn moe_route_combine_symbols(topk: usize, eq4: bool) -> anyhow::Result<(&'static str, &'static str)> {
+    match (topk, eq4) {
+        (8, _) => Ok((occamy::ROUTE_SYMBOL, occamy::COMBINE_SYMBOL)),
+        (16, false) => Ok((occamy::ROUTE_TOPK16_SYMBOL, occamy::COMBINE_TOPK16_SYMBOL)),
+        (16, true) => Ok((occamy::ROUTE_TOPK16_EQ4_SYMBOL, occamy::COMBINE_TOPK16_SYMBOL)),
+        (4, true) => Ok((occamy::ROUTE_TOPK4_EQ4_SYMBOL, occamy::COMBINE_TOPK4_SYMBOL)),
+        _ => anyhow::bail!(
+            "unsupported --moe-topk={topk} --moe-eq4={eq4} (supported: k=8, k=16, k=16+eq4, k=4+eq4)"
+        ),
     }
 }
 
@@ -180,6 +192,10 @@ pub struct ExecArgs {
     pub dflash2_vocab: usize,
     /// Evaluate exact BF16 vs Hadamard-32 W8A8 `lm_head` KL divergence & top-1 match after prefill.
     pub eval_lm_head_kl: bool,
+    /// Number of active routed experts per token (`8` stock, `16`, or `4`).
+    pub moe_topk: usize,
+    /// Apply EMNLP 2026 Eq. 4 token-alpha router normalization (`scale = 1 / sum(top-8)`).
+    pub moe_eq4: bool,
 }
 
 /// 16-byte-aligned offsets inside one pinned host staging buffer for per-step H2D uploads,
@@ -796,6 +812,8 @@ pub(super) struct Qwen4Runtime {
     pub lm_head_w4: bool,
     pub lm_head_w8: bool,
     pub macaq_iu8: bool,
+    pub moe_topk: usize,
+    pub moe_eq4: bool,
     df_head_vocab: Option<Vec<i64>>,
     df_head_stem: String,
     pub conv_slots: usize,
@@ -1062,6 +1080,8 @@ impl Qwen4Runtime {
         let step_stage = hip.host_malloc(stage_layout.total_bytes as u64)?;
         let stage_done = hip.create_event(EventFlags::DisableTiming)?;
         let capture_decode = !args.no_capture && !args.trace_layers;
+        let moe_topk = if args.moe_topk == 0 { TOPK } else { args.moe_topk };
+        let _ = moe_route_combine_symbols(moe_topk, args.moe_eq4)?;
         let mut rt = Self {
             slots: (0..args.max_requests)
                 .map(|_| SlotState::new(config.eos_token_id))
@@ -1075,6 +1095,8 @@ impl Qwen4Runtime {
             lm_head_w4,
             lm_head_w8,
             macaq_iu8,
+            moe_topk,
+            moe_eq4: args.moe_eq4,
             df_head_vocab,
             df_head_stem,
             conv_slots,
@@ -1103,12 +1125,14 @@ impl Qwen4Runtime {
         rt.allocate_scratch(hip, stream, max_verify)?;
         hip.sync_stream(stream)?;
         println!(
-            "qwen4 rank{rank}: loaded {:.2} GiB VRAM (quant={}, max_ctx={}, max_rows={}, slots={}, lm_head={}, dflash2={}, df_vocab={}, graphs={})",
+            "qwen4 rank{rank}: loaded {:.2} GiB VRAM (quant={}, max_ctx={}, max_rows={}, slots={}, moe_k={}{}, lm_head={}, dflash2={}, df_vocab={}, graphs={})",
             rt.buffers.bytes_total() as f64 / (1u64 << 30) as f64,
             if rt.macaq_iu8 { "macaq-iu8" } else { "mxfp4" },
             rt.max_ctx,
             rt.max_rows,
             rt.max_requests,
+            rt.moe_topk,
+            if rt.moe_eq4 { "+eq4" } else { "" },
             if rt.lm_head_w4 {
                 "w4"
             } else if rt.lm_head_w8 {
@@ -1374,8 +1398,8 @@ impl Qwen4Runtime {
         // Split-K partials (`moe_part`, `moe_cnt`, `w4_part`, `w4_cnt`) are only used for
         // decode/verify rows (ks > 1), so sizing them for decode avoids wasting >1 GiB VRAM at
         // large prefill `max_rows` (e.g. 2048..4096).
-        let ml = moe_layout(m, 1);
-        let ml_dec = moe_layout(max_verify, 1);
+        let ml = moe_layout(m, 1, self.moe_topk);
+        let ml_dec = moe_layout(max_verify, 1, self.moe_topk);
         let w4_sk_m = m.min(32);
         let w4_sk_n = W;
         for (name, bytes) in [
@@ -2970,7 +2994,8 @@ impl Qwen4Runtime {
         )?;
         let (tile_blocks, moe_plugin, gu_sym, dn_sym, gu_ks, dn_ks) =
             moe_dispatch_spec(self.macaq_iu8, rows);
-        let ml = moe_layout(rows, tile_blocks);
+        let (route_sym, combine_sym) = moe_route_combine_symbols(self.moe_topk, self.moe_eq4)?;
+        let ml = moe_layout(rows, tile_blocks, self.moe_topk);
         self.buffers
             .fill_range(hip, stream, "row_tok", (ml.row_cap * 4) as u64, 0xff)?;
         for name in ["expert_cnt", "meta", "blk_cnt", "arrive"] {
@@ -2978,7 +3003,7 @@ impl Qwen4Runtime {
         }
         let route = descriptor(
             "occamy_moe",
-            occamy::ROUTE_SYMBOL,
+            route_sym,
             occamy::route_grid(rows as u32),
             256,
             abi::SIG_MOE_ROUTE,
@@ -3124,7 +3149,7 @@ impl Qwen4Runtime {
         )?;
         let combine = descriptor(
             "occamy_moe",
-            occamy::COMBINE_SYMBOL,
+            combine_sym,
             [rows as u32, 1, 1],
             256,
             abi::SIG_MOE_COMBINE,
@@ -4960,44 +4985,44 @@ mod tests {
 
     #[test]
     fn moe_layout_bounds_all_distributions() {
-        for rows in [1usize, 8, 16, 64, 256, 1024, 2048, 4096] {
-            for tile_blocks in [1usize, 2, 4, 8] {
-                let ml = moe_layout(rows, tile_blocks);
-                let tr = 16 * tile_blocks;
-                // Worst-case row count: spread routes across as many local experts as possible.
-                let routes = rows * TOPK;
-                let k = LOCAL_EXPERTS.min(routes);
-                let base = routes / k.max(1);
-                let rem = routes % k.max(1);
-                let mut worst_rows = 0usize;
-                let mut worst_tiles = 0usize;
-                for i in 0..k {
-                    let c = base + usize::from(i < rem);
-                    let nb = c.div_ceil(16);
-                    worst_rows += nb * 16;
-                    worst_tiles += c.div_ceil(tr);
+        for topk in [4usize, 8, 16] {
+            for rows in [1usize, 8, 16, 64, 256, 1024, 2048, 4096] {
+                for tile_blocks in [1usize, 2, 4, 8] {
+                    let ml = moe_layout(rows, tile_blocks, topk);
+                    let tr = 16 * tile_blocks;
+                    let routes = rows * topk;
+                    let k = LOCAL_EXPERTS.min(routes);
+                    let base = routes / k.max(1);
+                    let rem = routes % k.max(1);
+                    let mut worst_rows = 0usize;
+                    let mut worst_tiles = 0usize;
+                    for i in 0..k {
+                        let c = base + usize::from(i < rem);
+                        let nb = c.div_ceil(16);
+                        worst_rows += nb * 16;
+                        worst_tiles += c.div_ceil(tr);
+                    }
+                    worst_rows += rows.div_ceil(16) * 16;
+                    worst_tiles += rows.div_ceil(tr);
+                    assert!(
+                        ml.row_cap >= worst_rows,
+                        "topk={topk} rows={rows} G={tile_blocks}: row_cap {} < worst_rows {worst_rows}",
+                        ml.row_cap
+                    );
+                    assert!(
+                        ml.tile_cap >= worst_tiles,
+                        "topk={topk} rows={rows} G={tile_blocks}: tile_cap {} < worst_tiles {worst_tiles}",
+                        ml.tile_cap
+                    );
+                    let conc_rows = routes.div_ceil(16) * 16 + rows.div_ceil(16) * 16;
+                    let conc_tiles = routes.div_ceil(tr) + rows.div_ceil(tr);
+                    assert!(ml.row_cap >= conc_rows);
+                    assert!(ml.tile_cap >= conc_tiles);
                 }
-                worst_rows += rows.div_ceil(16) * 16;
-                worst_tiles += rows.div_ceil(tr);
-                assert!(
-                    ml.row_cap >= worst_rows,
-                    "rows={rows} G={tile_blocks}: row_cap {} < worst_rows {worst_rows}",
-                    ml.row_cap
-                );
-                assert!(
-                    ml.tile_cap >= worst_tiles,
-                    "rows={rows} G={tile_blocks}: tile_cap {} < worst_tiles {worst_tiles}",
-                    ml.tile_cap
-                );
-                // Worst-case concentration: all routes on 1 local expert.
-                let conc_rows = routes.div_ceil(16) * 16 + rows.div_ceil(16) * 16;
-                let conc_tiles = routes.div_ceil(tr) + rows.div_ceil(tr);
-                assert!(ml.row_cap >= conc_rows);
-                assert!(ml.tile_cap >= conc_tiles);
             }
         }
         // Tightness sanity: 4096 rows must stay compact (< 40K rows, not old 524K).
-        let ml4k = moe_layout(4096, 4);
+        let ml4k = moe_layout(4096, 4, 8);
         assert!(ml4k.row_cap <= 40_000, "row_cap={}", ml4k.row_cap);
         assert!(ml4k.tile_cap <= 720, "tile_cap={}", ml4k.tile_cap);
     }

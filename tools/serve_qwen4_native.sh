@@ -20,6 +20,8 @@ USE_DFLASH2=${USE_DFLASH2:-1}
 LM_HEAD_W8=${LM_HEAD_W8:-1}
 DFLASH2_W8=${DFLASH2_W8:-1}
 DFLASH2_VOCAB=${DFLASH2_VOCAB:-98304}
+MOE_TOPK=${MOE_TOPK:-8}
+MOE_EQ4=${MOE_EQ4:-0}
 USE_VISION=${USE_VISION:-1}
 VISION_MAX_PATCHES=${VISION_MAX_PATCHES:-16384}
 ROCM=${ROCM_PATH:-/opt/rocm}
@@ -43,6 +45,8 @@ Environment variables:
   LM_HEAD_W8          1 to quantize BF16 lm_head to Hadamard-32 W8A8 on-the-fly (default: $LM_HEAD_W8)
   DFLASH2_W8          1 to quantize DFlash2 layers to Hadamard-32 W8A8 on-the-fly (default: $DFLASH2_W8)
   DFLASH2_VOCAB       DFlash2 frequency-ranked draft vocab size, 0=full 248K (default: $DFLASH2_VOCAB)
+  MOE_TOPK            Active routed MoE experts per token: 8 (stock), 16, or 4 (default: $MOE_TOPK)
+  MOE_EQ4             1 to apply EMNLP 2026 Eq. 4 token-alpha router norm (default: $MOE_EQ4)
 EOF
 }
 
@@ -72,16 +76,34 @@ CMD=(
   --served-name "$SERVED_NAME"
 )
 
-if [[ "$LM_HEAD_W8" == "1" ]]; then
+has_extra_flag() {
+  local wanted=$1 arg
+  for arg in "${EXTRA_ARGS[@]}"; do
+    case "$arg" in
+      "$wanted"|"$wanted="*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+if [[ "$MOE_TOPK" != "8" ]] && ! has_extra_flag --moe-topk; then
+  CMD+=(--moe-topk "$MOE_TOPK")
+fi
+
+if [[ "$MOE_EQ4" == "1" ]] && ! has_extra_flag --moe-eq4; then
+  CMD+=(--moe-eq4)
+fi
+
+if [[ "$LM_HEAD_W8" == "1" ]] && ! has_extra_flag --lm-head-w8; then
   CMD+=(--lm-head-w8)
 fi
 
 if [[ "$USE_DFLASH2" == "1" && -n "$DFLASH2_PACK" ]]; then
   CMD+=(--dflash2-pack "$DFLASH2_PACK")
-  if [[ "$DFLASH2_W8" == "1" ]]; then
+  if [[ "$DFLASH2_W8" == "1" ]] && ! has_extra_flag --dflash2-w8; then
     CMD+=(--dflash2-w8)
   fi
-  if [[ "$DFLASH2_VOCAB" != "0" ]]; then
+  if [[ "$DFLASH2_VOCAB" != "0" ]] && ! has_extra_flag --dflash2-vocab; then
     CMD+=(--dflash2-vocab "$DFLASH2_VOCAB")
   fi
 fi

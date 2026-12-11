@@ -5,7 +5,12 @@ pub const HIDDEN: u32 = 2048;
 pub const INTERMEDIATE: u32 = 512;
 
 pub const ROUTE_SYMBOL: &str = "occamy_moe_route_topk8_sort_e256";
+pub const ROUTE_TOPK16_SYMBOL: &str = "occamy_moe_route_topk16_sort_e256";
+pub const ROUTE_TOPK16_EQ4_SYMBOL: &str = "occamy_moe_route_topk16_eq4_sort_e256";
+pub const ROUTE_TOPK4_EQ4_SYMBOL: &str = "occamy_moe_route_topk4_eq4_sort_e256";
 pub const COMBINE_SYMBOL: &str = "occamy_moe_combine_topk8_bf16";
+pub const COMBINE_TOPK16_SYMBOL: &str = "occamy_moe_combine_topk16_bf16";
+pub const COMBINE_TOPK4_SYMBOL: &str = "occamy_moe_combine_topk4_bf16";
 pub const GATE_UP_SYMBOL: &str = "fn_moe_bgemm_sk_m16_g1";
 pub const SILU_SYMBOL: &str = "fn_moe_silu_mul_bf16_t256";
 pub const DOWN_SYMBOL: &str = "fn_moe_bgemm_sk_m16_g0";

@@ -1724,6 +1724,12 @@ enum Cmd {
         /// Measure exact BF16 vs Hadamard-32 W8A8 `lm_head` KL divergence, top-1 match, and GPU latency.
         #[arg(long)]
         eval_lm_head_kl: bool,
+        /// Number of active routed MoE experts per token (8=stock, 16, or 4).
+        #[arg(long, default_value_t = 8)]
+        moe_topk: usize,
+        /// Apply EMNLP 2026 Eq. 4 token-alpha router normalization (scale = 1 / sum(top-8)).
+        #[arg(long)]
+        moe_eq4: bool,
         #[arg(long, default_value = DEFAULT_HIP_SONAME, help = HIP_LIB_HELP)]
         hip_lib: String,
     },
@@ -1798,6 +1804,12 @@ enum Cmd {
         /// Frequency-ranked draft vocabulary size for DFlash2 (0 = full 248,320; multiple of 256; lossless).
         #[arg(long, default_value_t = 0)]
         dflash2_vocab: usize,
+        /// Number of active routed MoE experts per token (8=stock, 16, or 4).
+        #[arg(long, default_value_t = 8)]
+        moe_topk: usize,
+        /// Apply EMNLP 2026 Eq. 4 token-alpha router normalization (scale = 1 / sum(top-8)).
+        #[arg(long)]
+        moe_eq4: bool,
         #[arg(long, default_value = DEFAULT_HIP_SONAME, help = HIP_LIB_HELP)]
         hip_lib: String,
     },
@@ -5339,6 +5351,8 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             dflash2_w8,
             dflash2_vocab,
             eval_lm_head_kl,
+            moe_topk,
+            moe_eq4,
             hip_lib,
         } => {
             anyhow::ensure!(
@@ -5383,6 +5397,8 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                     dflash2_w8,
                     dflash2_vocab,
                     eval_lm_head_kl,
+                    moe_topk,
+                    moe_eq4,
                 },
             );
             drop(hip);
@@ -5418,6 +5434,8 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             lm_head_w8,
             dflash2_w8,
             dflash2_vocab,
+            moe_topk,
+            moe_eq4,
             hip_lib,
         } => {
             anyhow::ensure!(
@@ -5459,6 +5477,8 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                         dflash2_w8,
                         dflash2_vocab,
                         eval_lm_head_kl: false,
+                        moe_topk,
+                        moe_eq4,
                     },
                     host,
                     port,

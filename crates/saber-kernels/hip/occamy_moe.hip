@@ -53,14 +53,16 @@ static __device__ __forceinline__ int block_exscan(int v, int *s_wave, int *tota
   return base + x - v;
 }
 
-extern "C" __global__ __launch_bounds__(MOE_THREADS) void occamy_moe_route_topk8_sort_e256(
+template <int TOPK, int NORM_K>
+static __device__ __forceinline__ void occamy_moe_route_impl(
     const __bf16 *__restrict__ logits, int T, int e_lo, int e_loc, int tile_blocks,
     int with_shared, int *__restrict__ topk_ids, float *__restrict__ topk_w,
     int *__restrict__ route_pos, int *__restrict__ row_tok, int *__restrict__ row_route,
     int *__restrict__ tile_expert, int *__restrict__ tile_row0, int *__restrict__ tile_rows,
     int *__restrict__ expert_cnt, int *__restrict__ meta, int *__restrict__ blk_cnt,
     int *__restrict__ rank, int *__restrict__ arrive) {
-  __shared__ int s_ids[MOE_TPB * MOE_TOPK];
+  constexpr int FIND_K = TOPK > NORM_K ? TOPK : NORM_K;
+  __shared__ int s_ids[MOE_TPB * TOPK];
   __shared__ int s_cnt[MOE_EXPERTS];
   __shared__ int s_off[MOE_EXPERTS + 1], s_toff[MOE_EXPERTS + 1];
   __shared__ int s_wave[MOE_THREADS / 32];
@@ -69,7 +71,7 @@ extern "C" __global__ __launch_bounds__(MOE_THREADS) void occamy_moe_route_topk8
   const int nblk = gridDim.x, blk = blockIdx.x, t0 = blk * MOE_TPB;
 
   for (int e = tid; e < MOE_EXPERTS; e += MOE_THREADS) s_cnt[e] = 0;
-  for (int i = tid; i < MOE_TPB * MOE_TOPK; i += MOE_THREADS) s_ids[i] = -1;
+  for (int i = tid; i < MOE_TPB * TOPK; i += MOE_THREADS) s_ids[i] = -1;
   __syncthreads();
 
   for (int i = 0; i < MOE_TPB / (MOE_THREADS / 32); ++i) {
@@ -104,10 +106,10 @@ extern "C" __global__ __launch_bounds__(MOE_THREADS) void occamy_moe_route_topk8
       if (!__builtin_isfinite(q)) q = 0.f;
       p[j] = q;
     }
-    float sel = 0.f, wk[MOE_TOPK];
-    int ik[MOE_TOPK];
+    float sel = 0.f, wk[TOPK];
+    int ik[TOPK];
 #pragma unroll
-    for (int k = 0; k < MOE_TOPK; ++k) {
+    for (int k = 0; k < FIND_K; ++k) {
       float bv = p[0];
       int bj = 0;
 #pragma unroll
@@ -125,33 +127,37 @@ extern "C" __global__ __launch_bounds__(MOE_THREADS) void occamy_moe_route_topk8
         for (int j = 0; j < 16; ++j)
           if (j == (bi & 15)) p[j] = -1.f;
       }
-      wk[k] = bv;
-      ik[k] = bi;
-      sel = sel + bv;
+      if (k < TOPK) {
+        wk[k] = bv;
+        ik[k] = bi;
+      }
+      if (k < NORM_K) {
+        sel = sel + bv;
+      }
     }
     const float scale = 1.f / (sel > 0.f ? sel : 1.f);
-    if (lane < MOE_TOPK) {
+    if (lane < TOPK) {
       float wv = 0.f;
       int iv = 0;
 #pragma unroll
-      for (int k = 0; k < MOE_TOPK; ++k)
+      for (int k = 0; k < TOPK; ++k)
         if (k == lane) { wv = wk[k]; iv = ik[k]; }
-      topk_ids[(size_t)t * MOE_TOPK + lane] = iv;
-      topk_w[(size_t)t * MOE_TOPK + lane] = wv * scale;
-      s_ids[tl * MOE_TOPK + lane] = iv;
+      topk_ids[(size_t)t * TOPK + lane] = iv;
+      topk_w[(size_t)t * TOPK + lane] = wv * scale;
+      s_ids[tl * TOPK + lane] = iv;
     }
   }
   __syncthreads();
 
-  for (int i = tid; i < MOE_TPB * MOE_TOPK; i += MOE_THREADS) {
+  for (int i = tid; i < MOE_TPB * TOPK; i += MOE_THREADS) {
     const int e = s_ids[i];
     const int le = e - e_lo;
     if (e < 0 || le < 0 || le >= e_loc) continue;
     atomicAdd(&s_cnt[le], 1);
-    const int tl = i / MOE_TOPK;
+    const int tl = i / TOPK;
     int rk = 0;
-    for (int u = 0; u < tl * MOE_TOPK; ++u) rk += s_ids[u] == e;
-    rank[(size_t)t0 * MOE_TOPK + i] = rk;
+    for (int u = 0; u < tl * TOPK; ++u) rk += s_ids[u] == e;
+    rank[(size_t)t0 * TOPK + i] = rk;
   }
   __syncthreads();
   for (int e = tid; e < e_loc; e += MOE_THREADS) blk_cnt[(size_t)blk * e_loc + e] = s_cnt[e];
@@ -236,10 +242,10 @@ extern "C" __global__ __launch_bounds__(MOE_THREADS) void occamy_moe_route_topk8
     row_tok[sh_row0 + r] = r < T ? r : -1;
     row_route[sh_row0 + r] = -1;
   }
-  for (int r = tid; r < T * MOE_TOPK; r += MOE_THREADS) {
+  for (int r = tid; r < T * TOPK; r += MOE_THREADS) {
     const int e = topk_ids[r], le = e - e_lo;
     if (le < 0 || le >= e_loc) { route_pos[r] = -1; continue; }
-    const int t = r / MOE_TOPK, b = t / MOE_TPB;
+    const int t = r / TOPK, b = t / MOE_TPB;
     const int p = s_off[le] + blk_cnt[(size_t)b * e_loc + le] + rank[r];
     row_tok[p] = t;
     row_route[p] = r;
@@ -247,16 +253,17 @@ extern "C" __global__ __launch_bounds__(MOE_THREADS) void occamy_moe_route_topk8
   }
 }
 
-extern "C" __global__ __launch_bounds__(256) void occamy_moe_combine_topk8_bf16(
+template <int TOPK>
+static __device__ __forceinline__ void occamy_moe_combine_impl(
     const __bf16 *__restrict__ Y, const float *__restrict__ topk_w, const int *__restrict__ route_pos,
     const __bf16 *__restrict__ sgate, const int *__restrict__ meta, __bf16 *__restrict__ out,
     int H) {
   const int t = blockIdx.x;
-  __shared__ int s_pos[MOE_TOPK];
-  __shared__ float s_w[MOE_TOPK];
-  if (threadIdx.x < MOE_TOPK) {
-    s_pos[threadIdx.x] = route_pos[(size_t)t * MOE_TOPK + threadIdx.x];
-    s_w[threadIdx.x] = topk_w[(size_t)t * MOE_TOPK + threadIdx.x];
+  __shared__ int s_pos[TOPK];
+  __shared__ float s_w[TOPK];
+  if (threadIdx.x < TOPK) {
+    s_pos[threadIdx.x] = route_pos[(size_t)t * TOPK + threadIdx.x];
+    s_w[threadIdx.x] = topk_w[(size_t)t * TOPK + threadIdx.x];
   }
   __syncthreads();
   const int sh0 = meta[2];
@@ -267,7 +274,7 @@ extern "C" __global__ __launch_bounds__(256) void occamy_moe_combine_topk8_bf16(
     float acc[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) acc[j] = 0.f;
-    for (int k = 0; k < MOE_TOPK; ++k) {
+    for (int k = 0; k < TOPK; ++k) {
       const int p = s_pos[k];
       if (p < 0) continue;
       const float w = s_w[k];
@@ -288,3 +295,32 @@ extern "C" __global__ __launch_bounds__(256) void occamy_moe_combine_topk8_bf16(
     ((uint4 *)(out + (size_t)t * H))[g] = o.u;
   }
 }
+
+#define OCCAMY_ROUTE_DEF(NAME, TOPK, NORM_K)                                                                \
+  extern "C" __global__ __launch_bounds__(MOE_THREADS) void NAME(                                           \
+      const __bf16 *__restrict__ logits, int T, int e_lo, int e_loc, int tile_blocks,                       \
+      int with_shared, int *__restrict__ topk_ids, float *__restrict__ topk_w,                              \
+      int *__restrict__ route_pos, int *__restrict__ row_tok, int *__restrict__ row_route,                  \
+      int *__restrict__ tile_expert, int *__restrict__ tile_row0, int *__restrict__ tile_rows,              \
+      int *__restrict__ expert_cnt, int *__restrict__ meta, int *__restrict__ blk_cnt,                      \
+      int *__restrict__ rank, int *__restrict__ arrive) {                                                   \
+    occamy_moe_route_impl<TOPK, NORM_K>(                                                                    \
+        logits, T, e_lo, e_loc, tile_blocks, with_shared, topk_ids, topk_w, route_pos, row_tok,             \
+        row_route, tile_expert, tile_row0, tile_rows, expert_cnt, meta, blk_cnt, rank, arrive);             \
+  }
+
+#define OCCAMY_COMBINE_DEF(NAME, TOPK)                                                                      \
+  extern "C" __global__ __launch_bounds__(256) void NAME(                                                   \
+      const __bf16 *__restrict__ Y, const float *__restrict__ topk_w, const int *__restrict__ route_pos,    \
+      const __bf16 *__restrict__ sgate, const int *__restrict__ meta, __bf16 *__restrict__ out, int H) {    \
+    occamy_moe_combine_impl<TOPK>(Y, topk_w, route_pos, sgate, meta, out, H);                               \
+  }
+
+OCCAMY_ROUTE_DEF(occamy_moe_route_topk8_sort_e256, 8, 8)
+OCCAMY_ROUTE_DEF(occamy_moe_route_topk16_sort_e256, 16, 16)
+OCCAMY_ROUTE_DEF(occamy_moe_route_topk16_eq4_sort_e256, 16, 8)
+OCCAMY_ROUTE_DEF(occamy_moe_route_topk4_eq4_sort_e256, 4, 8)
+
+OCCAMY_COMBINE_DEF(occamy_moe_combine_topk8_bf16, 8)
+OCCAMY_COMBINE_DEF(occamy_moe_combine_topk16_bf16, 16)
+OCCAMY_COMBINE_DEF(occamy_moe_combine_topk4_bf16, 4)

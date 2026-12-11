@@ -6269,10 +6269,10 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         || kernel == "fn111_moe_route_lds_dpp_nt512"
         || kernel.starts_with("fn163_route_")
         || kernel.starts_with("fn163_attr_route_")
-        || kernel == "occamy_moe_route_topk8_sort_e256"
+        || kernel.starts_with("occamy_moe_route_topk")
     {
         SIG_MOE_ROUTE
-    } else if kernel == "occamy_moe_combine_topk8_bf16" || kernel == "moe_combine_bf16" {
+    } else if kernel.starts_with("occamy_moe_combine_topk") || kernel == "moe_combine_bf16" {
         SIG_MOE_COMBINE
     } else if kernel.starts_with("add_rms_quant") {
         SIG_ADD_RMS_QUANT
