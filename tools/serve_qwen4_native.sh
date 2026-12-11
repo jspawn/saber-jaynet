@@ -10,13 +10,16 @@ HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8090}
 HIP_DEVICES=${HIP_DEVICES:-0,1}
 MAX_CTX=${MAX_CTX:-262144}
-MAX_ROWS=${MAX_ROWS:-256}
+MAX_ROWS=${MAX_ROWS:-2048}
 MAX_REQUESTS=${MAX_REQUESTS:-2}
 PREFIX_CACHE_MIB=${PREFIX_CACHE_MIB:-8192}
 PLE_CACHE_MIB=${PLE_CACHE_MIB:-4096}
 PLE_QD=${PLE_QD:-32}
 SERVED_NAME=${SERVED_NAME:-qwen4-35b-a3b}
 USE_DFLASH2=${USE_DFLASH2:-1}
+LM_HEAD_W8=${LM_HEAD_W8:-1}
+DFLASH2_W8=${DFLASH2_W8:-1}
+DFLASH2_VOCAB=${DFLASH2_VOCAB:-98304}
 USE_VISION=${USE_VISION:-1}
 VISION_MAX_PATCHES=${VISION_MAX_PATCHES:-16384}
 ROCM=${ROCM_PATH:-/opt/rocm}
@@ -37,6 +40,9 @@ Environment variables:
   PREFIX_CACHE_MIB    Device prefix cache budget MiB/rank (default: $PREFIX_CACHE_MIB)
   PLE_CACHE_MIB       Host PLE LRU row cache MiB on rank 0 (default: $PLE_CACHE_MIB)
   USE_DFLASH2         1 to enable DFlash2 block-8 drafter, 0 to disable (default: $USE_DFLASH2)
+  LM_HEAD_W8          1 to quantize BF16 lm_head to Hadamard-32 W8A8 on-the-fly (default: $LM_HEAD_W8)
+  DFLASH2_W8          1 to quantize DFlash2 layers to Hadamard-32 W8A8 on-the-fly (default: $DFLASH2_W8)
+  DFLASH2_VOCAB       DFlash2 frequency-ranked draft vocab size, 0=full 248K (default: $DFLASH2_VOCAB)
 EOF
 }
 
@@ -66,8 +72,18 @@ CMD=(
   --served-name "$SERVED_NAME"
 )
 
+if [[ "$LM_HEAD_W8" == "1" ]]; then
+  CMD+=(--lm-head-w8)
+fi
+
 if [[ "$USE_DFLASH2" == "1" && -n "$DFLASH2_PACK" ]]; then
   CMD+=(--dflash2-pack "$DFLASH2_PACK")
+  if [[ "$DFLASH2_W8" == "1" ]]; then
+    CMD+=(--dflash2-w8)
+  fi
+  if [[ "$DFLASH2_VOCAB" != "0" ]]; then
+    CMD+=(--dflash2-vocab "$DFLASH2_VOCAB")
+  fi
 fi
 
 if [[ "$USE_VISION" == "0" ]]; then

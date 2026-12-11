@@ -1712,6 +1712,18 @@ enum Cmd {
         force_dense_qsa: bool,
         #[arg(long)]
         no_capture: bool,
+        /// Quantize `lm_head.weight` on-the-fly to Hadamard-32 W8A8 (`macaq_iu8_dec_w8_tm1`).
+        #[arg(long)]
+        lm_head_w8: bool,
+        /// Quantize DFlash2 5-layer weights on-the-fly to Hadamard-32 W8A8 (lossless for target).
+        #[arg(long)]
+        dflash2_w8: bool,
+        /// Frequency-ranked draft vocabulary size for DFlash2 (0 = full 248,320; multiple of 256; lossless).
+        #[arg(long, default_value_t = 0)]
+        dflash2_vocab: usize,
+        /// Measure exact BF16 vs Hadamard-32 W8A8 `lm_head` KL divergence, top-1 match, and GPU latency.
+        #[arg(long)]
+        eval_lm_head_kl: bool,
         #[arg(long, default_value = DEFAULT_HIP_SONAME, help = HIP_LIB_HELP)]
         hip_lib: String,
     },
@@ -1737,7 +1749,7 @@ enum Cmd {
         chat_template: Option<PathBuf>,
         #[arg(long, default_value_t = 262144)]
         max_ctx: usize,
-        #[arg(long, default_value_t = 256)]
+        #[arg(long, default_value_t = 2048)]
         max_rows: usize,
         #[arg(long, default_value_t = 2)]
         max_requests: usize,
@@ -1777,6 +1789,15 @@ enum Cmd {
         /// Vision tower arena patch cap (default 16384 patches = 4096 image tokens).
         #[arg(long, default_value_t = 16384)]
         vision_max_patches: u32,
+        /// Quantize `lm_head.weight` on-the-fly to Hadamard-32 W8A8 (`macaq_iu8_dec_w8_tm1`).
+        #[arg(long)]
+        lm_head_w8: bool,
+        /// Quantize DFlash2 5-layer weights on-the-fly to Hadamard-32 W8A8 (lossless for target).
+        #[arg(long)]
+        dflash2_w8: bool,
+        /// Frequency-ranked draft vocabulary size for DFlash2 (0 = full 248,320; multiple of 256; lossless).
+        #[arg(long, default_value_t = 0)]
+        dflash2_vocab: usize,
         #[arg(long, default_value = DEFAULT_HIP_SONAME, help = HIP_LIB_HELP)]
         hip_lib: String,
     },
@@ -5314,6 +5335,10 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             trace_layers,
             force_dense_qsa,
             no_capture,
+            lm_head_w8,
+            dflash2_w8,
+            dflash2_vocab,
+            eval_lm_head_kl,
             hip_lib,
         } => {
             anyhow::ensure!(
@@ -5354,6 +5379,10 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                     trace_layers,
                     force_dense_qsa,
                     no_capture,
+                    lm_head_w8,
+                    dflash2_w8,
+                    dflash2_vocab,
+                    eval_lm_head_kl,
                 },
             );
             drop(hip);
@@ -5386,6 +5415,9 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
             spec_sampled_width,
             no_vision,
             vision_max_patches,
+            lm_head_w8,
+            dflash2_w8,
+            dflash2_vocab,
             hip_lib,
         } => {
             anyhow::ensure!(
@@ -5423,6 +5455,10 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                         trace_layers: false,
                         force_dense_qsa,
                         no_capture,
+                        lm_head_w8,
+                        dflash2_w8,
+                        dflash2_vocab,
+                        eval_lm_head_kl: false,
                     },
                     host,
                     port,

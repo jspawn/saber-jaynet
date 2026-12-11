@@ -553,7 +553,8 @@ fn follower_loop(
                 let need_head = (flag & 1) != 0;
                 let fast_greedy = (flag & 2) != 0;
                 let use_seam = (flag & 4) != 0;
-                rt.forward_step(
+                let skip_dflash = (flag & 8) != 0;
+                rt.forward_prefill_step(
                     hip,
                     stream,
                     ctx,
@@ -562,9 +563,7 @@ fn follower_loop(
                     slot,
                     &toks,
                     pos,
-                    false,
-                    true,
-                    false,
+                    skip_dflash,
                     vision.as_ref(),
                     None,
                 )?;
@@ -839,9 +838,19 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                         }
                     }
                     let is_last = end == st.prompt.len();
+                    let next_stop = st
+                        .capture_cuts
+                        .get(st.next_cut)
+                        .copied()
+                        .unwrap_or(st.prompt.len());
+                    let dflash_window = rt.dflash2.as_ref().map_or(0, |d| d.window());
+                    let skip_dflash = dflash_window > 0 && (end + dflash_window <= next_stop);
                     let greedy = is_fast_greedy(&st.params);
                     let seam = !greedy && can_use_seam(&st.params);
-                    let flag = u8::from(is_last) | (u8::from(greedy) << 1) | (u8::from(seam) << 2);
+                    let flag = u8::from(is_last)
+                        | (u8::from(greedy) << 1)
+                        | (u8::from(seam) << 2)
+                        | (u8::from(skip_dflash) << 3);
                     let temp = if is_last && seam {
                         RowParams::resolve(&st.params, vocab_size).temperature
                     } else {
@@ -852,7 +861,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                         "qwen4.serve.cmd",
                         &encode_cmd(CMD_PREFILL, st.slot, start, flag, temp, slice),
                     )?;
-                    rt.forward_step(
+                    rt.forward_prefill_step(
                         hip,
                         &stream,
                         &ctx,
@@ -861,9 +870,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                         st.slot,
                         slice,
                         start,
-                        false,
-                        true,
-                        false,
+                        skip_dflash,
                         vision.as_ref(),
                         None,
                     )?;

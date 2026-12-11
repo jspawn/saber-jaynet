@@ -41,8 +41,7 @@ const SEL_STAGE_CAND: usize = 512; // 7 * 16 * 8 = 896 B
 const SEL_STAGE_ANCHOR: usize = 1536; // 4 B
 const SEL_STAGE_WALK: usize = 1600; // 7 * 8 = 56 B
 const SEL_STAGE_SCORES: usize = 2048; // 7 * 16 * 16 * 4 = 7168 B
-const SEL_STAGE_INGEST_POS: usize = 9216; // up to 64 * 8 = 512 B
-const SEL_STAGE_BYTES: usize = 9728;
+const SEL_STAGE_INGEST_POS: usize = 9216; // followed by `window * 8` bytes for zero-sync prefill ingest
 
 /// Walk a `[DRAFT_STEPS, SEL_TOPK, SEL_TOPK]` conditioned selector score lattice using the shared
 /// exponential race `argmax_i (s_i / T - ln E(seed, base_out_pos + d, tok_i))` with `min_p`,
@@ -256,6 +255,7 @@ pub struct Qwen4Dflash2 {
     rank: u32,
     window: usize,
     max_ctx_chunk: usize,
+    w8_weights: bool,
     stage_done: Event,
     stage_pos: PinnedBuf,
     sel_stage: PinnedBuf,
@@ -263,6 +263,20 @@ pub struct Qwen4Dflash2 {
     bufs: BTreeMap<String, DevicePtr>,
     /// Per-slot cached context length in the DFlash2 sliding-window ring.
     pub ctx_lens: Vec<usize>,
+}
+
+fn dflash2_w8_dims(name: &str) -> Option<(usize, usize)> {
+    if name.ends_with(".self_attn.qkv.w") {
+        Some((QKV_DIM, H))
+    } else if name.ends_with(".self_attn.o_proj.weight") {
+        Some((H, H))
+    } else if name.ends_with(".mlp.gate_up.w") {
+        Some((2 * INTER, H))
+    } else if name.ends_with(".mlp.down_proj.weight") {
+        Some((H, INTER))
+    } else {
+        None
+    }
 }
 
 impl Qwen4Dflash2 {
@@ -274,6 +288,7 @@ impl Qwen4Dflash2 {
         slots: usize,
         max_ctx: usize,
         max_ctx_chunk: usize,
+        w8_weights: bool,
     ) -> anyhow::Result<Self> {
         let cfg_text = std::fs::read_to_string(pack_dir.join("config.json"))
             .with_context(|| pack_dir.join("config.json").display().to_string())?;
@@ -286,6 +301,19 @@ impl Qwen4Dflash2 {
             let name = reader.name(index).to_string();
             let data = reader.read_record(index)?;
             reader.check_hash(index, &data)?;
+            if w8_weights {
+                if let Some((n, k)) = dflash2_w8_dims(&name) {
+                    let (w_q, ws) = super::macaq_pack::quantize_bf16_hadi8_w8(&data, n, k)?;
+                    let pw = hip.malloc(w_q.len().max(4) as u64)?;
+                    hip.memcpy_h2d_blocking(&pw, &w_q, stream)?;
+                    let ps = hip.malloc(ws.len().max(4) as u64)?;
+                    hip.memcpy_h2d_blocking(&ps, &ws, stream)?;
+                    weight_bytes += (w_q.len() + ws.len()) as u64;
+                    bufs.insert(format!("df.w.{name}"), pw);
+                    bufs.insert(format!("df.w.{name}.ws"), ps);
+                    continue;
+                }
+            }
             let ptr = hip.malloc(data.len().max(4) as u64)?;
             hip.memcpy_h2d_blocking(&ptr, &data, stream)?;
             weight_bytes += data.len() as u64;
@@ -354,6 +382,15 @@ impl Qwen4Dflash2 {
             "df.gemm_cnt",
             max_m.div_ceil(16) * max_n.div_ceil(64) * 4,
         )?;
+        if w8_weights {
+            let max_m_tiled = max_m.div_ceil(16) * 16;
+            alloc(&mut bufs, "df.act_q", max_m_tiled * INTER)?;
+            alloc(&mut bufs, "df.act_s", max_m * 4)?;
+            let ones: Vec<u8> = (0..INTER).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+            let p_ones = hip.malloc(ones.len() as u64)?;
+            hip.memcpy_h2d_blocking(&p_ones, &ones, stream)?;
+            bufs.insert("df.had_t_one".into(), p_ones);
+        }
 
         // Selector + walk buffers.
         alloc(&mut bufs, "df.sel_h", DRAFT_STEPS * SEL_RANK * 2)?;
@@ -376,12 +413,14 @@ impl Qwen4Dflash2 {
 
         hip.sync_stream(stream)?;
         let stage_pos = hip.host_malloc((BLOCK_SIZE * 8) as u64)?;
-        let sel_stage = hip.host_malloc(SEL_STAGE_BYTES as u64)?;
+        let sel_stage_bytes = SEL_STAGE_INGEST_POS + window.max(64) * 8;
+        let sel_stage = hip.host_malloc(sel_stage_bytes as u64)?;
         let stage_done = hip.create_event(EventFlags::DisableTiming)?;
         println!(
-            "qwen4 rank{rank}: loaded DFlash2 ({} layers, block={}, taps={:?}, {:.2} MiB weights)",
+            "qwen4 rank{rank}: loaded DFlash2 ({} layers, block={}, quant={}, taps={:?}, {:.2} MiB weights)",
             config.num_hidden_layers,
             config.block_size,
+            if w8_weights { "w8a8-hadi8" } else { "bf16" },
             config.target_layer_ids,
             weight_bytes as f64 / (1u64 << 20) as f64
         );
@@ -390,6 +429,7 @@ impl Qwen4Dflash2 {
             rank,
             window,
             max_ctx_chunk,
+            w8_weights,
             stage_done,
             stage_pos,
             sel_stage,
@@ -522,6 +562,107 @@ impl Qwen4Dflash2 {
         self.launch_with(stream, ctx, launcher, &d, extra)
     }
 
+    fn layer_gemm(
+        &self,
+        stream: &Stream,
+        ctx: &LaunchCtx,
+        launcher: &mut Launcher,
+        input: &str,
+        weight: &str,
+        output: &str,
+        m: usize,
+        n: usize,
+        k: usize,
+        extra: &[(&str, DeviceAddr)],
+    ) -> anyhow::Result<()> {
+        if !self.w8_weights {
+            return self.bf16_gemm(stream, ctx, launcher, input, weight, output, m, n, k, extra);
+        }
+        ensure!(
+            m > 0 && m <= 64 && n % 128 == 0 && (k == H || k == INTER),
+            "dflash2 w8_gemm unsupported shape {m}x{n}x{k}"
+        );
+        let act_sym = if k == H {
+            "dflash_hadi8_act_t256g1"
+        } else {
+            "dflash_hadi8_act_t256g3"
+        };
+        let q_act = desc(
+            "dflash_hadi8",
+            act_sym,
+            [m as u32, 1, 1],
+            256,
+            abi::SIG_DFLASH_HADI8_ACT,
+            vec![
+                buf(input),
+                buf("df.act_q"),
+                buf("df.act_s"),
+                scalar(k as i64),
+                buf("df.had_t_one"),
+            ],
+        )?;
+        self.launch_with(stream, ctx, launcher, &q_act, extra)?;
+
+        let tm = m.div_ceil(16);
+        let ks: u32 = if tm == 1 {
+            if n <= 2560 {
+                4
+            } else if n <= 6144 {
+                2
+            } else {
+                1
+            }
+        } else if tm == 2 && n <= 2560 {
+            2
+        } else {
+            1
+        };
+        let ks = ks.min((k / 128) as u32).max(1);
+        let d = desc(
+            "macaq_iu8",
+            &format!("macaq_iu8_dec_w8_tm{tm}"),
+            [(n / 128) as u32, 1, ks],
+            256,
+            abi::SIG_MACAQ_IU8_DEC,
+            vec![
+                buf("df.act_q"),
+                buf(weight),
+                buf("df.act_s"),
+                buf(&format!("{weight}.ws")),
+                if ks > 1 {
+                    buf("df.gemm_part")
+                } else {
+                    ArgValue::NullBuffer {
+                        buffer: "decode_partial".into(),
+                    }
+                },
+                if ks > 1 {
+                    buf("df.gemm_cnt")
+                } else {
+                    ArgValue::NullBuffer {
+                        buffer: "decode_counter".into(),
+                    }
+                },
+                buf(output),
+                scalar(m as i64),
+                scalar(n as i64),
+                scalar(k as i64),
+            ],
+        )?;
+        self.launch_with(stream, ctx, launcher, &d, extra)
+    }
+
+    pub fn window(&self) -> usize {
+        self.window
+    }
+
+    /// Advance the tracked context length without ingesting taps (used for intermediate
+    /// prefill chunks whose entire range is strictly older than `sliding_window` before the
+    /// next capture cut or prompt end, so every ring entry would be overwritten anyway).
+    pub fn advance_context_only(&mut self, slot: usize, start_pos: usize, n_tokens: usize) {
+        self.ctx_lens[slot] = start_pos + n_tokens;
+    }
+
     /// Ingest `n_tokens` target hidden-state taps `[tap0, ..., tap4]` at positions `start_pos..start_pos+n_tokens`
     /// into slot `slot`'s DFlash2 sliding-window KV cache.
     pub fn ingest_context(
@@ -537,23 +678,31 @@ impl Qwen4Dflash2 {
     ) -> anyhow::Result<()> {
         let n_taps = self.config.target_layer_ids.len();
         ensure!(tap_ptrs.len() == n_taps, "expected {n_taps} tap pointers");
-        let mut done = 0usize;
+        // Only the last `window` tokens survive in the circular sliding-window KV ring.
+        let skip = n_tokens.saturating_sub(self.window);
+        let keep = n_tokens - skip;
+        if keep == 0 {
+            self.ctx_lens[slot] = start_pos + n_tokens;
+            return Ok(());
+        }
+        if self.stage_recorded {
+            hip.sync_event(&self.stage_done)?;
+        }
+        {
+            let host = &mut self.sel_stage.as_mut_slice()
+                [SEL_STAGE_INGEST_POS..SEL_STAGE_INGEST_POS + keep * 8];
+            for i in 0..keep {
+                host[i * 8..(i + 1) * 8]
+                    .copy_from_slice(&((start_pos + skip + i) as i64).to_le_bytes());
+            }
+        }
+        let dst_buf = &self.bufs["df.aux_cat"];
+        let row_bytes = (H * 2) as u64;
+        let cat_stride = (n_taps * H * 2) as u64;
+        let mut done = skip;
         while done < n_tokens {
             let chunk = (n_tokens - done).min(self.max_ctx_chunk).min(64);
-            let dst_buf = &self.bufs["df.aux_cat"];
-            let row_bytes = (H * 2) as u64;
-            let cat_stride = (n_taps * H * 2) as u64;
-            if self.stage_recorded {
-                hip.sync_event(&self.stage_done)?;
-            }
-            {
-                let host = &mut self.sel_stage.as_mut_slice()
-                    [SEL_STAGE_INGEST_POS..SEL_STAGE_INGEST_POS + chunk * 8];
-                for i in 0..chunk {
-                    host[i * 8..(i + 1) * 8]
-                        .copy_from_slice(&((start_pos + done + i) as i64).to_le_bytes());
-                }
-            }
+            let is_last_sub = done + chunk >= n_tokens;
             let mut jobs = Vec::with_capacity(chunk * n_taps + 2);
             for r in 0..chunk {
                 for (t_idx, tap_ptr) in tap_ptrs.iter().enumerate() {
@@ -571,17 +720,21 @@ impl Qwen4Dflash2 {
                 dev: &self.bufs["df.pos"],
                 dev_offset: 0,
                 host: &self.sel_stage,
-                host_offset: SEL_STAGE_INGEST_POS as u64,
+                host_offset: (SEL_STAGE_INGEST_POS + (done - skip) * 8) as u64,
                 bytes: (chunk * 8) as u64,
                 kind: MemcpyKind::HostToDevice,
                 stream,
             });
-            jobs.push(Job::RecordEvent {
-                event: &self.stage_done,
-                stream,
-            });
+            if is_last_sub {
+                jobs.push(Job::RecordEvent {
+                    event: &self.stage_done,
+                    stream,
+                });
+            }
             hip.run_batch(&jobs)?;
-            self.stage_recorded = true;
+            if is_last_sub {
+                self.stage_recorded = true;
+            }
 
             // fc: [chunk, 5*H] -> [chunk, H]
             self.bf16_gemm(
@@ -616,7 +769,7 @@ impl Qwen4Dflash2 {
 
             // Store K/V for each of the 5 draft layers into slot's sliding-window ring.
             for l in 0..self.config.num_hidden_layers {
-                self.bf16_gemm(
+                self.layer_gemm(
                     stream,
                     ctx,
                     launcher,
@@ -766,7 +919,7 @@ impl Qwen4Dflash2 {
             self.launch_with(stream, ctx, launcher, &ac_prep, &[])?;
 
             // 2. QKV + QK norm/RoPE + causal sliding-window GQA8 attention + o_proj
-            self.bf16_gemm(
+            self.layer_gemm(
                 stream,
                 ctx,
                 launcher,
@@ -821,7 +974,7 @@ impl Qwen4Dflash2 {
                 ],
             )?;
             self.launch_with(stream, ctx, launcher, &attn, &[])?;
-            self.bf16_gemm(
+            self.layer_gemm(
                 stream,
                 ctx,
                 launcher,
@@ -905,7 +1058,7 @@ impl Qwen4Dflash2 {
                 ],
             )?;
             self.launch_with(stream, ctx, launcher, &mc_prep, &[])?;
-            self.bf16_gemm(
+            self.layer_gemm(
                 stream,
                 ctx,
                 launcher,
@@ -931,7 +1084,7 @@ impl Qwen4Dflash2 {
                 ],
             )?;
             self.launch_with(stream, ctx, launcher, &swiglu, &[])?;
-            self.bf16_gemm(
+            self.layer_gemm(
                 stream,
                 ctx,
                 launcher,

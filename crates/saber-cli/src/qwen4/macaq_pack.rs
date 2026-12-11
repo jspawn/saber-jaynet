@@ -157,6 +157,97 @@ pub fn pack_i8_row_frag(codes: &[i8], n: usize, k: usize) -> anyhow::Result<Vec<
     Ok(out)
 }
 
+/// On-the-fly parallel CPU quantizer: converts a row-major BF16 weight matrix `[n, k]`
+/// into Hadamard-32 rotated per-row symmetric INT8 packed in Saber layout 18 (`i8_row_frag`)
+/// plus per-row `f32` scales (`ws`), ready for `dflash_hadi8_act_t256g*` (`had_t = 1`) +
+/// `macaq_iu8_dec_w8_tm*`.
+pub fn quantize_bf16_hadi8_w8(
+    bf16_bytes: &[u8],
+    n: usize,
+    k: usize,
+) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    ensure!(
+        n % 16 == 0 && k % 32 == 0 && bf16_bytes.len() == n * k * 2,
+        "quantize_bf16_hadi8_w8: bad shape {n}x{k} for {} bytes",
+        bf16_bytes.len()
+    );
+    let nt_count = n / 16;
+    let ksg = k / 16;
+    let frag_stride = ksg * 256;
+    let mut packed = vec![0u8; nt_count * frag_stride];
+    let mut ws = vec![0.0f32; n];
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(8)
+        .min(16)
+        .min(nt_count.max(1));
+    let tiles_per = nt_count.div_ceil(n_threads);
+
+    std::thread::scope(|scope| {
+        let mut rem_packed = packed.as_mut_slice();
+        let mut rem_ws = ws.as_mut_slice();
+        for t in 0..n_threads {
+            let nt0 = t * tiles_per;
+            if nt0 >= nt_count {
+                break;
+            }
+            let nt_len = (nt_count - nt0).min(tiles_per);
+            let (p_chunk, p_rest) = rem_packed.split_at_mut(nt_len * frag_stride);
+            rem_packed = p_rest;
+            let (w_chunk, w_rest) = rem_ws.split_at_mut(nt_len * 16);
+            rem_ws = w_rest;
+            let src_start = nt0 * 16 * k * 2;
+            let src_end = (nt0 + nt_len) * 16 * k * 2;
+            let src_slice = &bf16_bytes[src_start..src_end];
+
+            scope.spawn(move || {
+                let mut row_f = vec![0.0f32; k];
+                let mut tile_q = vec![0i8; 16 * k];
+                for local_nt in 0..nt_len {
+                    for r in 0..16usize {
+                        let row_off = (local_nt * 16 + r) * k * 2;
+                        for (j, pair) in src_slice[row_off..row_off + k * 2]
+                            .chunks_exact(2)
+                            .enumerate()
+                        {
+                            let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                            row_f[j] = f32::from_bits(u32::from(bits) << 16);
+                        }
+                        hadamard32_f32(&mut row_f);
+                        let amax = row_f.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+                        let sc = (amax / 127.0f32).max(1e-30f32);
+                        let inv = 1.0f32 / sc;
+                        w_chunk[local_nt * 16 + r] = sc;
+                        let dst_q = &mut tile_q[r * k..(r + 1) * k];
+                        for j in 0..k {
+                            dst_q[j] = (row_f[j] * inv).clamp(-127.0, 127.0).round_ties_even() as i8;
+                        }
+                    }
+                    let tile_out = &mut p_chunk[local_nt * frag_stride..(local_nt + 1) * frag_stride];
+                    for kk in 0..ksg {
+                        let frag = kk * 256;
+                        for lane in 0..32usize {
+                            let row = lane & 15;
+                            let k0 = kk * 16 + (lane >> 4) * 8;
+                            let base = frag + lane * 8;
+                            for b in 0..8usize {
+                                tile_out[base + b] = tile_q[row * k + k0 + b] as u8;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut ws_bytes = Vec::with_capacity(n * 4);
+    for &s in &ws {
+        ws_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    Ok((packed, ws_bytes))
+}
+
 // --------------------------------------------------------------------------- minimal safetensors reader
 
 struct StEntry {
@@ -1673,5 +1764,72 @@ mod tests {
         for (a, b) in orig.iter().zip(&v) {
             assert!((a - b).abs() < 1e-5, "{a} vs {b}");
         }
+    }
+
+    #[test]
+    fn quantize_bf16_hadi8_w8_matches_reference_gemm() {
+        let (m, n, k) = (4usize, 64usize, 128usize);
+        let mut st: u64 = 0x1234_5678_9abc_def0;
+        let mut next_f = |scale: f32| -> f32 {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            let u = ((st >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        };
+        let a_f: Vec<f32> = (0..m * k).map(|_| next_f(1.5)).collect();
+        let w_f: Vec<f32> = (0..n * k).map(|_| next_f(0.8)).collect();
+        let (a_u16, _) = to_bf16_bytes(&a_f);
+        let (_, w_bytes) = to_bf16_bytes(&w_f);
+
+        let (packed, ws_bytes) = quantize_bf16_hadi8_w8(&w_bytes, n, k).unwrap();
+        assert_eq!(packed.len(), n * k);
+        assert_eq!(ws_bytes.len(), n * 4);
+        let ws: Vec<f32> = ws_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+
+        // Unpack layout 18 back to row-major i8 and verify against BF16 matmul.
+        let mut w_q = vec![0i8; n * k];
+        let ksg = k / 16;
+        for nt in 0..n / 16 {
+            for kk in 0..ksg {
+                let frag = (nt * ksg + kk) * 256;
+                for lane in 0..32usize {
+                    let row = nt * 16 + (lane & 15);
+                    let k0 = kk * 16 + (lane >> 4) * 8;
+                    for b in 0..8usize {
+                        w_q[row * k + k0 + b] = packed[frag + lane * 8 + b] as i8;
+                    }
+                }
+            }
+        }
+        let ones = vec![1.0f32; k];
+        let mut q_a = Vec::with_capacity(m * k);
+        let mut s_a = Vec::with_capacity(m);
+        for r in 0..m {
+            let row: Vec<f32> = a_u16[r * k..(r + 1) * k]
+                .iter()
+                .map(|&u| bf16_to_f32(u))
+                .collect();
+            let (q, sc) = cpu_quant_hadi8_row(&row, &ones, true);
+            q_a.extend(q);
+            s_a.push(sc);
+        }
+        let got = cpu_gemm_iu8(&q_a, &s_a, &w_q, &ws, m, n, k, true);
+        let mut sq = 0.0f64;
+        for r in 0..m {
+            for c in 0..n {
+                let mut ref_v = 0.0f32;
+                for j in 0..k {
+                    ref_v += bf16_to_f32(a_u16[r * k + j]) * w_f[c * k + j];
+                }
+                let d = bf16_to_f32(got[r * n + c]) - ref_v;
+                sq += f64::from(d) * f64::from(d);
+            }
+        }
+        let rmse = (sq / (m * n) as f64).sqrt();
+        assert!(rmse < 0.05, "hadi8 W8 RMSE too high: {rmse}");
     }
 }

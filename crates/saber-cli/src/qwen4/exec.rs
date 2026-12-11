@@ -79,14 +79,67 @@ struct MoeLayout {
     route_blocks: usize,
 }
 
-fn moe_layout(rows: usize) -> MoeLayout {
+fn moe_layout(rows: usize, tile_blocks: usize) -> MoeLayout {
     let routes = rows * TOPK;
+    let active_experts = LOCAL_EXPERTS.min(routes);
+    // Exact upper bound on `occamy_moe_route_topk8_sort_e256`:
+    // - Routed experts: sum_e ceil(c_e / 16) * 16 <= routes + active_experts * 15 (rounded to 16)
+    // - Shared expert (rank 0): ceil(rows / 16) * 16
+    let routed_rows = (routes + active_experts * 15).div_ceil(16) * 16;
+    let shared_rows = rows.div_ceil(16) * 16;
+    let tr = 16 * tile_blocks.max(1);
+    let routed_tiles = routes / tr + active_experts;
+    let shared_tiles = rows.div_ceil(tr);
     MoeLayout {
         routes,
-        row_cap: routes * 16 + 16,
-        tile_cap: routes + 1,
+        row_cap: routed_rows + shared_rows,
+        tile_cap: routed_tiles + shared_tiles,
         route_blocks: rows.div_ceil(32),
     }
+}
+
+fn moe_dispatch_spec(macaq_iu8: bool, rows: usize) -> (usize, &'static str, String, String, u32, u32) {
+    let gu_ks: u32 = if rows == 1 { 4 } else { 1 };
+    let dn_ks: u32 = if rows == 1 { 2 } else { 1 };
+    if !macaq_iu8 {
+        return (
+            1,
+            "moe_grouped",
+            format!("moe_grouped_w4a8_bk128_ks{gu_ks}_tm1_g1_p1"),
+            format!("moe_grouped_w4a8_bk128_ks{dn_ks}_tm1_g0_p1"),
+            gu_ks,
+            dn_ks,
+        );
+    }
+    if rows <= 64 {
+        return (
+            1,
+            "moe_macfn3",
+            format!("macfn3_i4_bk128_ks{gu_ks}_tm1_g1_pf"),
+            format!("macfn3_i4_bk64_ks{dn_ks}_tm1_g0_pf"),
+            gu_ks,
+            dn_ks,
+        );
+    }
+    if rows <= 256 {
+        return (
+            2,
+            "moe_macfn3",
+            "macfn3_i4_bk128_ks1_tm2_g1".to_string(),
+            "macfn3_i4_bk64_ks1_tm2_g0".to_string(),
+            1,
+            1,
+        );
+    }
+    // Prefill rows > 256: 64-row (TM=4) weight-cached grouped GEMM tiles (`moe_macfn9`).
+    (
+        4,
+        "moe_macfn9",
+        "macfn9_i4_bk128_ks1_tm4_g1_wc".to_string(),
+        "macfn9_i4_bk64_ks1_tm4_g0_wc".to_string(),
+        1,
+        1,
+    )
 }
 
 pub(super) fn accepted_draft_count(target: &[u32], drafts: &[u32]) -> usize {
@@ -119,6 +172,14 @@ pub struct ExecArgs {
     pub trace_layers: bool,
     pub force_dense_qsa: bool,
     pub no_capture: bool,
+    /// Quantize `lm_head.weight` on-the-fly to Hadamard-32 W8A8 (`macaq_iu8_dec_w8_tm1`).
+    pub lm_head_w8: bool,
+    /// Quantize DFlash2 5-layer weights on-the-fly to Hadamard-32 W8A8 (100% lossless for target).
+    pub dflash2_w8: bool,
+    /// Frequency-ranked draft vocabulary size for DFlash2 (`0` = full 248,320; 100% lossless).
+    pub dflash2_vocab: usize,
+    /// Evaluate exact BF16 vs Hadamard-32 W8A8 `lm_head` KL divergence & top-1 match after prefill.
+    pub eval_lm_head_kl: bool,
 }
 
 /// 16-byte-aligned offsets inside one pinned host staging buffer for per-step H2D uploads,
@@ -733,7 +794,10 @@ pub(super) struct Qwen4Runtime {
     pub max_requests: usize,
     pub nbs: usize,
     pub lm_head_w4: bool,
+    pub lm_head_w8: bool,
     pub macaq_iu8: bool,
+    df_head_vocab: Option<Vec<i64>>,
+    df_head_stem: String,
     pub conv_slots: usize,
     pub conv_bytes: usize,
     pub state_bytes: usize,
@@ -779,11 +843,14 @@ impl Qwen4Runtime {
 
         let mut lm_head_w4 = false;
         let mut macaq_iu8 = false;
+        let mut lm_head_bf16: Option<Vec<u8>> = None;
         let mut ple_mult = Vec::new();
         let mut ple_sizes = Vec::new();
         let mut ple_offs = Vec::new();
         let ple_layer = config.ple.layer_indices()[0];
         let ple_pref = format!("model.language_model.layers.{ple_layer}.ple.ple_embedding");
+        let want_df_vocab = args.dflash2_pack.is_some() && args.dflash2_vocab > 0;
+        let want_lm_w8 = args.lm_head_w8 || args.eval_lm_head_kl;
 
         for reader in [&rank_pack, &shared_pack] {
             for index in 0..reader.records().len() {
@@ -808,6 +875,12 @@ impl Qwen4Runtime {
                     ple_offs = data.to_vec();
                     continue;
                 }
+                if name == "lm_head.weight" && (want_lm_w8 || want_df_vocab) {
+                    lm_head_bf16 = Some(data.to_vec());
+                    if args.lm_head_w8 && !args.eval_lm_head_kl {
+                        continue;
+                    }
+                }
                 buffers.bytes(hip, stream, name, &data)?;
             }
         }
@@ -815,6 +888,112 @@ impl Qwen4Runtime {
             !(macaq_iu8 && lm_head_w4),
             "qwen4 macaq_iu8 packs keep lm_head in BF16 (remove lm_head.w4.*)"
         );
+        let lm_head_w8 = args.lm_head_w8 && !lm_head_w4;
+        let half_vocab = config.vocab_size as usize / 2;
+        let mut df_head_vocab: Option<Vec<i64>> = None;
+        let mut df_head_stem = String::new();
+        if want_lm_w8 || want_df_vocab {
+            let ones: Vec<u8> = (0..H).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+            buffers.bytes(hip, stream, "had_t_one".into(), &ones)?;
+        }
+        let mut lm_w8_host: Option<(Vec<u8>, Vec<u8>)> = None;
+        if want_lm_w8 && !lm_head_w4 {
+            if let Some(raw_bf16) = lm_head_bf16.as_deref() {
+                let (w_q, ws) = super::macaq_pack::quantize_bf16_hadi8_w8(raw_bf16, half_vocab, H)?;
+                buffers.bytes(hip, stream, "lm_head.w8.w".into(), &w_q)?;
+                buffers.bytes(hip, stream, "lm_head.w8.ws".into(), &ws)?;
+                if want_df_vocab && rank == 0 {
+                    lm_w8_host = Some((w_q, ws));
+                }
+            }
+        }
+        if want_df_vocab && !lm_head_w4 {
+            let n_draft = args.dflash2_vocab;
+            ensure!(
+                n_draft >= 256 && n_draft % 256 == 0 && n_draft <= half_vocab + 128,
+                "--dflash2-vocab must be a multiple of 256 in 256..={} (got {n_draft})",
+                half_vocab + 128
+            );
+            let half_df = n_draft / 2;
+            let r1_from_r0 = half_df - 128;
+            let special_start = 248_044usize;
+            ensure!(
+                special_start >= half_vocab && special_start + 128 <= config.vocab_size as usize,
+                "special token slice out of vocab range"
+            );
+            if rank == 0 {
+                let (r0_w, r0_ws, send_w, send_ws, reuse_lm_w8) =
+                    if let Some((w_all, ws_all)) = lm_w8_host.take() {
+                        let sw = w_all[half_df * H..(half_df + r1_from_r0) * H].to_vec();
+                        let sws = ws_all[half_df * 4..(half_df + r1_from_r0) * 4].to_vec();
+                        (Vec::new(), Vec::new(), sw, sws, true)
+                    } else {
+                        let raw = lm_head_bf16
+                            .as_deref()
+                            .context("lm_head.weight missing for draft vocab")?;
+                        let prefix_rows = half_df + r1_from_r0;
+                        let (w_pre, ws_pre) = super::macaq_pack::quantize_bf16_hadi8_w8(
+                            &raw[..prefix_rows * H * 2],
+                            prefix_rows,
+                            H,
+                        )?;
+                        let r0w = w_pre[..half_df * H].to_vec();
+                        let r0s = ws_pre[..half_df * 4].to_vec();
+                        let sw = w_pre[half_df * H..prefix_rows * H].to_vec();
+                        let sws = ws_pre[half_df * 4..prefix_rows * 4].to_vec();
+                        (r0w, r0s, sw, sws, false)
+                    };
+                let mut payload = Vec::with_capacity(send_w.len() + send_ws.len());
+                payload.extend_from_slice(&send_w);
+                payload.extend_from_slice(&send_ws);
+                let _ = peer.exchange().xchg_bytes("qwen4.df_vocab_w8", &payload)?;
+                if reuse_lm_w8 {
+                    df_head_stem = "lm_head.w8".into();
+                } else {
+                    buffers.bytes(hip, stream, "df_lm_head.w8.w".into(), &r0_w)?;
+                    buffers.bytes(hip, stream, "df_lm_head.w8.ws".into(), &r0_ws)?;
+                    df_head_stem = "df_lm_head.w8".into();
+                }
+                df_head_vocab = Some((0..half_df as i64).collect());
+            } else {
+                let payload = peer.exchange().xchg_bytes("qwen4.df_vocab_w8", &[])?;
+                let w_bytes = r1_from_r0 * H;
+                let ws_bytes = r1_from_r0 * 4;
+                ensure!(
+                    payload.len() == w_bytes + ws_bytes,
+                    "qwen4.df_vocab_w8 IPC mismatch: {} vs {}",
+                    payload.len(),
+                    w_bytes + ws_bytes
+                );
+                let raw = lm_head_bf16
+                    .as_deref()
+                    .context("lm_head.weight missing on rank 1 for special draft tokens")?;
+                let sp_local = special_start - half_vocab;
+                let (sp_w, sp_ws) = super::macaq_pack::quantize_bf16_hadi8_w8(
+                    &raw[sp_local * H * 2..(sp_local + 128) * H * 2],
+                    128,
+                    H,
+                )?;
+                let mut full_w = Vec::with_capacity(half_df * H);
+                full_w.extend_from_slice(&payload[..w_bytes]);
+                full_w.extend_from_slice(&sp_w);
+                let mut full_ws = Vec::with_capacity(half_df * 4);
+                full_ws.extend_from_slice(&payload[w_bytes..]);
+                full_ws.extend_from_slice(&sp_ws);
+                buffers.bytes(hip, stream, "df_lm_head.w8.w".into(), &full_w)?;
+                buffers.bytes(hip, stream, "df_lm_head.w8.ws".into(), &full_ws)?;
+                df_head_stem = "df_lm_head.w8".into();
+                let mut ids = Vec::with_capacity(half_df);
+                for id in half_df..half_df + r1_from_r0 {
+                    ids.push(id as i64);
+                }
+                for id in special_start..special_start + 128 {
+                    ids.push(id as i64);
+                }
+                df_head_vocab = Some(ids);
+            }
+        }
+        drop(lm_head_bf16);
         let ple_hash = PleHash::from_buffers(
             &config.ple,
             config.eos_token_id,
@@ -862,6 +1041,7 @@ impl Qwen4Runtime {
                     args.max_requests,
                     args.max_ctx,
                     args.max_rows.min(64),
+                    args.dflash2_w8,
                 )?;
                 df.config
                     .validate_against_target(&config)
@@ -893,7 +1073,10 @@ impl Qwen4Runtime {
             max_requests: args.max_requests,
             nbs,
             lm_head_w4,
+            lm_head_w8,
             macaq_iu8,
+            df_head_vocab,
+            df_head_stem,
             conv_slots,
             conv_bytes,
             state_bytes,
@@ -920,14 +1103,21 @@ impl Qwen4Runtime {
         rt.allocate_scratch(hip, stream, max_verify)?;
         hip.sync_stream(stream)?;
         println!(
-            "qwen4 rank{rank}: loaded {:.2} GiB VRAM (quant={}, max_ctx={}, max_rows={}, slots={}, lm_head={}, dflash2={}, graphs={})",
+            "qwen4 rank{rank}: loaded {:.2} GiB VRAM (quant={}, max_ctx={}, max_rows={}, slots={}, lm_head={}, dflash2={}, df_vocab={}, graphs={})",
             rt.buffers.bytes_total() as f64 / (1u64 << 30) as f64,
             if rt.macaq_iu8 { "macaq-iu8" } else { "mxfp4" },
             rt.max_ctx,
             rt.max_rows,
             rt.max_requests,
-            if rt.lm_head_w4 { "w4" } else { "bf16" },
+            if rt.lm_head_w4 {
+                "w4"
+            } else if rt.lm_head_w8 {
+                "w8-hadi8"
+            } else {
+                "bf16"
+            },
             rt.dflash2.is_some(),
+            rt.df_head_vocab.as_ref().map_or(0, |v| v.len() * 2),
             rt.capture_decode,
         );
         Ok(rt)
@@ -1079,12 +1269,26 @@ impl Qwen4Runtime {
 
         // Core activation buffers (`bi_q` and `gated_q` padded to 16-row A-tile stride for macaq_iu8)
         let m_tiled = m.div_ceil(16) * 16;
+        // `hc_down_sps` is 8 for m <= 16, 4 for m <= 64, and 2 for m > 64.
+        let hc_part_slices = (HC_S * 8 * m.min(16))
+            .max(HC_S * 4 * m.min(64))
+            .max(HC_S * 2 * m);
+        // `dense_bf16` split-K (`part`) is only used for:
+        // - `m <= 64` (up to `W = 8192`, `splits <= 4`),
+        // - `lm_head` (`m <= max_verify`, `N = half_vocab`, `splits <= 4`),
+        // - `m > 64` with `N % 128 != 0` (`in_proj_ba` N=64, `shared_gate` N=1, `splits <= 2`).
+        let bf16_part_bytes = (4 * max_verify * half_vocab * 4)
+            .max(4 * m.min(64) * W * 4)
+            .max(2 * m * 64 * 4);
+        let bf16_cnt_bytes = (max_verify.div_ceil(16) * half_vocab.div_ceil(64))
+            .max(m.div_ceil(16) * W.div_ceil(64))
+            * 4;
         for (name, bytes) in [
             ("emb_local", m * H * 2),
             ("emb", m * H * 2),
             ("hid0", m * W * 2),
             ("hid1", m * W * 2),
-            ("hc_part", (HC_S * 8) * m * HC_PSTR * 4),
+            ("hc_part", hc_part_slices * HC_PSTR * 4),
             ("hc_rr", m * HC_S * 4),
             ("hc_cnt", m.div_ceil(16) * 4),
             ("hc_lora", m * HC_R * 2),
@@ -1128,9 +1332,9 @@ impl Qwen4Runtime {
                 "qsa_who",
                 m.div_ceil(32).max(1) * fn19::who_stride(self.max_ctx as u32) as usize * 4,
             ),
-            // Dense BF16 GEMM split-K scratch (widest N = W = 8192)
-            ("part", 4 * m * W * 4),
-            ("cnt", m.div_ceil(16) * W.div_ceil(64) * 4),
+            // Dense BF16 GEMM split-K scratch
+            ("part", bf16_part_bytes),
+            ("cnt", bf16_cnt_bytes),
             // Attention split-KV partials (splits up to 64)
             ("attn_part_o", 64 * max_verify * NQ * HD * 4),
             ("attn_part_lse", 64 * max_verify * NQ * 4),
@@ -1166,12 +1370,12 @@ impl Qwen4Runtime {
         self.buffers
             .zero(hip, stream, "qsa_nkeys".into(), (qsa_ctas * 4) as u64)?;
 
-        // MoE routing & W4A8 scratch buffers sized for max_rows.
+        // MoE routing & W4A8 scratch buffers sized for max_rows (worst-case tile_blocks = 1).
         // Split-K partials (`moe_part`, `moe_cnt`, `w4_part`, `w4_cnt`) are only used for
         // decode/verify rows (ks > 1), so sizing them for decode avoids wasting >1 GiB VRAM at
-        // large prefill `max_rows` (e.g. 256..512).
-        let ml = moe_layout(m);
-        let ml_dec = moe_layout(max_verify);
+        // large prefill `max_rows` (e.g. 2048..4096).
+        let ml = moe_layout(m, 1);
+        let ml_dec = moe_layout(max_verify, 1);
         let w4_sk_m = m.min(32);
         let w4_sk_n = W;
         for (name, bytes) in [
@@ -1235,8 +1439,9 @@ impl Qwen4Runtime {
             ("dr_pen_values", max_verify * seam_pen_max.max(1) * 4),
             ("df_top_vals", DFLASH_STEPS * SEL_TOPK * 4),
             ("df_top_ids", DFLASH_STEPS * SEL_TOPK * 8),
-            ("df_q", DFLASH_STEPS * H),
-            ("df_s", DFLASH_STEPS * 4),
+            // A-tiled INT8 activation scratch for lm_head.w8 & df_lm_head.w8 (16-row padded)
+            ("df_q", max_verify.div_ceil(16) * 16 * H),
+            ("df_s", max_verify.div_ceil(16) * 16 * 4),
         ] {
             self.buffers.zero(hip, stream, name.into(), bytes as u64)?;
         }
@@ -1792,12 +1997,18 @@ impl Qwen4Runtime {
                     buf[off..off + 8].copy_from_slice(&p3[s].to_le_bytes());
                 }
             }
+            let ring_start = rows.saturating_sub(RING_ROWS);
             for r in 0..rows {
                 let p = (position + r) as i64;
                 buf[l.pos1 + r * 8..l.pos1 + (r + 1) * 8].copy_from_slice(&p.to_le_bytes());
                 buf[l.slots + r * 8..l.slots + (r + 1) * 8].copy_from_slice(&p.to_le_bytes());
+                let ring_slot = if r >= ring_start {
+                    p % RING_ROWS as i64
+                } else {
+                    -1i64
+                };
                 buf[l.ring_slots + r * 8..l.ring_slots + (r + 1) * 8]
-                    .copy_from_slice(&(p % RING_ROWS as i64).to_le_bytes());
+                    .copy_from_slice(&ring_slot.to_le_bytes());
                 buf[l.row_seq + r * 4..l.row_seq + (r + 1) * 4]
                     .copy_from_slice(&0i32.to_le_bytes());
             }
@@ -2757,7 +2968,9 @@ impl Qwen4Runtime {
             1,
             H,
         )?;
-        let ml = moe_layout(rows);
+        let (tile_blocks, moe_plugin, gu_sym, dn_sym, gu_ks, dn_ks) =
+            moe_dispatch_spec(self.macaq_iu8, rows);
+        let ml = moe_layout(rows, tile_blocks);
         self.buffers
             .fill_range(hip, stream, "row_tok", (ml.row_cap * 4) as u64, 0xff)?;
         for name in ["expert_cnt", "meta", "blk_cnt", "arrive"] {
@@ -2774,7 +2987,7 @@ impl Qwen4Runtime {
                 scalar(rows as i64),
                 scalar((self.rank as usize * LOCAL_EXPERTS) as i64),
                 scalar(LOCAL_EXPERTS as i64),
-                scalar(1),
+                scalar(tile_blocks as i64),
                 scalar(i64::from(self.rank == 0)),
                 buffer("route_ids"),
                 buffer("route_weights"),
@@ -2793,8 +3006,6 @@ impl Qwen4Runtime {
         )?;
         self.launch(stream, ctx, launcher, &route)?;
 
-        let gu_ks: u32 = if rows == 1 { 4 } else { 1 };
-        let dn_ks: u32 = if rows == 1 { 2 } else { 1 };
         if self.macaq_iu8 {
             let tok = descriptor(
                 "moe_macfn3",
@@ -2812,19 +3023,6 @@ impl Qwen4Runtime {
             )?;
             self.launch(stream, ctx, launcher, &tok)?;
         }
-        let (moe_plugin, gu_sym, dn_sym) = if self.macaq_iu8 {
-            (
-                "moe_macfn3",
-                format!("macfn3_i4_bk128_ks{gu_ks}_tm1_g1_pf"),
-                format!("macfn3_i4_bk64_ks{dn_ks}_tm1_g0_pf"),
-            )
-        } else {
-            (
-                "moe_grouped",
-                format!("moe_grouped_w4a8_bk128_ks{gu_ks}_tm1_g1_p1"),
-                format!("moe_grouped_w4a8_bk128_ks{dn_ks}_tm1_g0_p1"),
-            )
-        };
         let gate_up = descriptor(
             moe_plugin,
             &gu_sym,
@@ -2977,7 +3175,7 @@ impl Qwen4Runtime {
         quality_traces: Option<&mut Vec<Vec<u8>>>,
     ) -> anyhow::Result<()> {
         let ple_bytes = self.gather_ple_bytes(peer, slot, tokens, advance_ple_ctx)?;
-        self.forward_step_with_ple(
+        self.forward_step_inner(
             hip,
             stream,
             ctx,
@@ -2988,6 +3186,42 @@ impl Qwen4Runtime {
             position,
             decode,
             with_head,
+            false,
+            vision,
+            quality_traces,
+        )
+    }
+
+    /// Execute one prefill chunk, optionally skipping DFlash2 tap copies & KV ingestion when
+    /// the entire chunk lies strictly earlier than DFlash2's sliding window before the next
+    /// capture cut or prompt end (100% bit-exact because the ring overwrites those slots).
+    pub(super) fn forward_prefill_step(
+        &mut self,
+        hip: &HipThread,
+        stream: &Stream,
+        ctx: &LaunchCtx<'_>,
+        launcher: &mut Launcher,
+        peer: &mut RankPeer,
+        slot: usize,
+        tokens: &[u32],
+        position: usize,
+        skip_dflash: bool,
+        vision: Option<&super::vision::Qwen4Vision<'_>>,
+        quality_traces: Option<&mut Vec<Vec<u8>>>,
+    ) -> anyhow::Result<()> {
+        let ple_bytes = self.gather_ple_bytes(peer, slot, tokens, true)?;
+        self.forward_step_inner(
+            hip,
+            stream,
+            ctx,
+            launcher,
+            slot,
+            tokens,
+            &ple_bytes,
+            position,
+            false,
+            false,
+            skip_dflash,
             vision,
             quality_traces,
         )
@@ -3006,6 +3240,39 @@ impl Qwen4Runtime {
         decode: bool,
         with_head: bool,
         vision: Option<&super::vision::Qwen4Vision<'_>>,
+        quality_traces: Option<&mut Vec<Vec<u8>>>,
+    ) -> anyhow::Result<()> {
+        self.forward_step_inner(
+            hip,
+            stream,
+            ctx,
+            launcher,
+            slot,
+            tokens,
+            ple_bytes,
+            position,
+            decode,
+            with_head,
+            false,
+            vision,
+            quality_traces,
+        )
+    }
+
+    fn forward_step_inner(
+        &mut self,
+        hip: &HipThread,
+        stream: &Stream,
+        ctx: &LaunchCtx<'_>,
+        launcher: &mut Launcher,
+        slot: usize,
+        tokens: &[u32],
+        ple_bytes: &[u8],
+        position: usize,
+        decode: bool,
+        with_head: bool,
+        skip_dflash: bool,
+        vision: Option<&super::vision::Qwen4Vision<'_>>,
         mut quality_traces: Option<&mut Vec<Vec<u8>>>,
     ) -> anyhow::Result<()> {
         let rows = tokens.len();
@@ -3019,11 +3286,14 @@ impl Qwen4Runtime {
         self.stage_step(hip, stream, slot, tokens, ple_bytes, position, decode)?;
 
         let ple_ping = self.slots[slot].ple_ping;
-        let tap_layers: Vec<u32> = self
-            .dflash2
-            .as_ref()
-            .map(|d| d.config.target_layer_ids.clone())
-            .unwrap_or_default();
+        let tap_layers: Vec<u32> = if skip_dflash {
+            Vec::new()
+        } else {
+            self.dflash2
+                .as_ref()
+                .map(|d| d.config.target_layer_ids.clone())
+                .unwrap_or_default()
+        };
         let qsa_band = if decode {
             self.sparse_qsa_band(position + rows)
         } else {
@@ -3114,13 +3384,18 @@ impl Qwen4Runtime {
         self.slots[slot].ple_drop = 0;
 
         // Ingest target taps into DFlash2 during prefill (verify ingestion is done only for accepted rows).
-        if !decode && self.dflash2.is_some() {
-            let n_taps = tap_layers.len();
-            let tap_ptrs: Vec<&DevicePtr> = (0..n_taps)
-                .map(|t| self.buffers.get(&format!("tap.{t}")))
-                .collect::<anyhow::Result<_>>()?;
-            let df = self.dflash2.as_mut().expect("checked");
-            df.ingest_context(hip, stream, ctx, launcher, slot, position, rows, &tap_ptrs)?;
+        if !decode {
+            if let Some(df) = self.dflash2.as_mut() {
+                if skip_dflash {
+                    df.advance_context_only(slot, position, rows);
+                } else {
+                    let n_taps = tap_layers.len();
+                    let tap_ptrs: Vec<&DevicePtr> = (0..n_taps)
+                        .map(|t| self.buffers.get(&format!("tap.{t}")))
+                        .collect::<anyhow::Result<_>>()?;
+                    df.ingest_context(hip, stream, ctx, launcher, slot, position, rows, &tap_ptrs)?;
+                }
+            }
         }
         Ok(())
     }
@@ -3331,6 +3606,54 @@ impl Qwen4Runtime {
         Ok(())
     }
 
+    fn head_logits_w8(
+        &self,
+        stream: &Stream,
+        ctx: &LaunchCtx<'_>,
+        launcher: &mut Launcher,
+        in_buf: &str,
+        stem: &str,
+        rows: usize,
+        n_cols: usize,
+    ) -> anyhow::Result<()> {
+        let q = descriptor(
+            "dflash_hadi8",
+            "dflash_hadi8_act_t256g1",
+            [rows as u32, 1, 1],
+            256,
+            abi::SIG_DFLASH_HADI8_ACT,
+            vec![
+                buffer(in_buf),
+                buffer("df_q"),
+                buffer("df_s"),
+                scalar(H as i64),
+                buffer("had_t_one"),
+            ],
+        )?;
+        self.launch(stream, ctx, launcher, &q)?;
+        let tm = rows.div_ceil(16);
+        let d = descriptor(
+            "macaq_iu8",
+            &format!("macaq_iu8_dec_w8_tm{tm}"),
+            [(n_cols / 128) as u32, 1, 1],
+            256,
+            abi::SIG_MACAQ_IU8_DEC,
+            vec![
+                buffer("df_q"),
+                buffer(&format!("{stem}.w")),
+                buffer("df_s"),
+                buffer(&format!("{stem}.ws")),
+                null_buffer("decode_partial"),
+                null_buffer("decode_counter"),
+                buffer("head_logits"),
+                scalar(rows as i64),
+                scalar(n_cols as i64),
+                scalar(H as i64),
+            ],
+        )?;
+        self.launch(stream, ctx, launcher, &d)
+    }
+
     pub(super) fn head_rows(
         &self,
         hip: &HipThread,
@@ -3353,6 +3676,16 @@ impl Qwen4Runtime {
                 rows,
                 half,
                 H,
+            )?;
+        } else if self.lm_head_w8 {
+            self.head_logits_w8(
+                stream,
+                ctx,
+                launcher,
+                &format!("bi@{}", start_row * H * 2),
+                "lm_head.w8",
+                rows,
+                half,
             )?;
         } else {
             self.dense_bf16(
@@ -3660,7 +3993,19 @@ impl Qwen4Runtime {
             stream,
         }])?;
         let half = self.config.vocab_size as usize / 2;
-        if self.lm_head_w4 {
+        let topk_cols = if let Some(vocab) = &self.df_head_vocab {
+            let n_cols = vocab.len();
+            self.head_logits_w8(
+                stream,
+                ctx,
+                launcher,
+                "bi",
+                &self.df_head_stem,
+                DFLASH_STEPS,
+                n_cols,
+            )?;
+            n_cols
+        } else if self.lm_head_w4 {
             let quant = descriptor(
                 "qwen4_dflash",
                 "q4_dflash_act_quant_bf16",
@@ -3687,6 +4032,18 @@ impl Qwen4Runtime {
                 half,
                 H,
             )?;
+            half
+        } else if self.lm_head_w8 {
+            self.head_logits_w8(
+                stream,
+                ctx,
+                launcher,
+                "bi",
+                "lm_head.w8",
+                DFLASH_STEPS,
+                half,
+            )?;
+            half
         } else {
             self.dense_bf16(
                 hip,
@@ -3700,7 +4057,8 @@ impl Qwen4Runtime {
                 half,
                 H,
             )?;
-        }
+            half
+        };
         let topk = descriptor(
             "dflash_topk",
             "dflash_topk_bf16_k16",
@@ -3712,7 +4070,7 @@ impl Qwen4Runtime {
                 buffer("df_top_vals"),
                 buffer("df_top_ids"),
                 scalar(DFLASH_STEPS as i64),
-                scalar(half as i64),
+                scalar(topk_cols as i64),
                 scalar(SEL_TOPK as i64),
             ],
         )?;
@@ -3833,7 +4191,14 @@ impl Qwen4Runtime {
             .collect();
         let ids: Vec<i64> = host[l.df_top_ids..l.df_top_ids + ids_bytes]
             .chunks_exact(8)
-            .map(|c| i64::from_le_bytes(c.try_into().unwrap()) + offset_id)
+            .map(|c| {
+                let local = i64::from_le_bytes(c.try_into().unwrap());
+                if let Some(vocab) = &self.df_head_vocab {
+                    vocab[local as usize]
+                } else {
+                    local + offset_id
+                }
+            })
             .collect();
 
         let mut drafts_r0 = self.dflash2.as_mut().unwrap().select_draft_tokens(
@@ -4250,10 +4615,12 @@ pub fn run(hip: &HipThread, args: &ExecArgs) -> anyhow::Result<Vec<u32>> {
     // Prefill in chunks of max_rows
     let mut pos = 0usize;
     let total_prompt = args.tokens.len();
+    let dflash_window = rt.dflash2.as_ref().map_or(0, |d| d.window());
     while pos < total_prompt {
         let chunk = (total_prompt - pos).min(args.max_rows);
         let is_last = pos + chunk == total_prompt;
-        rt.forward_step(
+        let skip_dflash = dflash_window > 0 && (pos + chunk + dflash_window <= total_prompt);
+        rt.forward_prefill_step(
             hip,
             &stream,
             &ctx,
@@ -4262,15 +4629,25 @@ pub fn run(hip: &HipThread, args: &ExecArgs) -> anyhow::Result<Vec<u32>> {
             0,
             &args.tokens[pos..pos + chunk],
             pos,
-            false,
-            true,
-            false,
+            skip_dflash,
             None,
             if is_last { traces.as_mut() } else { None },
         )?;
         pos += chunk;
     }
     let last_chunk_rows = ((total_prompt - 1) % args.max_rows) + 1;
+    if args.eval_lm_head_kl {
+        eval_lm_head_kl_report(
+            hip,
+            &stream,
+            &ctx,
+            &mut launcher,
+            &mut peer,
+            &rt,
+            last_chunk_rows,
+        )?;
+        return Ok(Vec::new());
+    }
     let final_hidden_bytes = if args.quality_reference.is_some() && rank == 0 {
         hip.sync_stream(&stream)?;
         let all = rt
@@ -4401,4 +4778,250 @@ pub fn run(hip: &HipThread, args: &ExecArgs) -> anyhow::Result<Vec<u32>> {
         }
     }
     Ok(generated)
+}
+
+fn eval_lm_head_kl_report(
+    hip: &HipThread,
+    stream: &Stream,
+    ctx: &LaunchCtx<'_>,
+    launcher: &mut Launcher,
+    peer: &mut RankPeer,
+    rt: &Qwen4Runtime,
+    last_chunk_rows: usize,
+) -> anyhow::Result<()> {
+    let half = rt.config.vocab_size as usize / 2;
+    let n_eval = last_chunk_rows.min(256);
+    let mut kl_fulls = Vec::with_capacity(n_eval);
+    let mut kl_top5s = Vec::with_capacity(n_eval);
+    let mut top1_hits = 0usize;
+    let mut top5_hits = 0usize;
+    let mut sq_sum = 0.0f64;
+    let mut max_abs = 0.0f32;
+    let mut total_elems = 0usize;
+
+    for r in 0..n_eval {
+        rt.dense_bf16(
+            hip,
+            stream,
+            ctx,
+            launcher,
+            &format!("bi@{}", r * H * 2),
+            "lm_head.weight",
+            "head_logits",
+            1,
+            half,
+            H,
+        )?;
+        let bf16_logits = rt.download_logits_row(hip, stream, peer, 0)?;
+
+        rt.head_logits_w8(
+            stream,
+            ctx,
+            launcher,
+            &format!("bi@{}", r * H * 2),
+            "lm_head.w8",
+            1,
+            half,
+        )?;
+        let w8_logits = rt.download_logits_row(hip, stream, peer, 0)?;
+
+        if rt.rank == 0 {
+            let v = bf16_logits.len();
+            let max_p = bf16_logits
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max) as f64;
+            let max_q = w8_logits
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max) as f64;
+            let mut sum_p = 0.0f64;
+            let mut sum_q = 0.0f64;
+            let mut top5_p: [(f32, usize); 5] = [(f32::NEG_INFINITY, 0); 5];
+            let mut argmax_q = 0usize;
+            let mut best_q = f32::NEG_INFINITY;
+            for i in 0..v {
+                let lp = bf16_logits[i];
+                let lq = w8_logits[i];
+                let d = (lp - lq).abs();
+                if d > max_abs {
+                    max_abs = d;
+                }
+                sq_sum += f64::from(d) * f64::from(d);
+                sum_p += (f64::from(lp) - max_p).exp();
+                sum_q += (f64::from(lq) - max_q).exp();
+                if lq > best_q {
+                    best_q = lq;
+                    argmax_q = i;
+                }
+                if lp > top5_p[4].0 {
+                    top5_p[4] = (lp, i);
+                    for j in (1..5).rev() {
+                        if top5_p[j].0 > top5_p[j - 1].0 {
+                            top5_p.swap(j, j - 1);
+                        }
+                    }
+                }
+            }
+            total_elems += v;
+            let lse_p = max_p + sum_p.ln();
+            let lse_q = max_q + sum_q.ln();
+            let mut kl_full = 0.0f64;
+            for i in 0..v {
+                let log_p = f64::from(bf16_logits[i]) - lse_p;
+                let log_q = f64::from(w8_logits[i]) - lse_q;
+                let p = log_p.exp();
+                if p > 0.0 {
+                    kl_full += p * (log_p - log_q);
+                }
+            }
+            // Renormalized top-5 KL (exact same metric as MACaQ quality gate)
+            let p5_max = f64::from(top5_p[0].0);
+            let mut p5_sum = 0.0f64;
+            let mut q5_max = f64::NEG_INFINITY;
+            for &(_, idx) in &top5_p {
+                q5_max = q5_max.max(f64::from(w8_logits[idx]));
+            }
+            let mut q5_sum = 0.0f64;
+            for &(lp, idx) in &top5_p {
+                p5_sum += (f64::from(lp) - p5_max).exp();
+                q5_sum += (f64::from(w8_logits[idx]) - q5_max).exp();
+            }
+            let p5_lse = p5_max + p5_sum.ln();
+            let q5_lse = q5_max + q5_sum.ln();
+            let mut kl_top5 = 0.0f64;
+            for &(lp, idx) in &top5_p {
+                let log_p = f64::from(lp) - p5_lse;
+                let log_q = f64::from(w8_logits[idx]) - q5_lse;
+                kl_top5 += log_p.exp() * (log_p - log_q);
+            }
+            kl_fulls.push(kl_full);
+            kl_top5s.push(kl_top5);
+            if argmax_q == top5_p[0].1 {
+                top1_hits += 1;
+            }
+            if top5_p.iter().any(|&(_, idx)| idx == argmax_q) {
+                top5_hits += 1;
+            }
+        }
+    }
+
+    // GPU microbenchmark: 8-row verify lm_head (BF16 vs Hadamard-32 W8A8)
+    let bench_rows = last_chunk_rows.min(DFLASH_BLOCK);
+    let iters = 50usize;
+    for _ in 0..5 {
+        rt.dense_bf16(hip, stream, ctx, launcher, "bi", "lm_head.weight", "head_logits", bench_rows, half, H)?;
+    }
+    hip.sync_stream(stream)?;
+    let t_bf = Instant::now();
+    for _ in 0..iters {
+        rt.dense_bf16(hip, stream, ctx, launcher, "bi", "lm_head.weight", "head_logits", bench_rows, half, H)?;
+    }
+    hip.sync_stream(stream)?;
+    let bf16_ms = t_bf.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    for _ in 0..5 {
+        rt.head_logits_w8(stream, ctx, launcher, "bi", "lm_head.w8", bench_rows, half)?;
+    }
+    hip.sync_stream(stream)?;
+    let t_w8 = Instant::now();
+    for _ in 0..iters {
+        rt.head_logits_w8(stream, ctx, launcher, "bi", "lm_head.w8", bench_rows, half)?;
+    }
+    hip.sync_stream(stream)?;
+    let w8_ms = t_w8.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    if rt.rank == 0 {
+        kl_fulls.sort_by(|a, b| a.total_cmp(b));
+        kl_top5s.sort_by(|a, b| a.total_cmp(b));
+        let mean_full = kl_fulls.iter().sum::<f64>() / n_eval as f64;
+        let p50_full = kl_fulls[n_eval / 2];
+        let p95_full = kl_fulls[(n_eval * 95) / 100];
+        let max_full = *kl_fulls.last().unwrap_or(&0.0);
+        let mean_top5 = kl_top5s.iter().sum::<f64>() / n_eval as f64;
+        let rmse = (sq_sum / total_elems.max(1) as f64).sqrt();
+        println!(
+            "qwen4-lm-head-kl (n={n_eval}, V=248320): full_KL mean={mean_full:.6} p50={p50_full:.6} p95={p95_full:.6} max={max_full:.6} | top5_KL mean={mean_top5:.6} | top1={:.2}% ({top1_hits}/{n_eval}) top5={:.2}% ({top5_hits}/{n_eval}) | logit_rmse={rmse:.5} max_abs={max_abs:.4}",
+            100.0 * top1_hits as f64 / n_eval as f64,
+            100.0 * top5_hits as f64 / n_eval as f64,
+        );
+        println!(
+            "qwen4-lm-head-speed (rows={bench_rows}): bf16={bf16_ms:.3}ms vs w8-hadi8={w8_ms:.3}ms ({:.2}x, saves {:.3}ms/call)",
+            bf16_ms / w8_ms.max(1e-6),
+            bf16_ms - w8_ms,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moe_layout_bounds_all_distributions() {
+        for rows in [1usize, 8, 16, 64, 256, 1024, 2048, 4096] {
+            for tile_blocks in [1usize, 2, 4, 8] {
+                let ml = moe_layout(rows, tile_blocks);
+                let tr = 16 * tile_blocks;
+                // Worst-case row count: spread routes across as many local experts as possible.
+                let routes = rows * TOPK;
+                let k = LOCAL_EXPERTS.min(routes);
+                let base = routes / k.max(1);
+                let rem = routes % k.max(1);
+                let mut worst_rows = 0usize;
+                let mut worst_tiles = 0usize;
+                for i in 0..k {
+                    let c = base + usize::from(i < rem);
+                    let nb = c.div_ceil(16);
+                    worst_rows += nb * 16;
+                    worst_tiles += c.div_ceil(tr);
+                }
+                worst_rows += rows.div_ceil(16) * 16;
+                worst_tiles += rows.div_ceil(tr);
+                assert!(
+                    ml.row_cap >= worst_rows,
+                    "rows={rows} G={tile_blocks}: row_cap {} < worst_rows {worst_rows}",
+                    ml.row_cap
+                );
+                assert!(
+                    ml.tile_cap >= worst_tiles,
+                    "rows={rows} G={tile_blocks}: tile_cap {} < worst_tiles {worst_tiles}",
+                    ml.tile_cap
+                );
+                // Worst-case concentration: all routes on 1 local expert.
+                let conc_rows = routes.div_ceil(16) * 16 + rows.div_ceil(16) * 16;
+                let conc_tiles = routes.div_ceil(tr) + rows.div_ceil(tr);
+                assert!(ml.row_cap >= conc_rows);
+                assert!(ml.tile_cap >= conc_tiles);
+            }
+        }
+        // Tightness sanity: 4096 rows must stay compact (< 40K rows, not old 524K).
+        let ml4k = moe_layout(4096, 4);
+        assert!(ml4k.row_cap <= 40_000, "row_cap={}", ml4k.row_cap);
+        assert!(ml4k.tile_cap <= 720, "tile_cap={}", ml4k.tile_cap);
+    }
+
+    #[test]
+    fn moe_dispatch_selects_macfn9_for_prefill_and_preserves_decode() {
+        let (tb1, plug1, gu1, dn1, gks1, dks1) = moe_dispatch_spec(true, 1);
+        assert_eq!((tb1, plug1, gks1, dks1), (1, "moe_macfn3", 4, 2));
+        assert_eq!(gu1, "macfn3_i4_bk128_ks4_tm1_g1_pf");
+        assert_eq!(dn1, "macfn3_i4_bk64_ks2_tm1_g0_pf");
+
+        let (tb8, plug8, _, _, gks8, dks8) = moe_dispatch_spec(true, 8);
+        assert_eq!((tb8, plug8, gks8, dks8), (1, "moe_macfn3", 1, 1));
+
+        let (tb256, plug256, _, _, _, _) = moe_dispatch_spec(true, 256);
+        assert_eq!((tb256, plug256), (2, "moe_macfn3"));
+
+        let (tb2k, plug2k, gu2k, dn2k, _, _) = moe_dispatch_spec(true, 2048);
+        assert_eq!((tb2k, plug2k), (4, "moe_macfn9"));
+        assert_eq!(gu2k, "macfn9_i4_bk128_ks1_tm4_g1_wc");
+        assert_eq!(dn2k, "macfn9_i4_bk64_ks1_tm4_g0_wc");
+
+        // MXFP4 packs keep moe_grouped unchanged.
+        let (tb_mx, plug_mx, _, _, _, _) = moe_dispatch_spec(false, 2048);
+        assert_eq!((tb_mx, plug_mx), (1, "moe_grouped"));
+    }
 }
