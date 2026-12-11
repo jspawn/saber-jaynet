@@ -176,9 +176,77 @@ impl LoopConfig {
     pub fn active(&self) -> bool {
         self.num_passes > 1
     }
+
+    /// Stable content-addressed identity tag for prefix-tree / prompt-cache model keying.
+    /// Hashes the adapter checkpoint bytes alongside active pass & LoopCD parameters so looped
+    /// cache snapshots can never collide with stock Flash-Next or another adapter/pass count.
+    pub fn cache_tag(&self) -> anyhow::Result<String> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+
+        let mut f = File::open(&self.ckpt_path)
+            .with_context(|| format!("hashing loop adapter {}", self.ckpt_path.display()))?;
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+        let d = h.finalize();
+        let ckpt_id = u64::from_le_bytes(d[..8].try_into().expect("8"));
+        Ok(format!(
+            "|loop t{}|cd {:08x} {} {}|pp {}|cl {:?}|tm {:?}|ckpt {:016x}",
+            self.num_passes,
+            self.loop_cd_omega.to_bits(),
+            u8::from(self.loop_cd_ref_first),
+            u8::from(self.loop_cd_rms_match),
+            u8::from(self.per_pass_conditioning),
+            self.clamp_pass_idx,
+            self.t_max,
+            ckpt_id,
+        ))
+    }
 }
 
 // --------------------------------------------------------------------------- logical layer indexing
+
+/// Physical layer execution order across `passes` recurrent core passes (`48 + 16 * (T - 1)`):
+/// prelude `0..16`, core `16..32` repeated `passes` times, then coda `32..48`.
+/// When `passes <= 1`, this is the identity `0..48`.
+#[must_use]
+pub fn stage_schedule(passes: u32) -> Vec<u32> {
+    let n = super::plan::LAYERS;
+    if passes <= 1 {
+        return (0..n).collect();
+    }
+    let mut out = Vec::with_capacity((n + extra_layers(passes)) as usize);
+    out.extend(0..CORE_START);
+    for _ in 0..passes {
+        out.extend(CORE_START..CORE_END);
+    }
+    out.extend(CORE_END..n);
+    out
+}
+
+/// Execution step index in [`stage_schedule`] for base/pass-0/coda physical layer `l` (`0..48`).
+#[must_use]
+pub const fn stage_step_base(l: u32, passes: u32) -> u32 {
+    if l < CORE_END || passes <= 1 {
+        l
+    } else {
+        l + extra_layers(passes)
+    }
+}
+
+/// Execution step index in [`stage_schedule`] for extra core pass `p >= 1` at physical layer
+/// `base_l` (`CORE_START..CORE_END`).
+#[must_use]
+pub const fn stage_step_extra(pass: u32, base_l: u32) -> u32 {
+    base_l + pass * CORE_LEN
+}
 
 /// Extra logical core layers allocated for passes `1..T` (`16 * (T - 1)`).
 #[must_use]
@@ -1486,5 +1554,79 @@ mod tests {
                 ],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn stage_schedule_matches_execution_order_and_buffer_parity() {
+        for passes in 1..=4 {
+            let sched = stage_schedule(passes);
+            assert_eq!(sched.len(), (48 + extra_layers(passes)) as usize);
+            let mut visited = vec![false; sched.len()];
+            for l in 0..48u32 {
+                let s = stage_step_base(l, passes) as usize;
+                assert_eq!(sched[s], l);
+                assert!(!visited[s]);
+                visited[s] = true;
+                if passes > 1 && l + 1 == CORE_END {
+                    for p in 1..passes {
+                        for bl in CORE_START..CORE_END {
+                            let se = stage_step_extra(p, bl) as usize;
+                            assert_eq!(sched[se], bl);
+                            assert!(!visited[se]);
+                            visited[se] = true;
+                        }
+                    }
+                }
+            }
+            assert!(visited.iter().all(|&v| v));
+            // Any buffer count dividing CORE_LEN (1, 2, 4, 8, 16) maps every physical layer
+            // to the exact same ring buffer slot across all passes, preserving xptr retargets.
+            for buffers in [1u32, 2, 4, 8, 16] {
+                for (step, &l) in sched.iter().enumerate() {
+                    assert_eq!((step as u32) % buffers, l % buffers);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loop_cache_tag_distinguishes_passes_omega_and_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "saber-loop-tag-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("a.safetensors");
+        let p2 = dir.join("b.safetensors");
+        std::fs::write(&p1, b"adapter-weights-v1").unwrap();
+        std::fs::write(&p2, b"adapter-weights-v2").unwrap();
+        let base = LoopConfig {
+            ckpt_path: p1.clone(),
+            num_passes: 2,
+            core_start: CORE_START,
+            core_end: CORE_END,
+            coda_lora_layers: 8,
+            mode: "gated_workspace".into(),
+            lora_alpha: 32.0,
+            per_pass_conditioning: true,
+            t_max: None,
+            clamp_pass_idx: None,
+            loop_cd_omega: 0.0,
+            loop_cd_ref_first: false,
+            loop_cd_rms_match: true,
+        };
+        let t2 = base.cache_tag().unwrap();
+        let t3 = LoopConfig { num_passes: 3, ..base.clone() }.cache_tag().unwrap();
+        let tw = LoopConfig { loop_cd_omega: 0.5, ..base.clone() }.cache_tag().unwrap();
+        let tb = LoopConfig { ckpt_path: p2, ..base.clone() }.cache_tag().unwrap();
+        assert_ne!(t2, t3);
+        assert_ne!(t2, tw);
+        assert_ne!(t2, tb);
+        assert_eq!(t2, base.cache_tag().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -286,14 +286,12 @@ impl FnFlags {
             );
         }
         ensure!(
-            self.fn_prefix_tree_cuts == "today" || self.prefix_tree() || self.loop_active(),
+            self.fn_prefix_tree_cuts == "today" || self.prefix_tree(),
             "--fn-prefix-tree-cuts {}: the tree is off (--fn-prefix-tree on --fn-serve PORT)",
             self.fn_prefix_tree_cuts
         );
         ensure!(
-            self.fn_prefix_tree_end == DEFAULT_FN_PREFIX_TREE_END
-                || self.prefix_tree()
-                || self.loop_active(),
+            self.fn_prefix_tree_end == DEFAULT_FN_PREFIX_TREE_END || self.prefix_tree(),
             "--fn-prefix-tree-end {}: the tree is off (--fn-prefix-tree on --fn-serve PORT)",
             self.fn_prefix_tree_end
         );
@@ -447,7 +445,7 @@ impl FnFlags {
     /// `--no-fn-kv-pcache` (None = off).
     #[must_use]
     pub fn pcache_gib(&self) -> Option<f64> {
-        if self.no_fn_kv_pcache || self.loop_active() {
+        if self.no_fn_kv_pcache {
             return None;
         }
         if self.prefix_tree() {
@@ -469,9 +467,6 @@ impl FnFlags {
     /// `--warm-prompts`).
     #[must_use]
     pub fn prefix_tree(&self) -> bool {
-        if self.loop_active() {
-            return false;
-        }
         self.fn_serve.is_some()
             && match self.fn_prefix_tree.as_deref() {
                 Some(v) => v == "on",
@@ -624,13 +619,14 @@ impl FnFlags {
     }
 
     /// Whether the FN43 prefill staging ring may stand at this boot.
-    /// Looped Flash-Next re-enters core layers `16..31` after layer `31`, by which point the
-    /// single-pass staging ring has already reused those buffer slots for layers `32..47` and
-    /// raced with async SDMA copies; standing the ring down keeps those slots permanently in the
-    /// resident VRAM expert tier while leaving `--fn-vision` unaffected.
+    /// Under `--fn-loop-adapter`, the ring steps through the `48 + 16*(T-1)` execution schedule
+    /// and reuses each physical layer's `xptr` retargets across passes; this requires `buffers`
+    /// to divide `CORE_LEN` (`16`), which holds for the default `2` (and `1, 4, 8, 16`).
     #[must_use]
     pub fn stage_ring_ok(&self) -> bool {
-        self.ring_default_ok() && !self.loop_active()
+        self.ring_default_ok()
+            && (!self.loop_active()
+                || super::looped::CORE_LEN % self.xtier.xtier_stage_buffers == 0)
     }
 }
 /// Positions the cos/sin table covers at least (FN19: the long-context contexts; 8 MiB of bf16 a
@@ -6632,10 +6628,11 @@ pub fn plan_boot_at(
                 && f.fn_poison.is_none()
                 && f.fn_poison_step.is_none()
                 && !f.fn_diag_alias_ram
-                && !f.loop_active(),
-            "--xtier-stage (FN43's ring) runs in the worker form without the poison arms, the \
-             FN30b alias, or --fn-loop-adapter (single-pass ring slots are overwritten before \
-             recurrent core passes)"
+                && (!f.loop_active()
+                    || super::looped::CORE_LEN % f.xtier.xtier_stage_buffers == 0),
+            "--xtier-stage (FN43's ring) runs in the worker form without the poison arms or the \
+             FN30b alias, and requires --xtier-stage-buffers to divide {} under --fn-loop-adapter",
+            super::looped::CORE_LEN
         );
         ensure!(
             laws.iter()
@@ -9480,6 +9477,42 @@ mod tests {
         assert_eq!((o.min_gap, o.sys_min), (64, 512));
         // the served default boots admission by reservation: the tree is allowed there
         t.kv_tier_check(2).unwrap();
+        // looped Flash-Next enables both the tiered prefix tree and the loop-aware FN43 ring
+        let lp = fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-loop-adapter",
+            "/tmp/loop.safetensors",
+            "--fn-loop-passes",
+            "2",
+        ]);
+        assert!(lp.loop_active());
+        assert!(lp.prefix_tree());
+        assert_eq!(lp.pcache_gib(), Some(DEFAULT_FN_PREFIX_TREE_DRIVE_GIB));
+        assert!(lp.stage_ring_ok());
+        lp.kv_tier_check(2).unwrap();
+        let lp_buf1 = fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-loop-adapter",
+            "/tmp/loop.safetensors",
+            "--fn-loop-passes",
+            "2",
+            "--xtier-stage-buffers",
+            "1",
+        ]);
+        assert!(lp_buf1.stage_ring_ok());
+        assert!(!fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-loop-adapter",
+            "/tmp/loop.safetensors",
+            "--fn-loop-passes",
+            "2",
+            "--fn-prefix-tree",
+            "off",
+        ])
+        .prefix_tree());
         assert!(fnx(&[
             "--fn-prefix-tree",
             "on",

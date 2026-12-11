@@ -29,7 +29,7 @@ use saber_mem::expert_tier::{ExpertTier, PathCounts, RouteProfile};
 use saber_mem::ple_tier::{PleGate, PleIndex, PleSourceKind, PleTier};
 use saber_mem::xtier::XtierFile;
 use saber_model::qwen4_exp::ple_hash::{PleContext, PleHash};
-use saber_model::qwen4_exp::{LayerKind, Qwen4ExpConfig};
+use saber_model::qwen4_exp::Qwen4ExpConfig;
 use serde_json::{json, Value};
 
 use super::dev::{ArPair, ArRules, ArState, RankDev};
@@ -2322,6 +2322,7 @@ fn run_rank(
             h.stride,
             f.xtier.fn_ring_idle,
             f.xtier.stage_key(),
+            f.loop_passes(),
         )?),
         None => None,
     };
@@ -5526,7 +5527,9 @@ struct Ring {
     ids: Vec<u32>,
     /// The slots are lent to the tier (no staged pass owns them).
     lent: bool,
-    /// Per layer: the arrival mark (copy stream); per buffer: its layer ran its experts (compute).
+    /// Physical layer executed at each staging step (`48` for stock; `48 + 16*(T-1)` for looped).
+    schedule: Vec<u32>,
+    /// Per step: the arrival mark (copy stream); per buffer: its step ran its experts (compute).
     arrived: Vec<saber_hip::Event>,
     consumed: Vec<saber_hip::Event>,
     /// The pass's first copy / last arrival (timing, copy stream).
@@ -5873,11 +5876,20 @@ fn ring_boot(
     stride: u64,
     idle: bool,
     key: saber_mem::stage_ring::StageKey,
+    loop_passes: u32,
 ) -> anyhow::Result<Ring> {
     let shape = saber_mem::stage_ring::RingShape {
         buffers: law.buffers,
         slots: law.slots,
     };
+    ensure!(
+        loop_passes <= 1 || super::looped::CORE_LEN % shape.buffers == 0,
+        "--xtier-stage: --xtier-stage-buffers {} must divide {} for --fn-loop-adapter",
+        shape.buffers,
+        super::looped::CORE_LEN
+    );
+    let schedule = super::looped::stage_schedule(loop_passes);
+    let n_steps = schedule.len();
     let n = u64::from(shape.total());
     ensure!(
         budget.stage_slots == n,
@@ -5910,7 +5922,8 @@ fn ring_boot(
         mem,
         ids,
         lent: true,
-        arrived: (0..LAYERS).map(|_| ev(false)).collect::<Result<_, _>>()?,
+        schedule,
+        arrived: (0..n_steps).map(|_| ev(false)).collect::<Result<_, _>>()?,
         consumed: (0..shape.buffers)
             .map(|_| ev(false))
             .collect::<Result<_, _>>()?,
@@ -5935,7 +5948,7 @@ fn ring_boot(
         span_ms: 0.0,
         idle: if idle {
             Some(
-                (0..LAYERS)
+                (0..n_steps)
                     .map(|_| Ok((ev(true)?, ev(true)?)))
                     .collect::<anyhow::Result<_>>()?,
             )
@@ -5966,9 +5979,6 @@ fn ring_boot(
 /// ledger moved); any other pass lends it again (EMPTY: the insert law fills it behind that
 /// step's fence, after the ring's copies on the one copy stream). Returns whether the pass stages.
 fn ring_for(rk: &mut Rank<'_, '_>, rows: u32, prefill: bool) -> anyhow::Result<bool> {
-    if rk.looped.is_some() {
-        return Ok(false);
-    }
     let Some(r) = rk.ring.as_mut() else {
         return Ok(false);
     };
@@ -6011,16 +6021,21 @@ fn ring_start(rk: &mut Rank<'_, '_>, plan: saber_mem::stage_ring::StagePlan) -> 
     r.plan = Some(plan);
     r.pass = Default::default();
     r.pass_alt = Default::default();
-    for l in 0..r.shape.buffers.min(LAYERS) {
-        ring_issue(rk, l, None)?;
+    let n_init = r.shape.buffers.min(r.schedule.len() as u32);
+    for step in 0..n_init {
+        ring_issue(rk, step, None)?;
     }
     Ok(())
 }
 
-/// FN43: issue layer `l`'s ring copies (after `wait`: its buffer's previous user ran).
-fn ring_issue(rk: &Rank<'_, '_>, l: u32, wait: Option<usize>) -> anyhow::Result<()> {
+/// FN43: issue execution step `step`'s ring copies (after `wait`: its buffer's previous user ran).
+/// Under `--fn-loop-adapter`, `r.schedule[step]` revisits core layers `16..32` on passes `p >= 1`;
+/// because `CORE_LEN % buffers == 0`, each physical layer lands in the exact same ring buffer slot
+/// across all passes, preserving its `xptr` retargets with zero slot aliasing.
+fn ring_issue(rk: &Rank<'_, '_>, step: u32, wait: Option<usize>) -> anyhow::Result<()> {
     let r = rk.ring.as_ref().context("ring")?;
     let p = r.plan.as_ref().context("plan")?;
+    let l = r.schedule[step as usize];
     let copies: Vec<(u32, u64)> = p.layers[l as usize]
         .copies
         .iter()
@@ -6031,25 +6046,25 @@ fn ring_issue(rk: &Rank<'_, '_>, l: u32, wait: Option<usize>) -> anyhow::Result<
         &r.mem,
         &copies,
         wait.map(|b| &r.consumed[b]),
-        (l == 0).then_some(&r.t0),
-        &r.arrived[l as usize],
+        (step == 0).then_some(&r.t0),
+        &r.arrived[step as usize],
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
-    if l + 1 == LAYERS {
+    if step as usize + 1 == r.schedule.len() {
         rk.hip.record_event(&r.t1, &q.stream)?;
     }
     Ok(())
 }
 
-/// FN43: after layer `l`'s launches: its buffer is free once they ran (a compute-stream mark),
-/// and layer `l + buffers` fills it.
-fn ring_after_layer(rk: &mut Rank<'_, '_>, l: u32) -> anyhow::Result<()> {
+/// FN43: after execution step `step`'s launches: its buffer is free once they ran (a compute-stream
+/// mark), and step `step + buffers` fills it.
+fn ring_after_layer(rk: &mut Rank<'_, '_>, step: u32) -> anyhow::Result<()> {
     let r = rk.ring.as_ref().context("ring")?;
-    let b = r.shape.buffer(l);
+    let b = r.shape.buffer(step);
     rk.hip
         .record_event(&r.consumed[b as usize], &rk.dev.stream)?;
-    let next = l + r.shape.buffers;
-    if next < LAYERS {
+    let next = step + r.shape.buffers;
+    if (next as usize) < r.schedule.len() {
         ring_issue(rk, next, Some(b as usize))?;
     }
     Ok(())
@@ -6169,7 +6184,12 @@ fn ring_end(rk: &mut Rank<'_, '_>, m: u32) -> anyhow::Result<()> {
     let order = ring_order_suffix(r.key, &c, r.shadow.take().map(|_| alt));
     r.passes += 1;
     r.span_ms += span;
-    let gb = (p.copies() * r.stride) as f64 / 1e9;
+    let copies: u64 = r
+        .schedule
+        .iter()
+        .map(|&l| p.layers[l as usize].copies.len() as u64)
+        .sum();
+    let gb = (copies * r.stride) as f64 / 1e9;
     // LR-E: the armed pass's compute wait (the stream was synchronised by tier_end)
     let idle = match r.idle.as_ref() {
         Some(v) => {
@@ -6186,7 +6206,7 @@ fn ring_end(rk: &mut Rank<'_, '_>, m: u32) -> anyhow::Result<()> {
         "fnringpass rank{}: rows {m} staged {} records ({:.2} GB) max-layer-ram {} | copy span \
          {span:.2} ms = {:.1} GB/s | routed: ring {} uva {} vram {} | staged unrouted {}{idle}{order}",
         rk.rank,
-        p.copies(),
+        copies,
         gb,
         p.max_layer_ram(),
         gb / (span / 1e3).max(1e-9),
@@ -6443,8 +6463,9 @@ fn layer(
         ),
         None => (None, false),
     };
+    let ring_step = super::looped::stage_step_base(l, rk.pools.passes);
     layer_opt(
-        rk, em, l, complete, st, input, rows, cc, stat, gate, lora, None, no_rp, false,
+        rk, em, l, ring_step, complete, st, input, rows, cc, stat, gate, lora, None, no_rp, false,
     )
 }
 
@@ -6455,6 +6476,7 @@ fn layer_opt(
     rk: &mut Rank<'_, '_>,
     em: &mut Emitter<'_>,
     l: u32,
+    ring_step: u32,
     complete: bool,
     st: LayerState,
     input: LayerIn,
@@ -6481,7 +6503,7 @@ fn layer_opt(
     // FN53c: this step runs the device miss flag (one `fn_xmiss` launch a layer)
     let xm = complete && rk.xmiss.as_ref().is_some_and(|x| x.step);
     let m = cc.m;
-    let ringed = !skip_idlog && rk.ring.as_ref().is_some_and(|r| r.plan.is_some());
+    let ringed = rk.ring.as_ref().is_some_and(|r| r.plan.is_some());
     // FN47b: the capture arm rides a complete tier's target decode / verify steps
     em.pregate = None;
     if !skip_idlog {
@@ -6516,9 +6538,9 @@ fn layer_opt(
             let mut hook = Arrive {
                 dev: &mut rk.dev,
                 table: &rk.table,
-                arrived: &r.arrived[l as usize],
+                arrived: &r.arrived[ring_step as usize],
                 lw: &lw,
-                idle: r.idle.as_ref().map(|v| &v[l as usize]),
+                idle: r.idle.as_ref().map(|v| &v[ring_step as usize]),
             };
             emit_layer(
                 std::slice::from_mut(em),
@@ -6636,7 +6658,7 @@ fn layer_opt(
     rk.dev.exec(&rk.table, em)?;
     em.pregate = None;
     if complete && ringed {
-        ring_after_layer(rk, l)?;
+        ring_after_layer(rk, ring_step)?;
     }
     // FN120b: under `--fn-glue fold` the run's ids already sit at the log's offsets (one copy at
     // the run's end, `glue_end`); under `seeds` they sit in the glue region, not the arena
@@ -6761,10 +6783,12 @@ fn loop_after_layer(
                 None => rk.pools.batch(pool_l, dp),
             };
             let tl_p = super::looped::tier_layer_of_pool(pool_l, t_passes);
+            let ring_step = super::looped::stage_step_extra(p, base_l);
             let o_p = layer_opt(
                 rk,
                 em,
                 base_l,
+                ring_step,
                 complete,
                 st_p,
                 LayerIn::Stream(x_buf),
@@ -19325,6 +19349,11 @@ fn serve_rank(
         // boot, nor the reverse)
         if rk.pools.kv_mtp_dt != rk.pools.kv_dt {
             model.push_str(&format!("|kv mtp {}", rk.pools.kv_mtp_dt.name()));
+        }
+        // Looped Flash-Next: salt with passes, LoopCD settings, and adapter checkpoint hash so
+        // looped prefix snapshots never collide with stock Flash-Next or another adapter.
+        if let Some(ld) = rk.looped.as_ref() {
+            model.push_str(&ld.cfg.cache_tag()?);
         }
         // FN113: the tree's nodes are cut by its law (never mixed with FN45c's entries or across cut rules)
         let tree = f.prefix_tree_opts();

@@ -42,7 +42,7 @@ use saber_mem::kv_tier::{prefix_keys, PAGE_TOKENS};
 use saber_mem::prefix_tree::{Cursor, CutLaw, Key, RamTree};
 use std::collections::HashMap;
 
-use super::{plan, LayerKind, Live, Pools, Rank, LAYERS, RING};
+use super::{Live, Pools, Rank, LAYERS, RING};
 
 const MAGIC: u64 = 0x4e46_3435_6332_5043; // "CP2c54FN"
 /// The fixed header fields (u64 each) before the stash.
@@ -160,9 +160,16 @@ fn regions(
             None
         }
     };
-    for l in 0..=LAYERS as usize {
+    // Base target layers 0..LAYERS, then extra recurrent core pass pools
+    // (LAYERS + 1)..pool_len(p.passes), then MTP layer (LAYERS) LAST right before the PLE
+    // history so `end_copy`'s `(nr - 4)..(nr - 1)` MTP region slice stays exact for all T >= 1.
+    let pool_len = super::super::looped::pool_len(p.passes);
+    let order = (0..LAYERS as usize)
+        .chain((LAYERS as usize + 1)..pool_len)
+        .chain(std::iter::once(LAYERS as usize));
+    for l in order {
         let v = p.seq(slot, l);
-        if l == LAYERS as usize || plan::kind(l as u32) == LayerKind::Qsa {
+        if super::super::looped::pool_is_qsa(l) {
             out.push(vec![(v.ring, RING * 256)]);
             out.push(vec![(v.ringp, RING * 24)]);
             match paged.as_ref() {
@@ -488,7 +495,7 @@ pub(super) fn staging_bytes(pools: &Pools, max_ctx: u32, max_chunk: u32) -> u64 
     let regs: u64 = regions(pools, 0, max_ctx, 0, 0, IxView::Sizes)
         .map_or(0, |r| flat(&r).iter().map(|x| x.1).sum());
     let kv = u64::from(max_chunk.div_ceil(PAGE_TOKENS) + 2)
-        * u64::from(saber_mem::kv_tier::QSA_LAYERS)
+        * u64::from(super::super::looped::total_qsa(pools.passes))
         * super::super::kvwire::BB;
     hdr_len(super::W as usize * 2) as u64 + kv + regs
 }
@@ -695,8 +702,9 @@ fn move_kv_bounced(
         .as_ref()
         .context("the prompt cache needs the tiered KV")?;
     // FN68b: the tier's page bytes at the boot's dtype (bf16 = `kvwire::BB`, fp8 = half);
-    // FN68d: each layer's own (the MTP layer's twin at its dtype), layer-major
-    let q = saber_mem::kv_tier::QSA_LAYERS as usize;
+    // FN68d: each layer's own (the MTP layer's twin at its dtype), layer-major;
+    // Looped Flash-Next: includes the 4*(T-1) extra core QSA layers before MTP.
+    let q = super::super::looped::total_qsa(rk.pools.passes) as usize;
     let lbb: Vec<usize> = {
         let k = kv.borrow();
         (0..q as u32).map(|l| k.layer_bb(l) as usize).collect()
@@ -1479,7 +1487,7 @@ fn kv_lbb(rk: &Rank<'_, '_>) -> anyhow::Result<Vec<usize>> {
         .as_ref()
         .context("the prefix tree needs the tiered KV")?;
     let k = kv.borrow();
-    Ok((0..saber_mem::kv_tier::QSA_LAYERS)
+    Ok((0..super::super::looped::total_qsa(rk.pools.passes))
         .map(|l| k.layer_bb(l) as usize)
         .collect())
 }
@@ -2806,5 +2814,32 @@ mod tests {
         // the drafter's stash row at p0 - 1 lives in the previous block
         assert_eq!(chunk_blocks(8192, 16_384), (511, 1024));
         assert_eq!(chunk_blocks(8200, 8300), (512, 519));
+    }
+
+    #[test]
+    fn looped_t2_prefix_tree_layout_fits_bounce_and_pages() {
+        // T=2: 16 fp8 QSA layers (12 base + 4 pass-1) + 1 bf16 MTP layer = 17 QSA layers,
+        // and 48 GDN layers (36 base + 12 pass-1).
+        let qsa = super::super::super::looped::total_qsa(2) as usize;
+        assert_eq!(qsa, 17);
+        let one_bf16 = qsa * super::super::super::kvwire::BB as usize;
+        assert!(
+            BOUNCE / one_bf16 >= 48,
+            "16 MiB bounce moves at least 48 bf16 block sets even at T=2"
+        );
+        let set: u64 = 16 * 8192 + 16_384;
+        let mut sizes = Vec::new();
+        for _ in 0..48 {
+            sizes.extend([71_680u64, 786_432]);
+        }
+        for _ in 0..17 {
+            sizes.extend([2048u64, 192, 10 * 1024]);
+        }
+        sizes.push(13 * 10_240 * 2);
+        let (groups, pieces, pages) = layout(9, set, &sizes).unwrap();
+        assert_eq!(groups.iter().map(|g| g.1).sum::<u32>(), 9);
+        assert_eq!(pieces.len(), sizes.len());
+        let bytes: u64 = 9 * set + sizes.iter().sum::<u64>();
+        assert!(u64::from(pages) * TREE_PAGE >= bytes);
     }
 }
