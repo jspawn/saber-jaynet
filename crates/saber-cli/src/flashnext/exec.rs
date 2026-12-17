@@ -154,9 +154,36 @@ pub fn mtp_x4_dims(lw: &LayerW, target: Dims) -> anyhow::Result<Dims> {
             target.xtp2 && target.eloc == target.experts && target.shared,
             "--fn-mtp-split tp2: the MTP half slab runs at the target's tp2 dims ({target:?})"
         );
-        Ok(target)
+        Ok(Dims {
+            xnv: false,
+            xnv_plain: false,
+            xmq: false,
+            xmq_sh: false,
+            xtq: false,
+            xexl3: false,
+            ..target
+        })
     } else {
         Ok(target.mtp_form())
+    }
+}
+
+/// MoE-side HC combine output format: BF16 when the layer's MoE consumes BF16 directly
+/// (non-slab4 MTP FP8/BF16 experts, or a target layer whose routed + shared experts run on
+/// MACaQ/TQD4/EXL3), and Q8 when the layer's MoE runs the W4A8/MXFP4 grouped path (including
+/// a `slab4` MTP layer even when the target uses MACaQ/TQD4/EXL3).
+#[must_use]
+pub(crate) fn moe_mix_out(dims: Dims, lw: &LayerW) -> MixOut {
+    if lw.mtp {
+        if lw.mtp_x4 {
+            MixOut::Q8
+        } else {
+            MixOut::Bf16
+        }
+    } else if (dims.xtq || dims.xmq) && dims.xmq_sh {
+        MixOut::Bf16
+    } else {
+        MixOut::Q8
     }
 }
 
@@ -5167,6 +5194,10 @@ impl<'d> Emitter<'d> {
 
     /// Forward-pass HC combine (`fn_hc_combine`, non-capture) for looped core boundaries.
     pub fn materialize_fwd(&mut self, p: &Pending, m: u64, out: u64) -> anyhow::Result<()> {
+        ensure!(
+            p.sdma.is_none(),
+            "materialize_fwd requires a fully reduced Pending (pending SDMA transfer not allowed)"
+        );
         let w = self.dims.w;
         self.run(
             "fn_hc_combine",
@@ -7754,6 +7785,11 @@ impl<'d> Emitter<'d> {
         if self.dims.xmq {
             return self.moe_experts_macaq(rt, mx, m, xgu, xdn, carry_out);
         }
+        ensure!(
+            mx.q8 != 0 && mx.scale != 0,
+            "L{}: W4A8 moe_experts requires MixOut::Q8 (got null q8/scale)",
+            self.layer
+        );
         let grouped = |em: &mut Self,
                        g: MoeGemm,
                        a: u64,
@@ -9948,14 +9984,15 @@ pub fn emit_layer(
         }
     }
     let mut sdma_out_used = false;
-    if tp2 && !mix_used && !rp_form && !lws[0].mtp && l >= super::plan::PLE_LAYER && m >= 512 {
-        let moe_out_for_pre = |e: &Emitter<'_>, lw: &LayerW| -> MixOut {
-            if (lw.mtp && !lw.mtp_x4) || ((e.dims.xtq || e.dims.xmq) && e.dims.xmq_sh) {
-                MixOut::Bf16
-            } else {
-                MixOut::Q8
-            }
-        };
+    if tp2
+        && !mix_used
+        && !rp_form
+        && !lws[0].mtp
+        && l >= super::plan::PLE_LAYER
+        && m >= 512
+        && !ems.iter().any(|e| e.lora.is_some_and(|l| l.attn_out.is_some()))
+    {
+        let moe_out_for_pre = |e: &Emitter<'_>, lw: &LayerW| -> MixOut { moe_mix_out(e.dims, lw) };
         let sp_k = super::dev::sdma_sp_slices(m);
         let can_slice_out = super::dev::sdma_sp_enabled()
             && super::dev::sdma_slice_out_proj_enabled()
@@ -10115,13 +10152,7 @@ pub fn emit_layer(
         }
     } else if tp2 {
         let red = ar.as_mut().context("TP=2 needs the reduce")?;
-        let moe_out_for = |e: &Emitter<'_>, lw: &LayerW| -> MixOut {
-            if (lw.mtp && !lw.mtp_x4) || ((e.dims.xtq || e.dims.xmq) && e.dims.xmq_sh) {
-                MixOut::Bf16
-            } else {
-                MixOut::Q8
-            }
-        };
+        let moe_out_for = |e: &Emitter<'_>, lw: &LayerW| -> MixOut { moe_mix_out(e.dims, lw) };
         let twins = ems.iter().zip(lws.iter()).all(|(e, lw)| {
             e.rules
                 .mix_plan_at(MixMode::Combine, moe_out_for(e, lw), e.rm(m) as u32, m as u32)
@@ -10177,8 +10208,10 @@ pub fn emit_layer(
         !am_sp || att_sdma.iter().all(|s| s.is_some_and(|x| x.sp)),
         "L{l}: SP-sharded am.hid requires SP att_sdma"
     );
-    let next_can_sdma =
-        !lws[0].mtp && l + 1 < super::plan::geo_layers() && l + 1 != super::plan::PLE_LAYER;
+    let next_can_sdma = !lws[0].mtp
+        && !ems.iter().any(|e| e.loop_no_rp)
+        && l + 1 < super::plan::geo_layers()
+        && l + 1 != super::plan::PLE_LAYER;
     let mm_sp = att_sdma.iter().all(|s| s.is_some_and(|x| x.sp));
     let full_hid_out = mm_sp && !next_can_sdma;
     for (r, em) in ems.iter_mut().enumerate() {
@@ -10192,13 +10225,7 @@ pub fn emit_layer(
     for r in 0..n {
         let em = &mut ems[r];
         em.rp_next = att_rp[r];
-        let moe_out = if (lws[r].mtp && !lws[r].mtp_x4)
-            || ((em.dims.xtq || em.dims.xmq) && em.dims.xmq_sh)
-        {
-            MixOut::Bf16
-        } else {
-            MixOut::Q8
-        };
+        let moe_out = moe_mix_out(em.dims, &lws[r]);
         let mm = if let Some(sdma) = att_sdma[r] {
             em.mix_sdma(
                 &lws[r].mhc,
@@ -10784,5 +10811,53 @@ mod qw4_dims_tests {
         assert_eq!((q.h, q.w), (2048, 8192));
         assert_eq!((q.eloc, q.e_lo, q.shared), (128, 128, false));
         assert!(Dims::of(&QwGeom::from_config(&cfg), 3, 0).is_err());
+    }
+
+    #[test]
+    fn mtp_slab4_requests_q8_mix_and_clears_target_expert_fmt() {
+        let macaq_shq = Dims::new(2, 0)
+            .experts_tp2()
+            .experts_macaq()
+            .experts_macaq_shared();
+        let tqd4 = macaq_shq.experts_tqd4();
+        let mut lw = LayerW {
+            l: 48,
+            ple: None,
+            ahc: HcW::default(),
+            mixer: MixerW::Qsa {
+                wproj: 0,
+                qw: 0,
+                kw: 0,
+                iqw: 0,
+                ikw: 0,
+                wo: 0,
+            },
+            mhc: HcW::default(),
+            router: 0,
+            sg: 0,
+            xgu: 0,
+            xdn: 0,
+            t8: None,
+            mtp: false,
+            mtp_fp8: false,
+            mtp_x4: false,
+            mtp_xtp2: false,
+        };
+        // Target MACaQ+MACFN5 and TQD4 layers consume BF16 directly.
+        assert_eq!(moe_mix_out(macaq_shq, &lw), MixOut::Bf16);
+        assert_eq!(moe_mix_out(tqd4, &lw), MixOut::Bf16);
+        // Non-slab4 MTP (FP8/BF16) consumes BF16.
+        lw.mtp = true;
+        assert_eq!(moe_mix_out(macaq_shq, &lw), MixOut::Bf16);
+        // Slab4 MXFP4 MTP MUST emit MixOut::Q8 even when the target is MACaQ+MACFN5 or TQD4!
+        lw.mtp_x4 = true;
+        assert_eq!(moe_mix_out(macaq_shq, &lw), MixOut::Q8);
+        assert_eq!(moe_mix_out(tqd4, &lw), MixOut::Q8);
+        // mtp_x4_dims must clear target expert format flags for both EP and TP2 slab4 forms.
+        let ep = mtp_x4_dims(&lw, macaq_shq).unwrap();
+        assert!(!ep.xtp2 && !ep.xmq && !ep.xmq_sh && !ep.xtq && !ep.xnv && !ep.xexl3);
+        lw.mtp_xtp2 = true;
+        let tp2 = mtp_x4_dims(&lw, tqd4).unwrap();
+        assert!(tp2.xtp2 && !tp2.xmq && !tp2.xmq_sh && !tp2.xtq && !tp2.xnv && !tp2.xexl3);
     }
 }
