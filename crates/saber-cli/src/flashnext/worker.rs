@@ -1690,25 +1690,30 @@ fn sdma_lanes_cus(hip: &HipThread) -> anyhow::Result<u32> {
     Ok(n as u32)
 }
 
-/// FN57 (`--fn-pin auto`): this box's placement law -- a Ryzen 9 9900X, 24 logical CPUs = 12
-/// cores x SMT 2 (sibling of core c = c + 12), two CCDs of 6 cores (0..5, 6..11). Rank r lives
-/// on CCD r: its HIP threads (ours and the runtime's, all named `saber-hip`) on core 6r + 1 and
-/// its sibling; its pick threads on the CCD's five other cores and their siblings (10 CPUs).
-/// The rank's main thread is left to the scheduler. Refuses on any other CPU count.
-fn pin_law(rank: u32) -> anyhow::Result<(Vec<usize>, Vec<usize>)> {
-    let all = saber_hip::affinity::current_cpus()?;
-    ensure!(
-        all.len() == 24 && all.iter().copied().eq(0..24),
-        "--fn-pin auto is this box's law (24 logical CPUs, 2 CCDs x 6 cores x SMT 2); this process \
-         may run on {all:?}"
-    );
-    let c0 = 6 * rank as usize;
-    let hip = vec![c0 + 1, c0 + 13];
-    let pick: Vec<usize> = (c0..c0 + 6)
+/// FN57 (`--fn-pin auto`): split a symmetric 2-CCD SMT-2 Ryzen CPU (e.g. 9900X 2x6x2 = 24 CPUs,
+/// 7950X/9950X 2x8x2 = 32 CPUs) so rank `r` lives on CCD `r`: its HIP threads on core `c0 + 1`
+/// and its SMT sibling, and its pick/CPU-pool threads on the CCD's remaining cores and siblings.
+/// Returns `None` on any other affinity mask so `--fn-pin auto` stands down cleanly instead of
+/// failing boot.
+fn pin_law_for(all: &[usize], rank: u32) -> Option<(Vec<usize>, Vec<usize>)> {
+    let n = all.len();
+    if n < 8 || n % 4 != 0 || !all.iter().copied().eq(0..n) {
+        return None;
+    }
+    let cores = n / 2;
+    let ccd_cores = cores / 2;
+    let c0 = ccd_cores * (rank as usize % 2);
+    let hip = vec![c0 + 1, c0 + 1 + cores];
+    let pick: Vec<usize> = (c0..c0 + ccd_cores)
         .filter(|&c| c != c0 + 1)
-        .flat_map(|c| [c, c + 12])
+        .flat_map(|c| [c, c + cores])
         .collect();
-    Ok((hip, pick))
+    Some((hip, pick))
+}
+
+fn pin_law(rank: u32) -> anyhow::Result<Option<(Vec<usize>, Vec<usize>)>> {
+    let all = saber_hip::affinity::current_cpus()?;
+    Ok(pin_law_for(&all, rank))
 }
 
 /// FN58b: the PLE gather beside the step (`--fn-ple-overlap layer1`): the committed token's rows
@@ -3119,26 +3124,30 @@ fn run_rank(
         None
     };
     let pick_cpus = if f.pin_threads() {
-        let (hc, pc) = pin_law(rank)?;
-        let tids = if peer.as_ref().is_some_and(RankPeer::is_in_process) {
-            let name = format!("saber-hip-{rank}");
-            let mut found = saber_hip::affinity::threads_named(&name);
-            if !found.contains(&hip.tid()) {
-                found.push(hip.tid());
+        if let Some((hc, pc)) = pin_law(rank)? {
+            let tids = if peer.as_ref().is_some_and(RankPeer::is_in_process) {
+                let name = format!("saber-hip-{rank}");
+                let mut found = saber_hip::affinity::threads_named(&name);
+                if !found.contains(&hip.tid()) {
+                    found.push(hip.tid());
+                }
+                found
+            } else {
+                saber_hip::affinity::threads_named("saber-hip")
+            };
+            for &t in &tids {
+                saber_hip::affinity::pin_thread(t, &hc)?;
             }
-            found
+            println!(
+                "fnpin rank{rank}: HIP threads {tids:?} (ours {}) on cpus {hc:?}; pick threads on {pc:?}; \
+                 the main thread unpinned",
+                hip.tid()
+            );
+            Some(pc)
         } else {
-            saber_hip::affinity::threads_named("saber-hip")
-        };
-        for &t in &tids {
-            saber_hip::affinity::pin_thread(t, &hc)?;
+            println!("fnpin rank{rank}: standing down (non-2CCD-SMT2 CPU affinity mask)");
+            None
         }
-        println!(
-            "fnpin rank{rank}: HIP threads {tids:?} (ours {}) on cpus {hc:?}; pick threads on {pc:?}; \
-             the main thread unpinned",
-            hip.tid()
-        );
-        Some(pc)
     } else {
         None
     };
@@ -27266,12 +27275,10 @@ mod pick_tests {
 
     #[test]
     fn the_pin_law_splits_the_ccds() {
-        // rank r on CCD r: the HIP core pair and the pick cpus never overlap, never cross CCDs
-        if saber_hip::affinity::current_cpus().map_or(true, |c| c.len() != 24) {
-            return; // the law is this box's (24 logical CPUs)
-        }
-        let (h0, p0) = pin_law(0).unwrap();
-        let (h1, p1) = pin_law(1).unwrap();
+        // 24-CPU (2x6xSMT2, e.g. 9900X)
+        let c24: Vec<usize> = (0..24).collect();
+        let (h0, p0) = pin_law_for(&c24, 0).unwrap();
+        let (h1, p1) = pin_law_for(&c24, 1).unwrap();
         assert_eq!(h0, vec![1, 13]);
         assert_eq!(h1, vec![7, 19]);
         assert_eq!(p0.len(), 10);
@@ -27281,6 +27288,22 @@ mod pick_tests {
         for c in &p1 {
             assert!(!h1.contains(c) && (*c % 12) >= 6);
         }
+        // 32-CPU (2x8xSMT2, e.g. 7950X/9950X)
+        let c32: Vec<usize> = (0..32).collect();
+        let (h0, p0) = pin_law_for(&c32, 0).unwrap();
+        let (h1, p1) = pin_law_for(&c32, 1).unwrap();
+        assert_eq!(h0, vec![1, 17]);
+        assert_eq!(h1, vec![9, 25]);
+        assert_eq!(p0.len(), 14);
+        for c in &p0 {
+            assert!(!h0.contains(c) && (*c % 16) < 8);
+        }
+        for c in &p1 {
+            assert!(!h1.contains(c) && (*c % 16) >= 8);
+        }
+        // Non-uniform / small mask stands down cleanly instead of failing
+        assert!(pin_law_for(&[0, 1, 2, 3], 0).is_none());
+        assert!(pin_law_for(&[0, 2, 4, 6, 8, 10, 12, 14], 0).is_none());
     }
 
     #[test]
