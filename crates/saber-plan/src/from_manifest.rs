@@ -349,6 +349,56 @@ pub const SEPARATELY_PLANNED: &[(&str, &str)] = &[
          text plan",
     ),
     (
+        "flashnext_loop",
+        "Looped Flash-Next: recurrent-depth HC workspace entry, cross-pass mixer, rank-16 LoRA \
+         projections, and LoopCD hidden blend -- named by the Flash-Next executor under \
+         `--fn-loop-adapter`, never a row of the 27B's text plan",
+    ),
+    (
+        "kolibri_attn",
+        "JayNet Kolibri-1 port: custom attention kernels planned by the Kolibri executor",
+    ),
+    (
+        "kolibri_attn_t32",
+        "JayNet Kolibri-1 port: tile-32 attention kernels planned by the Kolibri executor",
+    ),
+    (
+        "kolibri_spike",
+        "JayNet Kolibri-1 port: prototype/reference kernels planned by the Kolibri executor",
+    ),
+    (
+        "occamy_attn",
+        "JayNet Occamy 1.0 port: GQA-8 attention kernels planned by the Occamy executor",
+    ),
+    (
+        "occamy_moe",
+        "JayNet Occamy 1.0 / legacy Qwen4 port: MoE route/combine kernels planned by their executors",
+    ),
+    (
+        "qwen4_dflash",
+        "JayNet legacy Qwen4 port: DFlash2 drafter kernels planned by the qwen4 executor",
+    ),
+    (
+        "qwen4_hc",
+        "JayNet legacy Qwen4 port: 4-stream HC kernels planned by the qwen4 executor",
+    ),
+    (
+        "qwen4_ple",
+        "JayNet legacy Qwen4 port: PLE gate/conv kernels planned by the qwen4 executor",
+    ),
+    (
+        "qwen4_qsa_attn",
+        "JayNet legacy Qwen4 port: sparse QSA attention kernels planned by the qwen4 executor",
+    ),
+    (
+        "ripple_draft",
+        "JayNet Ripple-65B port: DFlash2 drafter kernels planned by the Ripple executor",
+    ),
+    (
+        "ripple_spike",
+        "JayNet Ripple-65B port: target kernels planned by the Ripple executor",
+    ),
+    (
         "flashnext_couple",
         "Flash-Next (LR-N): coupled drafting -- the MTP chain tail drafts a sampled row with the \
          target's own noise at the draft's verify position (the target's tokens unchanged) -- \
@@ -392,6 +442,12 @@ pub const SEPARATELY_PLANNED: &[(&str, &str)] = &[
         "Flash-Next (FN119): the device-resident step's sampler + acceptance twin -- the host \
          sampler's draw and the drawn-row walk on the card, op for op -- named by the qwen4_exp \
          serve plane under `--fn-device-step check`, never a row of the 27B's text plan",
+    ),
+    (
+        "flashnext_pick2",
+        "Flash-Next (FN-STACK2): the seam pick's register-resident twin (1,024 threads a row, the \
+         row read once, LDS-only barriers, DPP reductions; byte-equal to `fn_pick_top64_bf16`) -- \
+         named by the qwen4_exp executor under `--fn-pick-reg on`, never a row of the 27B's text plan",
     ),
     (
         "flashnext_pick",
@@ -444,6 +500,12 @@ pub const SEPARATELY_PLANNED: &[(&str, &str)] = &[
          byte) -- named by the qwen4_exp executor, never a row of the 27B's text plan",
     ),
     (
+        "flashnext_hc179",
+        "Flash-Next (FN179): the lean prefill HC down (`--fn-prefill-hc-down lean`; each symbol = \
+         flashnext_hc8p's dq down `m8w21t1k64qb` of the same mode, byte for byte) -- named by the \
+         qwen4_exp executor, never a row of the 27B's text plan",
+    ),
+    (
         "flashnext_hc131",
         "Flash-Next (FN131): the fp8-mixer HC down at the decode forms re-tiled by phase \
          (`--fn-hc-down split`; each symbol = flashnext_hc8's decode down of the same cfg, byte \
@@ -455,6 +517,46 @@ pub const SEPARATELY_PLANNED: &[(&str, &str)] = &[
          each symbol = flashnext_hc8's m2w21t1_h8 down at another row-block / wave / slab \
          geometry, byte for byte) -- named by the qwen4_exp executor, never a row of the 27B's \
          text plan",
+    ),
+    (
+        "flashnext_trunk8i",
+        "Qwen4 (I8-TRUNK-B1): the rotated int8 (FITQ plain8) trunk's iu8 GEMM twins + the had_2048 \
+         rotation producer (opt-in, not yet wired) -- named by the qwen4_exp executor, never a row \
+         of the 27B's text plan",
+    ),
+    (
+        "flashnext_trunk8i_f1",
+        "Qwen4 (I8-TRUNK-B4): family 1's GDN-half twin writing the rotated int8 out_proj row \
+         (opt-in `--fn-trunk w8i-hc8-head`) -- named by the qwen4_exp executor, never a row of the \
+         27B's text plan",
+    ),
+    (
+        "flashnext_attnfuse_r8",
+        "Qwen4 (I8-TRUNK-B5): family 7's twin writing the rotated int8 o_proj row (opt-in \
+         `--fn-trunk w8i-hc8-head`, out of `flashnext_attnfuse`) -- named by the qwen4_exp executor, \
+         never a row of the 27B's text plan",
+    ),
+    (
+        "flashnext_trunk8i_b128",
+        "Qwen4 (I8-TRUNK-B6): the had_128 block-rotation twins of the rotated int8 trunk (rq8b cells, \
+         the b128 producer quant, family 1's twin; opt-in `--fn-i8r-rot had128`) -- named by the \
+         qwen4_exp executor, never a row of the 27B's text plan",
+    ),
+    (
+        "flashnext_attnfuse_r8b",
+        "Qwen4 (I8-TRUNK-B6): family 7's had_128 twin (opt-in `--fn-i8r-rot had128`) -- named by the \
+         qwen4_exp executor, never a row of the 27B's text plan",
+    ),
+    (
+        "flashnext_trunk8i_s128",
+        "Qwen4 (I8-TRUNK-B7): the had_128 arm's in-staging merged in-projection (opt-in \
+         `--fn-i8r-rot had128`, `--fn-i8r-inproj stage`) -- named by the qwen4_exp executor, never a \
+         row of the 27B's text plan",
+    ),
+    (
+        "flashnext_gdn_fc_r8b",
+        "Qwen4 (I8-TRUNK-B6): family 5's had_128 twin (opt-in `--fn-i8r-rot had128`) -- named by the \
+         qwen4_exp executor, never a row of the 27B's text plan",
     ),
     (
         "flashnext_trunk8r",
@@ -580,6 +682,53 @@ pub const SEPARATELY_PLANNED: &[(&str, &str)] = &[
          under `--fn-sel128`, never a row of the 27B's text plan",
     ),
     (
+        "flashnext_attn_g8",
+        "Qwen4-35B-A3B (QW4-WP2a): FN6 / FN19 / FN68 / FN124's attention bodies at GQA 8 -- named by \
+         the qwen4_moe executor through QwGeom::resolve_symbol, never a row of the 27B's text plan",
+    ),
+    // ---- QW4-WP2a2 (MoE)
+    (
+        "moe_route_q4",
+        "Qwen4-35B-A3B (QW4-WP2a2): FN4 / FN26 / FN31 / FN49a / FN111's route, front and combine at 256 experts / \
+         top-8 -- named by the qwen4_moe executor (qw4::MOE_TWINS / MOE_EXTRAS), never a row of the 27B's text plan",
+    ),
+    (
+        "moe_route163_q4",
+        "Qwen4-35B-A3B (QW4-WP2a2): FN163's route and front at 256 experts / top-8 -- named by the qwen4_moe \
+         executor, never a row of the 27B's text plan",
+    ),
+    (
+        "moe_macfn7_q4",
+        "Qwen4-35B-A3B (QW4-WP2a2): MACFN7's fused MACaQ back half at H 2048 / IH 256 / top-8 -- named by the \
+         qwen4_moe executor, never a row of the 27B's text plan",
+    ),
+    // ---- end QW4-WP2a2
+    (
+        "flashnext_glue_h2048",
+        "Qwen4-35B-A3B (QW4-WP2a3): FN6's PLE / MTP glue at H 2048 -- named by the qwen4_moe executor \
+         through qw4::glue_symbol, never a row of the 27B's text plan",
+    ),
+    (
+        "flashnext_draft_h2048",
+        "Qwen4-35B-A3B (QW4-WP2a3): the drafter chain / couple / issue-ahead embedding rows at H 2048 \
+         -- named by the qwen4_moe executor through qw4::glue_symbol, never a row of the 27B's text plan",
+    ),
+    (
+        "flashnext_dstep_w8",
+        "Qwen4-35B-A3B (QW4-WP2d): FN119's device sampler + walk at verify widths up to 8 -- named \
+         by the qwen4_moe serve plane through qw4::walk_symbol, never a row of the 27B's text plan",
+    ),
+    (
+        "flashnext_t8far_h2048",
+        "Qwen4-35B-A3B (QW4-WP2d): FN164's mixer-out push GEMV at H 2048 -- named by the qwen4_moe \
+         executor through qw4::t8far_symbol, never a row of the 27B's text plan",
+    ),
+    (
+        "flashnext_qsa_g8",
+        "Qwen4-35B-A3B (QW4-WP2a): FN19's QSA union at a 64-row CTA (GQA 8's prefill) -- named by \
+         the qwen4_moe executor (`qw4::union_symbol`), never a row of the 27B's text plan",
+    ),
+    (
         "flashnext_attnfuse",
         "Flash-Next (ATTN-OPT-3): the QSA front and the combine + gate + quant as one launch each \
          -- named by the qwen4_exp executor under `--fn-fuse f6` / `f7`, never a row of the 27B's \
@@ -589,6 +738,32 @@ pub const SEPARATELY_PLANNED: &[(&str, &str)] = &[
         "flashnext_qsa124",
         "Flash-Next (FN124): the fp8-KV QSA gather prefill with the masked sub-tile skip -- named \
          by the qwen4_exp executor under `--fn-prefill-tiles qsa`, never a row of the 27B's text plan",
+    ),
+    (
+        "flashnext_hc_qw4",
+        "QW4-WP2b: flashnext_hc at Qwen4-35B-A3B's HC geometry (4 x 2,048, rank 256; FN_GEOM_QW4, \
+         the same symbol names) -- chosen by `saber_kernels::flashnext::hcgeom` for a qwen4_moe \
+         model, never a row of the 27B's text plan",
+    ),
+    (
+        "flashnext_hc8_qw4",
+        "QW4-WP2b: flashnext_hc8 (FN108's fp8 mixers) at Qwen4-35B-A3B's HC geometry -- chosen by \
+         `saber_kernels::flashnext::hcgeom`, never a row of the 27B's text plan",
+    ),
+    (
+        "flashnext_hc8p_qw4",
+        "QW4-WP2b: flashnext_hc8p (FN122b's prefill HC tiles + the dequant) at Qwen4-35B-A3B's HC \
+         geometry -- chosen by `saber_kernels::flashnext::hcgeom`, never a row of the 27B's text plan",
+    ),
+    (
+        "flashnext_hc131_qw4",
+        "QW4-WP2b: flashnext_hc131 (FN131's decode downs) at Qwen4-35B-A3B's HC geometry -- chosen \
+         by `saber_kernels::flashnext::hcgeom`, never a row of the 27B's text plan",
+    ),
+    (
+        "flashnext_hc141_qw4",
+        "QW4-WP2b: flashnext_hc141 (FN141's decode ups) at Qwen4-35B-A3B's HC geometry -- chosen by \
+         `saber_kernels::flashnext::hcgeom`, never a row of the 27B's text plan",
     ),
     (
         "flashnext_glue_kv8",
@@ -748,6 +923,13 @@ pub const SEPARATELY_PLANNED: &[(&str, &str)] = &[
          registry row, so `select` cannot bind it on a plan that did not ask for it",
     ),
     (
+        "saber_ar_dw6s",
+        "Q27-WAVE2's DMA-wire halves of the wht6 one-shot (encode / release / decode around a pulled \
+         `DmaWire` message), derived from the one-shot's descriptor by `saber::ar_dw6_form` under the \
+         engine's `q27dw` host lever -- never a registry row, so `select` cannot bind it on a plan \
+         that did not ask for it",
+    ),
+    (
         "saber_ar_wht_chk",
         "T4's RACE-CHECK twins of the rotated all-reduce (`_chk`), bound only under \
          `--engine-race-check` by `saber::ar_kernel` -- never a registry row, for the same reason",
@@ -833,6 +1015,70 @@ pub const SEPARATELY_PLANNED: &[(&str, &str)] = &[
         "moe_macfn9",
         "MACaQ Flash-Next experts: the int4 routed / shared expert bodies of a MACaQ pack \
          (`--fn-experts-fmt auto|macaq`) -- named by the Flash-Next emitter, never a 27B registry row",
+    ),
+    (
+        "moe_mqflat",
+        "MACaQ Flash-Next experts: the int4 routed / shared expert bodies of a MACaQ pack \
+         (`--fn-experts-fmt auto|macaq`) -- named by the Flash-Next emitter, never a 27B registry row",
+    ),
+    (
+        "tqd4",
+        "TQD-B Qwen4 experts: the tqd t4 routed-expert bodies + route glue of a tag-4 pack \
+         (`--fn-experts-fmt auto|tqd4`) -- named by the Flash-Next emitter, never a 27B registry row",
+    ),
+    (
+        "tqd4_back",
+        "TQD-D Qwen4 experts: the tqd4 fused back half of a tag-4 pack under the fused train \
+         (`--fn-experts-fmt auto|tqd4`) -- named by the Flash-Next emitter, never a 27B registry row",
+    ),
+    (
+        "tqdmix",
+        "FITQ-I2 Qwen4 experts: the generic-by-code (t3..t6) tqd routed-expert bodies + route glue \
+         of a tag-5 FITQ tier, generated from tqd4 by tools/gen_tqdmix.py (`--fn-experts-fmt \
+         tqdmix`, answering under the tqd4 names) -- named by the Flash-Next emitter, never a 27B \
+         registry row",
+    ),
+    (
+        "tqdmix_back",
+        "FITQ-I2 Qwen4 experts: the generic-by-code fused back half of a tag-5 FITQ tier \
+         (`--fn-experts-fmt tqdmix`, answering under the tqd4_back names) -- named by the \
+         Flash-Next emitter, never a 27B registry row",
+    ),
+    (
+        "exl3_moe",
+        "EXL3-v2 Qwen4 experts: native EXL3 trellis routed-expert bodies + route glue of a tag-6 \
+         EXL3 tier, generated by tools/gen_exl3_moe.py (`--fn-experts-fmt exl3`, answering under \
+         the tqd4 names) -- named by the Flash-Next emitter, never a 27B registry row",
+    ),
+    (
+        "exl3_moe_back",
+        "EXL3-v2 Qwen4 experts: native EXL3 fused back half of a tag-6 EXL3 tier \
+         (`--fn-experts-fmt exl3`, answering under the tqd4_back names) -- named by the \
+         Flash-Next emitter, never a 27B registry row",
+    ),
+    (
+        "exl3_mul1",
+        "EXL3-v2 Qwen4 experts: specialized mul1 mixed-bitrate routed-expert bodies + route glue \
+         of a tag-6 EXL3 tier, generated by tools/gen_exl3_moe.py (`--fn-experts-fmt exl3`, \
+         answering under the tqd4 names) -- named by the Flash-Next emitter, never a 27B registry row",
+    ),
+    (
+        "exl3_mul1_back",
+        "EXL3-v2 Qwen4 experts: specialized mul1 mixed-bitrate fused back half of a tag-6 EXL3 tier \
+         (`--fn-experts-fmt exl3`, answering under the tqd4_back names) -- named by the \
+         Flash-Next emitter, never a 27B registry row",
+    ),
+    (
+        "exl3_k4",
+        "EXL3-v2 Qwen4 experts: specialized mul1 K=4 routed-expert bodies + route glue of a tag-6 \
+         EXL3 tier, generated by tools/gen_exl3_moe.py (`--fn-experts-fmt exl3`, answering under \
+         the tqd4 names) -- named by the Flash-Next emitter, never a 27B registry row",
+    ),
+    (
+        "exl3_k4_back",
+        "EXL3-v2 Qwen4 experts: specialized mul1 K=4 fused back half of a tag-6 EXL3 tier \
+         (`--fn-experts-fmt exl3`, answering under the tqd4_back names) -- named by the \
+         Flash-Next emitter, never a 27B registry row",
     ),
     (
         "ink_dr6",
@@ -971,6 +1217,66 @@ pub const SEPARATELY_PLANNED: &[(&str, &str)] = &[
          registry row",
     ),
     (
+        "qw4_df2",
+        "Qwen4-35B-A3B (QW4-DFP-A2): the DFlash2 drafter's glue at the incoai drafter's geometry -- \
+         named by `saber_cli::flashnext::df2`, never a row of the 27B's text plan",
+    ),
+    (
+        "qw4_df2_tp2",
+        "Qwen4-35B-A3B: TP=2 DFlash2 drafter kernels (fused WMMA attention, batched LM head, \
+         native FitQ t4/t6 layers) -- named by `saber_cli::flashnext::df2`, never a 27B text row",
+    ),
+    (
+        "qw4_tree_commit",
+        "Qwen4-35B-A3B: tree-verification commit, GDN tree recurrence, and sparse-QSA tree \
+         selection kernels -- named by `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "flashnext_attn_g8_kvi8",
+        "Qwen4-35B-A3B: GQA-8 online per-64-dim INT8 KV attention kernels -- named by \
+         `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "flashnext_attn_g8_tree",
+        "Qwen4-35B-A3B: GQA-8 speculative tree-verify attention kernels -- named by \
+         `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "flashnext_attnfuse_kvi8",
+        "Qwen4-35B-A3B: fused QSA front-end kernels for online INT8 KV -- named by \
+         `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "flashnext_glue_kvi8",
+        "Qwen4-35B-A3B: online INT8 KV append/dequant glue kernels -- named by \
+         `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "flashnext_hc179_qw4",
+        "Qwen4-35B-A3B: lean prefill HC down+up (4 x 2,048) kernels -- named by \
+         `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "flashnext_trunk8ip",
+        "Qwen4-35B-A3B: prefill rotated-INT8 W8A8 trunk GEMM kernels -- named by \
+         `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "tqd46",
+        "Qwen4-35B-A3B: specialized {t4, t6} FitQ trellis expert front-half kernels -- named by \
+         `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "tqd46_back",
+        "Qwen4-35B-A3B: specialized {t4, t6} FitQ trellis expert fused back-half kernels -- named \
+         by `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
+        "tqd_rot",
+        "Qwen4-35B-A3B: multi-rot_in FitQ expert cross-rank Hadamard-512 butterfly glue kernels -- \
+         named by `saber_cli::flashnext::exec`, never a 27B text row",
+    ),
+    (
         "ink_fa55",
         "Inkling 2 (`inkling2_loop` packs): named by the Inkling path's own emitter \
          (`saber_cli::inkling2_exec`), never a 27B registry row",
@@ -1007,6 +1313,51 @@ pub const SEPARATELY_PLANNED: &[(&str, &str)] = &[
     ),
     (
         "ink_p62",
+        "Inkling 2 (`inkling2_loop` packs): named by the Inkling path's own emitter \
+         (`saber_cli::inkling2_exec`), never a 27B registry row",
+    ),
+    (
+        "ink_l1",
+        "Inkling 2 (`inkling2_loop` packs): named by the Inkling path's own emitter \
+         (`saber_cli::inkling2_exec`), never a 27B registry row",
+    ),
+    (
+        "ink_gv",
+        "Inkling 2 (`inkling2_loop` packs): named by the Inkling path's own emitter \
+         (`saber_cli::inkling2_exec`), never a 27B registry row",
+    ),
+    (
+        "ink_g2",
+        "Inkling 2 (`inkling2_loop` packs): named by the Inkling path's own emitter \
+         (`saber_cli::inkling2_exec`), never a 27B registry row",
+    ),
+    (
+        "ink_l1mq",
+        "Inkling 2 (`inkling2_loop` packs): named by the Inkling path's own emitter \
+         (`saber_cli::inkling2_exec`), never a 27B registry row",
+    ),
+    (
+        "ink_dw",
+        "Inkling 2 (`inkling2_loop` packs): named by the Inkling path's own emitter \
+         (`saber_cli::inkling2_exec`), never a 27B registry row",
+    ),
+    (
+        "ink_msg",
+        "Inkling 2 (`inkling2_loop` packs): named by the Inkling path's own emitter \
+         (`saber_cli::inkling2_exec`), never a 27B registry row",
+    ),
+    (
+        "ink_num",
+        "Inkling 2 (`inkling2_loop` packs): named by the Inkling path's own emitter \
+         (`saber_cli::inkling2_exec`), never a 27B registry row",
+    ),
+    (
+        "ink_far",
+        "Inkling 2 (`inkling2_loop` packs): named by the Inkling path's own emitter \
+         (`saber_cli::inkling2_exec`), never a 27B registry row",
+    ),
+    (
+        "ink_rot",
         "Inkling 2 (`inkling2_loop` packs): named by the Inkling path's own emitter \
          (`saber_cli::inkling2_exec`), never a 27B registry row",
     ),

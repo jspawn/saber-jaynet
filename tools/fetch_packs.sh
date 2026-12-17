@@ -2,6 +2,9 @@
 # Download the ready-made weight packs from Hugging Face, so a fresh clone can serve without
 # converting a checkpoint (the CPU repack of tools/pack/build_devfinal.sh).
 #
+#   tools/fetch_packs.sh qwen4        # 33.2 GB: Qwen4-35B-A3B FITQ v1.0.3 (Launch80/Qwen4-35B-A3B-FITQ, preferred)
+#                                     #   + anchored D-Flash 2 t6 drafter (Launch80/Qwen4-35B-A3B-DFlash2-FITQ-t6),
+#                                     #   self-contained in $SABER_NVME/models/fitq-qwen4/ (alias: qwen4-fitq)
 #   tools/fetch_packs.sh 27b-macaq-w4a8-nari3      # ~28 GB: the DEFAULT 27B (MACaQ W4A8-iu8 NARI3,
 #                                     #   Launch80/Qwen3.8-27B-MACaQ-W4A8-NARI3-SABER) target + the W4A8-iu8 DFlash2
 #                                     #   drafter (TP=2), and the tokenizer / chat template into .cache/;
@@ -62,6 +65,8 @@ RDF8=$OWNER/Qwen3.8-27B-DFlash2-Drafter-FP8-SABER
 RFNM=$OWNER/Qwen3.8-Flash-Next-MACaQ-SABER
 RINK=$OWNER/Inkling-2-Mini-NVFP4-SABER
 RINKD=$OWNER/Inkling-2-Mini-DFlash2-SABER
+RQW4=$OWNER/Qwen4-35B-A3B-FITQ
+RQW4D=$OWNER/Qwen4-35B-A3B-DFlash2-FITQ-t6
 # the checkpoint revision the Flash-Next packs were built from and verified against (their records carry sha256s)
 CKREV=${SABER_FN_CHECKPOINT_REV:-b2091c3809eb51902f46a163973362d8176f9e58}
 CKREPO=${SABER_FN_CHECKPOINT_REPO:-amd/Qwen3.8-Flash-Next-Quark-MXFP4}
@@ -70,7 +75,8 @@ HF=$(command -v hf || command -v huggingface-cli || true)
 [ -n "$HF" ] || { echo "needs the Hugging Face CLI: pip install -U 'huggingface_hub[cli]'" >&2; exit 1; }
 
 want=${1:-}
-case "$want" in 27b-macaq-w4a8-nari3 | 27b-macaq-w4a8-nari3-tp1 | 27b-macaq-w4a8 | 27b-macaq-w4a8-tp1 | 27b-macaq | 27b-macaq-tp1 | 27b | 27b-tp1 | 27b-quark | 27b-quark-tp1 | flashnext | flashnext-macaq | flashnext-mxfp4 | inkling | inkling-tp1 | all) ;; *) echo "usage: $0 27b-macaq-w4a8-nari3|27b-macaq-w4a8-nari3-tp1|27b-macaq-w4a8|27b-macaq-w4a8-tp1|27b-macaq|27b-macaq-tp1|27b|27b-tp1|27b-quark|27b-quark-tp1|flashnext|flashnext-mxfp4|inkling|inkling-tp1|all  (27b-macaq-w4a8-nari3 = the default 27B, flashnext = the MACaQ Flash-Next)" >&2; exit 2 ;; esac
+case "$want" in qwen4 | qwen4-fitq | 27b-macaq-w4a8-nari3 | 27b-macaq-w4a8-nari3-tp1 | 27b-macaq-w4a8 | 27b-macaq-w4a8-tp1 | 27b-macaq | 27b-macaq-tp1 | 27b | 27b-tp1 | 27b-quark | 27b-quark-tp1 | flashnext | flashnext-macaq | flashnext-mxfp4 | inkling | inkling-tp1 | all) ;; *) echo "usage: $0 qwen4|qwen4-fitq|27b-macaq-w4a8-nari3|27b-macaq-w4a8-nari3-tp1|27b-macaq-w4a8|27b-macaq-w4a8-tp1|27b-macaq|27b-macaq-tp1|27b|27b-tp1|27b-quark|27b-quark-tp1|flashnext|flashnext-mxfp4|inkling|inkling-tp1|all  (qwen4 = FITQ v1.0.3 + D-Flash 2 t6, 27b-macaq-w4a8-nari3 = the default 27B, flashnext = the MACaQ Flash-Next)" >&2; exit 2 ;; esac
+[ "$want" = qwen4-fitq ] && want=qwen4
 [ "$want" = inkling-tp1 ] && want=inkling   # one repo, both layouts
 [ "$want" = flashnext-macaq ] && want=flashnext
 [ "$want" = all ] && want=27b-macaq-w4a8-nari3   # `all` = the default 27B (TP=2) + flashnext (below)
@@ -350,4 +356,29 @@ if [ "$want" = inkling ]; then
   echo "== on disk: $(du -sb "$P" | awk '{printf "%.1f", $1 / 1e9}') GB + drafter $(du -sb "$PD" | awk '{printf "%.1f", $1 / 1e9}') GB"
   echo "   verify (optional, ~1 min): (cd $P && sha256sum -c --quiet SHA256SUMS) && (cd $PD && sha256sum -c --quiet SHA256SUMS)"
   echo "Inkling 2 Mini ready (one card or two: the launcher picks by GPU count): SABER_NVME=$NVME tools/serve_inkling.sh"
+fi
+
+if [ "$want" = qwen4 ]; then
+  # Preferred Qwen4-35B-A3B FITQ v1.0.3 target + anchored D-Flash 2 t6 drafter (self-contained, no base checkpoint needed).
+  PT=$NVME/models/fitq-qwen4/Qwen4-35B-A3B-FITQ
+  PD=$NVME/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6
+  NEED_GB=33.3
+  mkdir -p "$PT" "$PD"
+  have=$(du -sb "$PT" "$PD" 2>/dev/null | awk '{s+=$1} END {printf "%.1f", s / 1e9}')
+  free=$(df -P -B1 "$PT" | awk 'NR==2 {printf "%.1f", $4 / 1e9}')
+  echo "== qwen4 (FITQ v1.0.3 + D-Flash 2 t6): $NEED_GB GB -> $PT (already on disk ${have:-0} GB, free $free GB)"
+  awk -v f="$free" -v n="$NEED_GB" -v h="${have:-0}" 'BEGIN { exit !(f + h >= n + 5) }' \
+    || { echo "not enough space: needs $NEED_GB GB (+5 GB margin), has $free GB free + ${have:-0} GB already fetched" >&2; exit 1; }
+  echo "== $RQW4 -> $PT (resumable)"
+  "$HF" download "$RQW4" --local-dir "$PT"
+  echo "== $RQW4D -> $PD (resumable)"
+  "$HF" download "$RQW4D" --local-dir "$PD"
+  miss=0
+  for f in "$PT/model.fitq" "$PT/config.json" "$PT/tiktoken.model" "$PD/drafter.fitq"; do
+    [ -s "$f" ] || { echo "missing $f" >&2; miss=1; }
+  done
+  [ "$miss" = 0 ] || { echo "download incomplete (re-run to resume)" >&2; exit 1; }
+  echo "== on disk: target $(du -sb "$PT" | awk '{printf "%.1f", $1 / 1e9}') GB + drafter $(du -sb "$PD" | awk '{printf "%.2f", $1 / 1e9}') GB"
+  echo "   verify (optional): (cd $PT && sha256sum -c model.fitq.sha256) && (cd $PD && sha256sum -c drafter.fitq.sha256)"
+  echo "Qwen4-35B-A3B FITQ ready: SABER_NVME=$NVME tools/serve_qwen4.sh"
 fi

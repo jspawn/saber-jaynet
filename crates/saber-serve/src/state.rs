@@ -19,6 +19,21 @@ pub trait ChatRenderer: Send + Sync + std::fmt::Debug {
         add_generation_prompt: bool,
         kwargs: &Map<String, Value>,
     ) -> Result<String, ApiError>;
+
+    /// QW4-WP5: a renderer whose model tokenizes its prompt SEGMENT BY SEGMENT (Qwen4-35B-A3B:
+    /// message text never becomes a control id) returns the prompt ids here and the serve path
+    /// uses them instead of encoding [`Self::render`]'s string. `None` (the default; every
+    /// template renderer) = render the string, then encode it.
+    fn render_ids(
+        &self,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+        add_generation_prompt: bool,
+        kwargs: &Map<String, Value>,
+    ) -> Option<Result<Vec<crate::engine::TokenId>, ApiError>> {
+        let _ = (messages, tools, add_generation_prompt, kwargs);
+        None
+    }
 }
 
 /// The production renderer: `saber-model`'s byte-exact `qwen-fixed-v22.3.jinja`.
@@ -432,6 +447,9 @@ pub struct ServerState {
     pub auth: Option<Arc<crate::auth::ApiKeys>>,
     /// When the server state was assembled (`/v1/stats`' uptime).
     pub started: std::time::Instant,
+    /// QW4-WP5: the Qwen4-35B-A3B plane's per-mode defaults and reply parser; `None` (the
+    /// builder's default, every Flash-Next / 27B plane) = the plane as before.
+    pub qwen4: Option<crate::qwen4::Qwen4Plane>,
 }
 
 /// The plane options the CLI resolves from its flags (`--api-key`,
@@ -607,8 +625,17 @@ impl ServerStateBuilder {
                 requests: Arc::new(crate::requests::RequestRing::new(plane.request_ring)),
                 auth: plane.auth,
                 started: std::time::Instant::now(),
+                qwen4: None,
             },
         }
+    }
+
+    /// QW4-WP5: the Qwen4-35B-A3B plane (sampling defaults by effort, output budgets, the
+    /// reply parser). Set only by a Qwen4 boot.
+    #[must_use]
+    pub fn qwen4(mut self, plane: crate::qwen4::Qwen4Plane) -> Self {
+        self.state.qwen4 = Some(plane);
+        self
     }
 
     /// Bearer API keys (`None` = off).

@@ -32,6 +32,7 @@ pub mod metrics;
 pub mod parse;
 pub mod prompt_logprobs;
 pub mod protocol;
+pub mod qwen4;
 pub mod reqcheck;
 pub mod requests;
 pub mod sampler;

@@ -1691,9 +1691,27 @@ impl<'h> HipCopyQueue<'h> {
         ram_slots: u32,
         layers: u32,
     ) -> Result<HipCopyQueue<'h>, TierError> {
+        Self::new_with_vram_bytes(
+            hip,
+            stride * u64::from(vram_slots.max(1)),
+            stride,
+            ram_slots,
+            layers,
+        )
+    }
+
+    /// Same as [`Self::new`] but allocates an explicit `vram_bytes` slab (used by compact
+    /// variable-stride `{t4, t6}` complete-VRAM FITQ tiers).
+    pub fn new_with_vram_bytes(
+        hip: &'h HipThread,
+        vram_bytes: u64,
+        stride: u64,
+        ram_slots: u32,
+        layers: u32,
+    ) -> Result<HipCopyQueue<'h>, TierError> {
         let e = |w: &str, err: saber_hip::Error| TierError::Mover(format!("{w}: {err}"));
         let vram = hip
-            .malloc(stride * u64::from(vram_slots.max(1)))
+            .malloc(vram_bytes.max(stride))
             .map_err(|x| e("the VRAM slot arena", x))?;
         let ram = hip
             .host_malloc(stride * (u64::from(ram_slots) + 1))

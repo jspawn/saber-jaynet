@@ -1,0 +1,273 @@
+schema_version = 1
+plugin = "flashnext_attnfuse_kvi8"
+arch = "gfx1201"
+source = "crates/saber-kernels/hip/flashnext_attnfuse_kvi8.hip"
+source_sha256 = "42eaceab84b0ad4c8acc68fbc71ecdff82d98ae014be52d54af7ac87fbc8fffe"
+flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
+build_hash = "ce3defc9ba2a682403ef5fbd729ab8d55604ce54d753e0b713dccda39bb388b7"
+hsaco = "flashnext_attnfuse_kvi8.hsaco"
+hsaco_sha256 = "0c8e2ac3e1fee85c24ee79a7e84a9cd633930da9e0aa2089453c00bdcece75d4"
+
+[[kernel]]
+name = "fn_attnfuse_front_h256_i8"
+symbol = "fn_attnfuse_front_h256_i8.kd"
+kernarg_segment_size = 304
+kernarg_segment_align = 8
+group_segment_fixed_size = 64
+private_segment_fixed_size = 0
+vgpr_count = 46
+sgpr_count = 81
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "qkv"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "qw"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "kw"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "cos_sin"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "pos"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "q_out"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "k_out"
+
+[[kernel.arg]]
+offset = 56
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 60
+size = 4
+value_kind = "by_value"
+name = "nq"
+
+[[kernel.arg]]
+offset = 64
+size = 4
+value_kind = "by_value"
+name = "nkv"
+
+[[kernel.arg]]
+offset = 68
+size = 4
+value_kind = "by_value"
+name = "qkv_n"
+
+[[kernel.arg]]
+offset = 72
+size = 4
+value_kind = "by_value"
+name = "eps"
+
+[[kernel.arg]]
+offset = 76
+size = 4
+value_kind = "by_value"
+name = "sec_h"
+
+[[kernel.arg]]
+offset = 80
+size = 4
+value_kind = "by_value"
+name = "sec_w"
+
+[[kernel.arg]]
+offset = 88
+size = 8
+value_kind = "global_buffer"
+name = "iqk"
+
+[[kernel.arg]]
+offset = 96
+size = 8
+value_kind = "by_value"
+name = "iqk_stride"
+
+[[kernel.arg]]
+offset = 104
+size = 8
+value_kind = "global_buffer"
+name = "iqw"
+
+[[kernel.arg]]
+offset = 112
+size = 8
+value_kind = "global_buffer"
+name = "ikw"
+
+[[kernel.arg]]
+offset = 120
+size = 8
+value_kind = "global_buffer"
+name = "row_seq"
+
+[[kernel.arg]]
+offset = 128
+size = 8
+value_kind = "global_buffer"
+name = "row_lpos"
+
+[[kernel.arg]]
+offset = 136
+size = 8
+value_kind = "global_buffer"
+name = "seq_row0"
+
+[[kernel.arg]]
+offset = 144
+size = 8
+value_kind = "global_buffer"
+name = "seq_pos0"
+
+[[kernel.arg]]
+offset = 152
+size = 8
+value_kind = "global_buffer"
+name = "ring_row0"
+
+[[kernel.arg]]
+offset = 160
+size = 8
+value_kind = "global_buffer"
+name = "ring"
+
+[[kernel.arg]]
+offset = 168
+size = 8
+value_kind = "global_buffer"
+name = "ring_pos"
+
+[[kernel.arg]]
+offset = 176
+size = 4
+value_kind = "by_value"
+name = "ring_rows"
+
+[[kernel.arg]]
+offset = 184
+size = 8
+value_kind = "global_buffer"
+name = "block_table"
+
+[[kernel.arg]]
+offset = 192
+size = 4
+value_kind = "by_value"
+name = "max_blocks"
+
+[[kernel.arg]]
+offset = 200
+size = 8
+value_kind = "global_buffer"
+name = "iq_out"
+
+[[kernel.arg]]
+offset = 208
+size = 8
+value_kind = "global_buffer"
+name = "comp"
+
+[[kernel.arg]]
+offset = 216
+size = 8
+value_kind = "global_buffer"
+name = "value"
+
+[[kernel.arg]]
+offset = 224
+size = 8
+value_kind = "by_value"
+name = "value_stride"
+
+[[kernel.arg]]
+offset = 232
+size = 8
+value_kind = "global_buffer"
+name = "kv"
+
+[[kernel.arg]]
+offset = 240
+size = 8
+value_kind = "global_buffer"
+name = "slot"
+
+[[kernel.arg]]
+offset = 248
+size = 8
+value_kind = "by_value"
+name = "block_stride"
+
+[[kernel.arg]]
+offset = 256
+size = 8
+value_kind = "by_value"
+name = "page_stride"
+
+[[kernel.arg]]
+offset = 264
+size = 8
+value_kind = "by_value"
+name = "head_stride"
+
+[[kernel.arg]]
+offset = 272
+size = 8
+value_kind = "global_buffer"
+name = "ikey"
+
+[[kernel.arg]]
+offset = 280
+size = 8
+value_kind = "by_value"
+name = "ikey_stride"
+
+[[kernel.arg]]
+offset = 288
+size = 8
+value_kind = "global_buffer"
+name = "ring_slot"
+
+[[kernel.arg]]
+offset = 296
+size = 4
+value_kind = "by_value"
+name = "k_scale"
+
+[[kernel.arg]]
+offset = 300
+size = 4
+value_kind = "by_value"
+name = "v_scale"

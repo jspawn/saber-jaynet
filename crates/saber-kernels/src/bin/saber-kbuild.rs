@@ -72,9 +72,29 @@ const EXTRA_FLAGS: &[(&str, &str)] = &[
     // INK3 / INK3b: the Inkling 2 bodies are bound-gated against f64 twins that round every f32 op
     // on its own (tools/capture/ink3/ink3_probe.py, ink3b_probe.py); nothing may contract.
     ("ink_", "-ffp-contract=off"),
+    // QW4-DFP-A2: the Qwen4 twin of `ink_df2` -- the parent's flag.
+    ("qw4_df2", "-ffp-contract=off"),
+    ("qw4_df2_tp2", "-ffp-contract=off"),
+    ("qw4_tree_", "-ffp-contract=off"),
     // MACFN9: the MACaQ prefill tiles (tools/gen_macfn9_pf.py): moe_macfn3's GEMM body verbatim + one cache-policy
     // template parameter and the W-stationary probe form; built as the parent.
     ("moe_macfn9", "-ffp-contract=off"),
+    // FN-MQFLAT: the MACaQ prefill cells' GLOBAL-addressed twins (tools/gen_mqflat.py): moe_macfn3's WMMA block and
+    // epilogue verbatim; built as the parent.
+    ("moe_mqflat", "-ffp-contract=off"),
+    // TQD-B: the tqd4 expert bodies + route glue (tools/gen_tqd4.py): the host oracle reproduces every
+    // fp32 op of the epilogue and the transforms as its own IEEE op.
+    ("tqd4", "-ffp-contract=off"),
+    // FITQ-I2: the generic-by-code twin of tqd4 (tools/gen_tqdmix.py) builds as its parent.
+    ("tqdmix", "-ffp-contract=off"),
+    // Specialized {t4, t6}-only twin of tqd4 (tools/gen_tqd46.py) builds as its parent.
+    ("tqd46", "-ffp-contract=off"),
+    // Native EXL3 v2 routed-expert bodies (tools/gen_exl3_moe.py) build with contraction off.
+    ("exl3_moe", "-ffp-contract=off"),
+    ("exl3_mul1", "-ffp-contract=off"),
+    ("exl3_k4", "-ffp-contract=off"),
+    // Multi-rot_in FITQ expert glue (rot_in in {128, 512} cross-rank H512 butterfly).
+    ("tqd_rot", "-ffp-contract=off"),
     // FN5: the HC kernels' host reference (tools/capture/fn5/hc_ref.py) reproduces every fp32
     // multiply and add as its own IEEE op; a contraction would fuse one across that. The one
     // function that must contract like `mxfp4_quant` (the bf16 gdn-norm twin) says so by pragma.
@@ -101,6 +121,8 @@ const EXTRA_FLAGS: &[(&str, &str)] = &[
     ("flashnext_draft", "-ffp-contract=off"),
     // FN57: the step's seam pick on the card -- the same integer key law over bf16 bit patterns.
     ("flashnext_pick", "-ffp-contract=off"),
+    // FN-STACK2: the register-resident twin of the seam pick (the same integer key law).
+    ("flashnext_pick2", "-ffp-contract=off"),
     // FN119: the device sampler twin reproduces the host's f32 / f64 ops one by one (the FMAs
     // glibc's expf contracts are written as `__builtin_fma`); nothing else may contract.
     ("flashnext_dstep", "-ffp-contract=off"),

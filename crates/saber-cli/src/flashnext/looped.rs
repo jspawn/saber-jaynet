@@ -21,8 +21,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, ensure, Context};
 use saber_hip::{HipThread, Stream};
 
-use super::exec::{Dims, H, W};
+use super::exec::Dims;
 use super::model::Owned;
+
+const H: u64 = 2560;
+const W: u64 = 4 * H;
+const FN_LAYERS: u32 = 48;
 
 pub const CORE_START: u32 = 16;
 pub const CORE_END: u32 = 32;
@@ -109,9 +113,9 @@ impl LoopConfig {
         );
         let coda_lora_layers = get_u32("coda_lora_layers", 8);
         ensure!(
-            core_end + coda_lora_layers <= super::plan::LAYERS,
+            core_end + coda_lora_layers <= FN_LAYERS,
             "--fn-loop-adapter: coda_lora_layers={coda_lora_layers} past {} layers",
-            super::plan::LAYERS
+            FN_LAYERS
         );
 
         let num_passes = passes_override.unwrap_or(2);
@@ -218,7 +222,7 @@ impl LoopConfig {
 /// When `passes <= 1`, this is the identity `0..48`.
 #[must_use]
 pub fn stage_schedule(passes: u32) -> Vec<u32> {
-    let n = super::plan::LAYERS;
+    let n = FN_LAYERS;
     if passes <= 1 {
         return (0..n).collect();
     }
@@ -270,7 +274,7 @@ pub const fn total_qsa(passes: u32) -> u32 {
 /// Indices `0..48` = base target layers, `48` = MTP layer, `49..` = extra core passes `p >= 1`.
 #[must_use]
 pub const fn pool_len(passes: u32) -> usize {
-    (super::plan::LAYERS + 1 + extra_layers(passes)) as usize
+    (FN_LAYERS + 1 + extra_layers(passes)) as usize
 }
 
 /// Pool index for `(pass, base_l)`.
@@ -280,14 +284,14 @@ pub fn pool_index(pass: u32, base_l: u32) -> usize {
         base_l as usize
     } else {
         debug_assert!((CORE_START..CORE_END).contains(&base_l));
-        (super::plan::LAYERS + 1 + (pass - 1) * CORE_LEN + (base_l - CORE_START)) as usize
+        (FN_LAYERS + 1 + (pass - 1) * CORE_LEN + (base_l - CORE_START)) as usize
     }
 }
 
 /// Physical base layer (`0..=48`) for a logical `pool_idx`.
 #[must_use]
 pub fn base_layer_of_pool(pool_idx: usize) -> u32 {
-    let base_end = (super::plan::LAYERS + 1) as usize;
+    let base_end = (FN_LAYERS + 1) as usize;
     if pool_idx < base_end {
         pool_idx as u32
     } else {
@@ -299,7 +303,7 @@ pub fn base_layer_of_pool(pool_idx: usize) -> u32 {
 #[must_use]
 pub fn pool_is_qsa(pool_idx: usize) -> bool {
     let l = base_layer_of_pool(pool_idx);
-    l == super::plan::LAYERS || l % 4 == 3
+    l == FN_LAYERS || l % 4 == 3
 }
 
 /// KV tier layer index for `pool_idx` at `passes`:
@@ -308,7 +312,7 @@ pub fn pool_is_qsa(pool_idx: usize) -> bool {
 /// * MTP (`48`) -> `total_qsa(passes) - 1` (always the last layer, matching `split_mtp`)
 #[must_use]
 pub fn tier_layer_of_pool(pool_idx: usize, passes: u32) -> Option<u32> {
-    let n_base = super::plan::LAYERS as usize;
+    let n_base = FN_LAYERS as usize;
     if pool_idx == n_base {
         return Some(total_qsa(passes) - 1);
     }

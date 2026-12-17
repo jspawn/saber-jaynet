@@ -1286,6 +1286,15 @@ pub fn run(hip: &HipThread, args: &TuneArgs) -> anyhow::Result<()> {
     let symbols = SymbolIndex::from_manifest_dir(&args.prebuilt)?;
 
     hip.set_device(args.device)?;
+    // Q27-WAVE (PROBE ONLY, env `SABER_Q27WAVE_SDMA=<bytes>`): both cards' copy engines pull a
+    // `<bytes>` message from the other card back to back for the whole sweep (the wavefront's
+    // DmaWire traffic at a 100 % duty cycle: an upper bound of the co-runner tax), so every
+    // variant's time is its time beside the pull. Unset = unchanged.
+    let _q27wave_sdma = std::env::var("SABER_Q27WAVE_SDMA")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|bytes| Q27WaveSdma::start(&args.hip_lib, args.device, bytes))
+        .transpose()?;
     let load_counters = LoadCounters::new();
     // Exactly the plugins this manifest declares, not everything in the directory. The plan binds
     // a declared plugin set and its build hashes are in every autotune key, so loading a code
@@ -1522,25 +1531,92 @@ pub fn run(hip: &HipThread, args: &TuneArgs) -> anyhow::Result<()> {
             skipped.push((item.label(), why));
             continue;
         }
-        let outcome = sweeper.sweep(&op, &set.variants, &cfg)?;
+        // 27B-DMA (PROBE ONLY, env `SABER_Q27DMA_SLICE=<rows>`): every single-launch variant of
+        // a GEMM shape whose M is a whole number of `rows` slices is also timed as that many
+        // launches of itself on the cut row-tile grid (`m` and `grid[1]` cut, the same buffers:
+        // the time of the slab-split form, the bytes meaningless). Printed here and dropped
+        // before the record, so nothing downstream ever sees a probe variant.
+        let probe_slice: Option<u32> = std::env::var("SABER_Q27DMA_SLICE")
+            .ok()
+            .and_then(|v| v.parse().ok());
+        let mut run_variants = set.variants.clone();
+        if let (Some(sl), TuneOp::Mxfp4 { shape, .. }) = (probe_slice, &op) {
+            if sl > 0 && shape.m > sl && shape.m % sl == 0 {
+                let cuts = shape.m / sl;
+                for v in &set.variants {
+                    let d = v.desc();
+                    if v.descs.len() != 1 || d.grid[1] == 0 || d.grid[1] % cuts != 0 {
+                        continue;
+                    }
+                    let mut h = d.clone();
+                    for a in &mut h.args {
+                        if a.name == "m" {
+                            if let saber_kernels::rules::ArgValue::I32 { ival }
+                            | saber_kernels::rules::ArgValue::I64 { ival } = &mut a.value
+                            {
+                                *ival = i64::from(sl);
+                            }
+                        }
+                    }
+                    h.grid[1] = d.grid[1] / cuts;
+                    let mut sv = v.clone();
+                    sv.kernel = format!("{}@slice{sl}x{cuts}", v.kernel);
+                    let mut head = h.clone();
+                    head.n_launches = cuts;
+                    sv.descs = vec![h; cuts as usize];
+                    sv.descs[0] = head;
+                    run_variants.push(sv);
+                }
+            }
+        }
+        let outcome = sweeper.sweep(&op, &run_variants, &cfg)?;
+        let split_probe = |m: Vec<saber_exec::VariantSamples>, pass: u32| {
+            if std::env::var("SABER_Q27WAVE_PRINT").is_ok() {
+                for v in &m {
+                    println!(
+                        "q27wave   {} pass {pass}: {} {:.2} us",
+                        item.label(),
+                        v.kernel,
+                        median(&v.samples)
+                    );
+                }
+            }
+            let (probe, keep): (Vec<_>, Vec<_>) =
+                m.into_iter().partition(|v| v.kernel.contains("@slice"));
+            for p in &probe {
+                let base = p.kernel.split('@').next().unwrap_or("");
+                if let Some(b) = keep.iter().find(|k| k.kernel == base) {
+                    let (pm, bm) = (median(&p.samples), median(&b.samples));
+                    println!(
+                        "q27dma    {} pass {pass}: {base} whole {bm:.2} us, sliced ({}) {pm:.2} us: \
+                         {:+.2} us ({:+.2} %)",
+                        item.label(),
+                        p.kernel.split('@').nth(1).unwrap_or(""),
+                        pm - bm,
+                        100.0 * (pm - bm) / bm
+                    );
+                }
+            }
+            keep
+        };
         let measured = match outcome {
             ShapeOutcome::Skipped { reason, .. } => {
                 skipped.push((item.label(), reason));
                 continue;
             }
-            ShapeOutcome::Swept(m) => m,
+            ShapeOutcome::Swept(m) => split_probe(m, 1),
         };
         // A SECOND, independent pass over the same enumeration. It doubles the GPU time and buys
         // the one thing a single pass cannot say: whether its own winner is reproducible. I17
         // found `attn_decode_paged` at batch 4 naming `nw=4` in one sweep and `nw=2` in the next,
         // with the same variant measuring 81.3 us and 73.96 us -- 9% apart on a shape whose
         // within-run spread is near 0.5%, and the tie-break deciding it silently both times.
-        let second = match sweeper.sweep(&op, &set.variants, &cfg)? {
+        let second = match sweeper.sweep(&op, &run_variants, &cfg)? {
             ShapeOutcome::Skipped { reason, .. } => {
                 skipped.push((item.label(), reason));
                 continue;
             }
-            ShapeOutcome::Swept(m) => m,
+            ShapeOutcome::Swept(m) => split_probe(m, 2),
         };
 
         // What the production launcher would pick for this shape. It is not a vote: it only
@@ -1977,6 +2053,81 @@ fn report_carried(
     // does not.
     if let Err(split) = carried.one_policy_digest_per_op() {
         println!("                *** {split} — the merge is wrong, not the cache ***");
+    }
+}
+
+/// Q27-WAVE's probe co-runner: one thread a card, each on its own HIP thread and stream, pulling
+/// the other card's buffer into its own with `hipMemcpyPeerAsync` (the copy engine) until dropped.
+struct Q27WaveSdma {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<anyhow::Result<(u64, f64)>>>,
+}
+
+impl Q27WaveSdma {
+    fn start(hip_lib: &str, device: i32, bytes: u64) -> anyhow::Result<Self> {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<anyhow::Result<()>>();
+        let mut threads = Vec::new();
+        for (dev, peer) in [(device, 1 - device), (1 - device, device)] {
+            let (stop, tx, lib) = (stop.clone(), tx.clone(), hip_lib.to_owned());
+            threads.push(std::thread::spawn(move || -> anyhow::Result<(u64, f64)> {
+                let setup = || -> anyhow::Result<_> {
+                    let h = HipThread::spawn(&lib)?;
+                    h.set_device(peer)?;
+                    let src = h.malloc(bytes)?;
+                    h.set_device(dev)?;
+                    match h.enable_peer_access(peer) {
+                        Err(x) if x.to_string().contains("AlreadyEnabled") => {}
+                        r => r?,
+                    }
+                    let dst = h.malloc(bytes)?;
+                    let st = h.create_stream(saber_hip::StreamFlags::NonBlocking)?;
+                    Ok((h, src, dst, st))
+                };
+                let (h, src, dst, st) = match setup() {
+                    Ok(x) => {
+                        let _ = tx.send(Ok(()));
+                        x
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(anyhow::anyhow!("{e}")));
+                        return Err(e);
+                    }
+                };
+                let t0 = std::time::Instant::now();
+                let mut n = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    h.memcpy_peer_async(&dst, dev, &src, peer, bytes, &st)?;
+                    h.memcpy_peer_async(&dst, dev, &src, peer, bytes, &st)?;
+                    h.sync_stream(&st)?;
+                    n += 2;
+                }
+                let secs = t0.elapsed().as_secs_f64();
+                Ok((n, (n * bytes) as f64 / secs / 1e9))
+            }));
+        }
+        for _ in 0..2 {
+            rx.recv()??;
+        }
+        println!(
+            "q27wave   sdma co-runner ON: both cards pull {bytes} B from the other, back to back"
+        );
+        Ok(Self { stop, threads })
+    }
+}
+
+impl Drop for Q27WaveSdma {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for (i, t) in self.threads.drain(..).enumerate() {
+            match t.join() {
+                Ok(Ok((n, gbs))) => {
+                    println!("q27wave   sdma co-runner {i}: {n} copies, {gbs:.1} GB/s")
+                }
+                Ok(Err(e)) => println!("q27wave   sdma co-runner {i}: FAILED {e}"),
+                Err(_) => println!("q27wave   sdma co-runner {i}: panicked"),
+            }
+        }
     }
 }
 

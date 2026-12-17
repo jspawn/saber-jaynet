@@ -29,12 +29,12 @@ use serde_json::{json, Value};
 
 use super::dev::{ArPair, ArRules, RankDev};
 use super::exec::{
-    emit_layer, emit_post, ChunkConsts, Ctl, Dims, Emitter, HcW, LayerIn, LayerOut, LayerState,
-    LayerW, Pending, Reduce, Resident, XptrHook, H, PLE_HIST, RING, VOCAB, W,
+    emit_layer, emit_post, geo_h, geo_w, ChunkConsts, Ctl, Dims, Emitter, HcW, LayerIn, LayerOut,
+    LayerState, LayerW, Pending, Reduce, Resident, XptrHook, VOCAB,
 };
-use super::kern::{Arena, ArenaSizes, Bump, Decls, ALIGN, PLUGINS};
+use super::kern::{Arena, ArenaSizes, Bump, Decls, ALIGN};
 use super::model::{self, Owned, Src, P};
-use super::plan::{self, LAYERS, PLE_LAYER};
+use super::plan::{self, geo_layers, PLE_LAYER};
 use super::store::{embed_rows, Ckpt, PackRecs};
 use crate::xtier_flags::XtierFlags;
 
@@ -51,9 +51,20 @@ pub const DEFAULT_FN_MACAQ_SHARED: &str = "auto";
 /// token rows inside (`fused-tk`) under the fused train (the binary's default), MACFN5's seven-launch
 /// MACaQ train under `--fn-moe-train legacy` (the rollback); the default EXPERT FORMAT is unchanged.
 pub const DEFAULT_FN_MACAQ_BACK: &str = "auto";
+/// QW4-KV8b: each worker process's glibc malloc thresholds (`--fn-malloc`): `fixed` = pinned at
+/// boot ([`saber_hip::process::malloc_fixed`]), `dynamic` = glibc's adaptive thresholds (the
+/// control, every boot before QW4-KV8b).
+pub const DEFAULT_FN_MALLOC: &str = "fixed";
 /// MACFN9 (2026-11-22, LEDGER MACFN9): `--fn-macaq-prefill legacy` = MACFN3b's / MACFN5's tm 4 MACaQ
 /// prefill cells (the default and the control); `wc` = their cached-W twins (`moe_macfn9`, byte-equal).
 pub const DEFAULT_FN_MACAQ_PREFILL: &str = "legacy";
+/// TQD-G (2026-12-05, LEDGER TQD-G): `--fn-tqd4-prefill tqdg` = the tqd4 prefill route's silu / epi glue
+/// on one wave a row (`tqd4_silu_w8_t256` / `tqd4_epi_w8_t256` in `tqd4_back`, byte-equal); `legacy` =
+/// TQD-B's one-block-a-tile `tqd4_silu_t256` / `tqd4_epi_t256` (the control). TQD-H (2026-12-07): `tqdh`
+/// = tqdg + the tm 4 band's gate_up on `moe::tqd4h_pf_symbol` (byte-equal; `tqdg` = the control).
+/// TQD-I (2026-12-07): `tqdi` (THE DEFAULT since the TQD-I merge) = tqdh + the tm 4 band's down with the epi pass folded
+/// (`moe::TQD4I_DN_EPI_SYMBOL`, byte-equal; `tqdh` = the control).
+pub const DEFAULT_FN_TQD4_PREFILL: &str = "tqdi";
 /// FN38: `--fn-max-chunk`'s default. FN44 (the user's word, 2026-09-30 ~20:30 CDT, on FN43b's
 /// numbers): 8,192 rows -- with the arena borrow, `always` and the 128-slot ring above 2,048 rows
 /// (8k prompt 2,429 -> 1,169 ms; served 8k load +40 %, ITL p50 +5 %). The control arm is the old
@@ -87,8 +98,175 @@ pub const DEFAULT_FN_PREFIX_TREE: &str = "on";
 /// FN113b: the tree's drive tier a rank (`kv.pcache`) when `--fn-kv-pcache-gib` is absent (the
 /// held setting: 4 GiB a rank).
 pub const DEFAULT_FN_PREFIX_TREE_DRIVE_GIB: f64 = 4.0;
-/// FN113: the tree's pinned RAM tier a rank (1.5 GiB = 3.0 GiB a box, inside the 4.0 GiB X1 freed).
-pub const DEFAULT_FN_PREFIX_TREE_RAM_GIB: f64 = 1.5;
+/// Allowed explicit `--fn-prefix-tree-ram-gib` tiers in exact 0.5 GiB (256 × 2 MiB THP page)
+/// increments per rank: 0.5, 1, 1.5, 2, 2.5, 3, 4, 4.5, 6, 8 GiB/rank.
+/// - Floor `0.5 GiB` (256 pages) guarantees single 8k-token nodes (~27–70 pages) fit comfortably.
+/// - Ceiling `8.0 GiB` (16 GiB total on TP=2) stays within safe THP / KFD pin limits.
+pub const PREFIX_TREE_RAM_TIERS_HALF_GIB: &[u8] = &[1, 2, 3, 4, 5, 6, 8, 9, 12, 16];
+/// Maximum tier `auto` picks (4.5 GiB/rank = 9.0 GiB on TP=2).
+pub const DEFAULT_FN_PREFIX_TREE_AUTO_MAX_HALF_GIB: u8 = 9;
+/// Fallback tier when `auto` is inspected outside `plan_boot` (1.5 GiB/rank = 3 × 0.5 GiB).
+pub const DEFAULT_FN_PREFIX_TREE_FALLBACK_HALF_GIB: u8 = 3;
+
+/// Hardened `--fn-prefix-tree-ram-gib` setting: `auto` (host-RAM-aware, up to 4.5 GiB/rank) or
+/// one of the allowed discrete tiers (`0.5 | 1 | 1.5 | 2 | 2.5 | 3 | 4 | 4.5 | 6 | 8` GiB/rank).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrefixTreeRam {
+    /// Automatically pick the largest allowed tier (up to 4.5 GiB/rank) that fits the host's
+    /// pinnable RAM (`MemTotal` reserves and live `MemAvailable`).
+    #[default]
+    Auto,
+    /// Explicit GiB per rank, stored in exact 0.5 GiB units (`h ∈ PREFIX_TREE_RAM_TIERS_HALF_GIB`).
+    HalfGib(u8),
+}
+
+impl PrefixTreeRam {
+    /// Canonical spellings advertised to `--help` and `saber-console`.
+    pub const POSSIBLE: &'static [&'static str] = &[
+        "auto", "0.5", "1", "1.5", "2", "2.5", "3", "4", "4.5", "6", "8",
+    ];
+
+    /// Parse a CLI / config value into a hardened [`PrefixTreeRam`].
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        let v: f64 = t.parse().map_err(|_| {
+            format!(
+                "--fn-prefix-tree-ram-gib {s}: allowed values are {} (GiB per rank; TP=2 pins 2x)",
+                Self::POSSIBLE.join(", ")
+            )
+        })?;
+        if !v.is_finite() {
+            return Err(format!(
+                "--fn-prefix-tree-ram-gib {s}: must be finite; allowed values are {}",
+                Self::POSSIBLE.join(", ")
+            ));
+        }
+        if v == 0.0 {
+            return Err(format!(
+                "--fn-prefix-tree-ram-gib 0: cannot be 0; use --fn-prefix-tree off to disable the \
+                 prefix tree (allowed values: {})",
+                Self::POSSIBLE.join(", ")
+            ));
+        }
+        let h2 = v * 2.0;
+        let hr = h2.round();
+        if v > 0.0 && (h2 - hr).abs() < 1e-9 && hr >= 1.0 && hr <= 255.0 {
+            let h = hr as u8;
+            if PREFIX_TREE_RAM_TIERS_HALF_GIB.contains(&h) {
+                return Ok(Self::HalfGib(h));
+            }
+        }
+        Err(format!(
+            "--fn-prefix-tree-ram-gib {s}: unsupported value; allowed values are {} (GiB per rank; \
+             TP=2 pins 2x)",
+            Self::POSSIBLE.join(", ")
+        ))
+    }
+
+    /// Exact bytes for a `0.5 GiB` unit count (always a multiple of 2 MiB `TREE_PAGE`).
+    #[must_use]
+    pub const fn bytes_of_half_gib(h: u8) -> u64 {
+        (h as u64) << 29
+    }
+
+    /// Human-readable label for a `0.5 GiB` tier (`1 -> "0.5"`, `9 -> "4.5"`, `16 -> "8"`).
+    #[must_use]
+    pub const fn label_half_gib(h: u8) -> &'static str {
+        match h {
+            1 => "0.5",
+            2 => "1",
+            3 => "1.5",
+            4 => "2",
+            5 => "2.5",
+            6 => "3",
+            8 => "4",
+            9 => "4.5",
+            12 => "6",
+            16 => "8",
+            _ => "?",
+        }
+    }
+
+    /// Largest auto tier (`<= 4.5 GiB/rank`) that fits within `avail_per_rank` bytes.
+    #[must_use]
+    pub fn best_auto_tier(avail_per_rank: u64) -> Option<u8> {
+        PREFIX_TREE_RAM_TIERS_HALF_GIB
+            .iter()
+            .rev()
+            .copied()
+            .find(|&h| {
+                h <= DEFAULT_FN_PREFIX_TREE_AUTO_MAX_HALF_GIB
+                    && Self::bytes_of_half_gib(h) <= avail_per_rank
+            })
+    }
+
+    /// Largest allowed tier (up to `8 GiB/rank`) that fits within `avail_per_rank` bytes.
+    #[must_use]
+    pub fn largest_fitting_tier(avail_per_rank: u64) -> Option<u8> {
+        PREFIX_TREE_RAM_TIERS_HALF_GIB
+            .iter()
+            .rev()
+            .copied()
+            .find(|&h| Self::bytes_of_half_gib(h) <= avail_per_rank)
+    }
+
+    /// Canonical string form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::HalfGib(h) => Self::label_half_gib(h),
+        }
+    }
+}
+
+impl std::fmt::Display for PrefixTreeRam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Clap `TypedValueParser` for [`PrefixTreeRam`] that advertises [`PrefixTreeRam::POSSIBLE`]
+/// (making `saber-console` treat it as a closed enum dropdown) while giving actionable errors for
+/// `0` and out-of-range floats.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefixTreeRamParser;
+
+impl clap::builder::TypedValueParser for PrefixTreeRamParser {
+    type Value = PrefixTreeRam;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        let s = value.to_str().ok_or_else(|| {
+            clap::Error::raw(
+                clap::error::ErrorKind::InvalidUtf8,
+                "--fn-prefix-tree-ram-gib: invalid UTF-8\n",
+            )
+            .with_cmd(cmd)
+        })?;
+        PrefixTreeRam::parse(s).map_err(|msg| {
+            let _ = arg;
+            clap::Error::raw(clap::error::ErrorKind::InvalidValue, format!("{msg}\n")).with_cmd(cmd)
+        })
+    }
+
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(
+            PrefixTreeRam::POSSIBLE
+                .iter()
+                .map(|&v| clap::builder::PossibleValue::new(v)),
+        ))
+    }
+}
 /// FN113b: where the tree stores a prompt's END node (`--fn-prefix-tree-end`): `live` = `side`
 /// WITHOUT the m - 1 row drafter pass (the node keeps the drafter rows as the prompt's own m-row
 /// pass leaves them -- drafter-only bytes; h1 attributed 3.2 of the 6.7 ms END block to that
@@ -230,19 +408,21 @@ impl FnFlags {
         }
         if self.fn_kv_tier == Some(OnOff::On) {
             ensure!(
-                tp == 2 && self.kv_tier_ok(),
-                "--fn-kv-tier on runs in the worker form at TP=2 with --fn-qsa sparse only"
+                (tp == 2 || tp == 1) && self.kv_tier_ok(),
+                "--fn-kv-tier on runs in the worker form at TP=1/2 with --fn-qsa sparse only"
             );
         }
-        if self.kv_dtype() == saber_mem::kv_tier::KvDtype::Bf16 {
+        if self.kv_dtype() != saber_mem::kv_tier::KvDtype::Fp8 {
             ensure!(
                 self.fn_kv_scales.is_none(),
-                "--fn-kv-scales is the fp8 pages' scale law: not with --fn-kv-dtype bf16"
+                "--fn-kv-scales is the fp8 pages' scale law: not with --fn-kv-dtype {}",
+                self.kv_dtype().name()
             );
             ensure!(
                 self.fn_kv_mtp_dtype.as_deref() != Some("fp8"),
-                "--fn-kv-mtp-dtype fp8 under --fn-kv-dtype bf16: the MTP layer at fp8 beside bf16 \
-                 target pages is not a mode"
+                "--fn-kv-mtp-dtype fp8 under --fn-kv-dtype {}: the MTP layer at fp8 beside non-fp8 \
+                 target pages is not a mode",
+                self.kv_dtype().name()
             );
         }
         ensure!(
@@ -279,11 +459,23 @@ impl FnFlags {
                 !self.no_fn_kv_pcache,
                 "--fn-prefix-tree on keeps its nodes on the drive: not with --no-fn-kv-pcache"
             );
-            let g = self.fn_prefix_tree_ram_gib;
-            ensure!(
-                (0.0625..=8.0).contains(&g),
-                "--fn-prefix-tree-ram-gib {g}: 0.0625..8 GiB a rank"
-            );
+        }
+        // Always validate `--fn-prefix-tree-ram-gib` (not only when `--fn-prefix-tree on` is
+        // passed explicitly: DEFAULT_FN_PREFIX_TREE is `"on"`).
+        match self.fn_prefix_tree_ram_gib {
+            PrefixTreeRam::Auto => {}
+            PrefixTreeRam::HalfGib(h) => {
+                ensure!(
+                    PREFIX_TREE_RAM_TIERS_HALF_GIB.contains(&h),
+                    "--fn-prefix-tree-ram-gib: allowed values are {} (GiB per rank)",
+                    PrefixTreeRam::POSSIBLE.join(", ")
+                );
+                ensure!(
+                    self.prefix_tree(),
+                    "--fn-prefix-tree-ram-gib {}: the prefix tree is off (--fn-prefix-tree on --fn-serve PORT)",
+                    PrefixTreeRam::label_half_gib(h)
+                );
+            }
         }
         ensure!(
             self.fn_prefix_tree_cuts == "today" || self.prefix_tree(),
@@ -378,21 +570,45 @@ impl FnFlags {
     /// FN45b2: the tier's sizes at this boot (None = the flat pools).
     #[must_use]
     pub fn kv_geom(&self, max_ctx: u32) -> Option<super::kvwire::KvGeom> {
-        self.kv_geom_for(max_ctx, max_ctx)
+        self.kv_geom_for_tp(max_ctx, max_ctx, 2)
+    }
+
+    /// TP-parameterized [`FnFlags::kv_geom`] (`tp ∈ {1, 2}`).
+    #[must_use]
+    pub fn kv_geom_tp(&self, max_ctx: u32, tp: u32) -> Option<super::kvwire::KvGeom> {
+        self.kv_geom_for_tp(max_ctx, max_ctx, tp)
     }
 
     /// [`FnFlags::kv_geom`] with a harness sequence's admission `first` (FN51: its prompt +
     /// decode under admission by reservation; the sizes do not depend on it).
     #[must_use]
     pub fn kv_geom_for(&self, max_ctx: u32, first: u32) -> Option<super::kvwire::KvGeom> {
+        self.kv_geom_for_tp(max_ctx, first, 2)
+    }
+
+    /// TP-parameterized [`FnFlags::kv_geom_for`] (`tp ∈ {1, 2}`).
+    #[must_use]
+    pub fn kv_geom_for_tp(&self, max_ctx: u32, first: u32, tp: u32) -> Option<super::kvwire::KvGeom> {
+        let nkv = (super::boot_geom().attn_kv_heads / tp.max(1)).max(1);
         self.kv_tier().then(|| {
-            let mut g = super::kvwire::KvGeom::new_dt_layers(
+            let qsa_layers = if self.loop_passes() > 1 {
+                super::looped::total_qsa(self.loop_passes())
+            } else {
+                super::kvwire::geo_kv_layers()
+            };
+            let mut g = super::kvwire::KvGeom::new_dt_nkv_layers(
                 max_ctx,
                 self.max_chunk(),
                 self.fn_kv_hot_gib,
                 self.fn_kv_ram_gib,
                 self.kv_dtype(),
-                super::looped::total_qsa(self.loop_passes()),
+                nkv,
+                qsa_layers,
+            )
+            .with_max_seqs(
+                if tp >= 2 { super::worker::MAX_SEQS } else { 8 },
+                self.fn_kv_hot_gib,
+                self.fn_kv_ram_gib,
             );
             let mut lent = 0;
             if self.vram_elastic() {
@@ -483,21 +699,28 @@ impl FnFlags {
     #[must_use]
     pub fn prefix_tree_opts(&self) -> Option<super::worker::TreeOpts> {
         self.prefix_tree().then_some(super::worker::TreeOpts {
-            ram_bytes: (self.fn_prefix_tree_ram_gib * (1u64 << 30) as f64) as u64,
+            ram_bytes: self.prefix_tree_ram_bytes(),
             min_gap: self.fn_prefix_tree_min_gap,
             sys_min: self.fn_prefix_tree_sys_min,
             cuts: saber_mem::prefix_tree::CutRule::parse(&self.fn_prefix_tree_cuts)
                 .unwrap_or_default(),
             lambda: crate::xtier_flags::DEFAULT_XTIER_LRFU_LAMBDA,
+            qwen4_chat: false,
         })
     }
 
-    /// FN113: the tree's pinned RAM bytes a rank (0 = off).
+    /// FN113: the tree's pinned RAM bytes a rank (0 = off; `auto` uses the unbudgeted 1.5 GiB
+    /// fallback here and is host-RAM-sized in `plan_boot_at_tp`).
     #[must_use]
     pub fn prefix_tree_ram_bytes(&self) -> u64 {
-        self.prefix_tree_opts().map_or(0, |o| {
-            o.ram_bytes / super::worker::TREE_PAGE * super::worker::TREE_PAGE
-        })
+        if !self.prefix_tree() {
+            return 0;
+        }
+        let h = match self.fn_prefix_tree_ram_gib {
+            PrefixTreeRam::Auto => DEFAULT_FN_PREFIX_TREE_FALLBACK_HALF_GIB,
+            PrefixTreeRam::HalfGib(h) => h,
+        };
+        PrefixTreeRam::bytes_of_half_gib(h)
     }
 
     /// FN45c3 / FN66: the conversation cut's floor -- `--fn-kv-pcache-min-tokens`, else
@@ -560,10 +783,13 @@ impl FnFlags {
         on && self.max_chunk() > MAX_ROWS
     }
 
-    /// FN38: the chunk cap while some sequence decodes (0 = no cap): [`MAX_ROWS`] under
-    /// `--fn-wide-when idle` with a wide rung, else none.
+    /// FN38: the chunk cap while some sequence decodes (0 = no cap): explicit `--fn-busy-chunk`
+    /// if set, else [`MAX_ROWS`] under `--fn-wide-when idle` with a wide rung, else none.
     #[must_use]
     pub fn busy_chunk(&self) -> u32 {
+        if let Some(c) = self.fn_busy_chunk {
+            return c.min(self.max_chunk());
+        }
         if self.max_chunk() > MAX_ROWS && self.wide_when() == WideWhen::Idle {
             MAX_ROWS
         } else {
@@ -589,7 +815,7 @@ impl FnFlags {
                 let can = self.ring_default_ok()
                     && !self.xtier.xtier_defer
                     && self.xtier.xtier_demote == "ram"
-                    && pack.join(super::vision::DIR).join("rank0.pack").exists();
+                    && super::vision::has_vision(pack);
                 if m == VisionMode::Off || can {
                     m
                 } else {
@@ -639,7 +865,48 @@ pub const ROPE_POS: u32 = 65_536;
 /// mirrors (< 16 MiB), rounded up to 0.5 GiB.
 pub const FN_PLANE_PINNED: u64 = 1 << 29;
 /// FN51: the longest context any boot may plan (the checkpoint's `max_position_embeddings`).
+/// QW4-WP1: Flash-Next's value; a geometry's own is [`rope_pos_max`] (QW4-WP6c: the engine reads
+/// that; this const is the tests' Flash-Next control).
+#[cfg(test)]
 pub const ROPE_POS_MAX: u32 = 262_144;
+/// QW4-WP1: the ledger's runtime-class geometry of `g` at TP=2 EP=2 (the expert records a rank:
+/// layers x experts / 2; Flash-Next's = `LedgerGeom::FLASHNEXT`, the pre-QW4 consts).
+pub fn ledger_geom(
+    g: &saber_model::qwen4_exp::QwGeom,
+) -> anyhow::Result<saber_mem::flashnext_budget::LedgerGeom> {
+    let r = g.shard(2).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(saber_mem::flashnext_budget::LedgerGeom::of(
+        u64::from(g.layers),
+        u64::from(g.gdn_layers()),
+        u64::from(r.hv),
+        u64::from(g.gdn_k_dim),
+        u64::from(g.gdn_v_dim),
+        u64::from(r.conv),
+        u64::from(g.gdn_conv_kernel),
+        u64::from(g.hc_width()),
+        u64::from(r.eloc),
+    ))
+}
+
+/// QW4-WP1: the longest context a boot of geometry `g` may plan (its `max_position_embeddings`:
+/// 262,144 Flash-Next, 1,048,576 Qwen4-35B-A3B).
+#[must_use]
+pub fn rope_pos_max(g: &saber_model::qwen4_exp::QwGeom) -> u32 {
+    g.max_positions
+}
+/// QW4-WP6c: the pools' context law at the BOOT geometry (`super::boot_geom()`): a context past its
+/// `max_position_embeddings` is refused by name (Flash-Next 262,144 = [`ROPE_POS_MAX`] as before;
+/// Qwen4-35B-A3B 1,048,576). Before QW4-WP6c the three sites read the Flash-Next constant, which
+/// refused every Qwen4 boot past 262,144.
+pub fn check_pools_ctx(ctx: u32) -> anyhow::Result<()> {
+    let max = rope_pos_max(super::boot_geom());
+    ensure!(
+        ctx <= max,
+        "the pools' context {ctx} past the checkpoint's {max} positions"
+    );
+    Ok(())
+}
+
 /// FN51: the rope table's positions at a boot of pools context `ctx` (`max(ctx, ROPE_POS)`).
 #[must_use]
 pub fn rope_pos(ctx: u32) -> u32 {
@@ -687,6 +954,12 @@ pub struct FnFlags {
     /// offline reference at every prompt position (`tools/capture/macfn3/m3kl.py`). OFF by default.
     #[arg(long, hide = true)]
     pub fn_dump_all: bool,
+    /// QW4-WP6b: with `--fn-dump`, capture ONLY the final hidden (the head's input) of every
+    /// position: no per-layer kinds, no per-layer read-back (the full capture is ~1 MB a token).
+    /// The served-quality KL input (`tools/capture/qw4/q4fin_teacher.py` builds the teacher-format
+    /// dir `qw4_score.py logits` reads). OFF by default.
+    #[arg(long, hide = true)]
+    pub fn_dump_fin: bool,
     /// Flash-Next (FN14): the pairing CONTROL -- run every decode step EAGERLY (FN13's form). The
     /// default replays one hipGraph per (decode bucket 1/2/4/8, PLE parity), captured on first use.
     #[arg(long)]
@@ -876,6 +1149,11 @@ pub struct FnFlags {
     /// prints the sha256 of its K/V pages in logical order (`fnkvpages` lines), tier or flat.
     #[arg(long)]
     pub fn_kv_pages: bool,
+    /// Wave 1: D-Flash 2 drafter hot-vocab head pruning (`98304` = default [0..98048)+[248000..248256),
+    /// `0`/`off` = full 248,320 target vocab, or path to a `uint32[K]` hot-vocab binary; if the
+    /// drafter `.fitq` embeds a `hot_vocab` record, that record takes precedence unless `0`/`off`).
+    #[arg(long, default_value = "98304")]
+    pub fn_df2_hot_vocab: String,
     /// Flash-Next (FN68): the QSA layers' main K/V pages -- `bf16` (THE DEFAULT, upstream QSA's
     /// only mode, the control) or `fp8` (the ARM: e4m3 bytes at one per-tensor scale 1.0, the
     /// 27B's append law; the attention / gather bodies' fp8kv instantiations upconvert exactly to
@@ -883,7 +1161,7 @@ pub struct FnFlags {
     /// the same tokens. The indexer's compressed keys and raw-key ring stay bf16.
     /// FN68b: the default is [`DEFAULT_FN_KV_DTYPE`]; fp8 pages take the scale law
     /// `--fn-kv-scales` (the pack's calibrated `kv_scales.json` by default) and the prompt cache.
-    #[arg(long, default_value = DEFAULT_FN_KV_DTYPE, value_parser = ["bf16", "fp8"])]
+    #[arg(long, default_value = DEFAULT_FN_KV_DTYPE, value_parser = ["bf16", "fp8", "int8"])]
     pub fn_kv_dtype: String,
     /// Flash-Next (FN68d): the MTP layer's (48's) K/V page dtype under `--fn-kv-dtype fp8` --
     /// `bf16` (its own one-layer bf16 tier beside the 12 target layers' fp8 tier: the drafter's
@@ -961,10 +1239,11 @@ pub struct FnFlags {
     /// `--fn-kv-pcache-gib` (16 a rank) and replaces FN45c3's conversation cut.
     #[arg(long, value_parser = ["off", "on"])]
     pub fn_prefix_tree: Option<String>,
-    /// Flash-Next (FN113): the tree's pinned RAM tier in GiB a rank (2 MiB THP pages; counted in
-    /// `fnhost` beside `kv.ram`).
-    #[arg(long, default_value_t = DEFAULT_FN_PREFIX_TREE_RAM_GIB)]
-    pub fn_prefix_tree_ram_gib: f64,
+    /// Flash-Next (FN113): the tree's pinned RAM tier in GiB per rank (2 MiB THP pages; counted in
+    /// `fnhost` beside `kv.ram`; TP=2 pins 2x). `auto` (default) picks the largest safe tier up to
+    /// 4.5 GiB/rank that fits host RAM. Use `--fn-prefix-tree off` to disable the prefix tree.
+    #[arg(long, default_value = "auto", value_parser = PrefixTreeRamParser)]
+    pub fn_prefix_tree_ram_gib: PrefixTreeRam,
     /// Flash-Next (FN113b): where the END node is stored -- `live` (the default: its copies off
     /// the decode step on the mover's stream, the drafter rows as the prompt's own pass leaves
     /// them), `side` (the same copies after the cut's m - 1 row drafter pass), `step` (FN113: inside `Cmd::First`, the control),
@@ -1046,6 +1325,10 @@ pub struct FnFlags {
     /// step's form are unchanged (ordinary unmixed steps, disjoint sequences).
     #[arg(long)]
     pub fn_prefill_yield: Option<u32>,
+    /// Cap prefill chunk tokens while decode streams are active (0 = uncapped, e.g. 512 or 1024 to
+    /// bound decode ITL p99 during mixed traffic without slowing standalone cold prefill).
+    #[arg(long)]
+    pub fn_busy_chunk: Option<u32>,
     /// Flash-Next (LR-G, an ARM; absent / 0 = today's whole reservation, the control): LAZY KV
     /// GROWTH under admission by reservation. A plain request reserves `prompt + min(max_tokens,
     /// N)` (+ the speculative overshoot) instead of `prompt + max_tokens`; a decoding sequence
@@ -1106,6 +1389,24 @@ pub struct FnFlags {
     /// `power/pm_qos_latency_tolerance_us`.
     #[arg(long)]
     pub fn_ple_drive_keepalive_ms: Option<u64>,
+    /// FITQ-I4 (opt-in, never auto; absent = `bf16` = the checkpoint's bf16 rows, the DEFAULT): the
+    /// PLE n-gram table's and the token embedding's storage. `int8row` = a FITQ container's int8row
+    /// table read in place (`ple/ple_index.json` source `fitq_int8row`, written by
+    /// `tools/pack/fitq_import.py ple`) + its int8row embedding in host RAM, each row dequantized on
+    /// the host to the bf16 contract (FITQ FORMAT §5.3; FITQ by Morrowmake, Apache-2.0).
+    #[arg(long)]
+    pub fn_ple_fmt: Option<String>,
+    /// FITQ-I4b (opt-in, never auto; absent = the row cache + drive reads, the DEFAULT): map the
+    /// WHOLE PLE table read-only and fault it into the page cache at boot (shared by the rank
+    /// processes: one copy in RAM -- 20.5 GB int8row, 41 GB bf16), so no decode step reads the
+    /// drive. The row cache is not allocated under it.
+    #[arg(long)]
+    pub fn_ple_resident: bool,
+    /// FITQ-I4b (a DIAGNOSTIC; every byte unchanged; 0 = off): the CLI decode sleeps this many ms
+    /// before every 8th step (t = 8, 16, ..; outside the step's timer) -- the idle-gap first-token
+    /// probe of the keep-awake-off case (the drive's first read after >= 110 ms idle).
+    #[arg(long, default_value_t = 0)]
+    pub fn_decode_gap_ms: u64,
     /// Flash-Next (FN121, bit-exact: placement + timing only; absent =
     /// [`super::ple121::DEFAULT_FN_PLE_PREFETCH`] = `off` = today, the control): the cold PLE
     /// drive-read tail's fixes, `all` or a comma set of `cand` (THE PLE PREFETCH LAW: after every
@@ -1149,6 +1450,38 @@ pub struct FnFlags {
     /// the steps' `gate_ms`).
     #[arg(long)]
     pub fn_gate_time: bool,
+    /// FN177 (a DIAGNOSTIC, off): the host turn of every prefill chunk -- one `fnpf177 rank<r>:`
+    /// line a chunk with the host laps around stage (alloc / PLE gather / embed rows / the two
+    /// pageable H2D copies), elastic tick + demand, kv consts, tier begin, the layer issue, the
+    /// wait and the tier end, plus the device ms (ev.0 .. ev.1) and the host gap since this
+    /// rank's previous prefill call returned (the serve plane's send turn). No byte moves.
+    #[arg(long)]
+    pub fn_pf_laps: bool,
+    /// FN178 / FN181 (`on` = THE DEFAULT since FN181, 2026-11-29; `off` = the control): the
+    /// prefill chunk pipeline -- the
+    /// serve plane sends each non-last chunk's command with the prompt's next ids (up to the
+    /// widest chunk), and while the chunk runs on the card a host thread gathers the next
+    /// chunk's PLE rows + embedding rows into host buffers; the next chunk's stage uses them when
+    /// its ids AND its PLE hash ids equal the prefetched ones (a pure function of both: bytes
+    /// identical), else gathers as today (counted). Only the H2D stays on the boundary. End line
+    /// `fnpfpipe178 rank<r>:`. `--fn-pf-laps` adds the drafter rows' wall / device split
+    /// (`fnpf178` lines).
+    #[arg(long, default_value = DEFAULT_FN_PF_PIPE, value_parser = ["on", "off"])]
+    pub fn_pf_pipe: String,
+    /// FN187 (THE DEFAULT since FN188 -- absent = `on`; `off` = the control and the rollback): the
+    /// drafter's prefill-form
+    /// rows (`mtp_rows`: a chunk's drafter rows in pieces of <= 512) run WITHOUT a host sync a
+    /// piece -- each piece's constants, KV slots, page row and embedding rows are staged into a
+    /// pinned ring (4 slots) and sent async on the step stream, the piece's events kept, and the
+    /// rank waits ONCE at the end of the rows (a ring slot is refilled only after the piece that
+    /// used it four pieces back ended). Same kernels, same order, same inputs: only the host waits
+    /// move. The KV tier's page-table mirror is guarded (an upload that would rewrite a mirror range
+    /// still in flight syncs first, counted). Needs the MTP drafter: an explicit `on` without
+    /// `--fn-mtp` is refused, the default stands down (SPEC 0 / harness boots run the synced form);
+    /// an explicit `on` is refused on a 27B pack (a bare 27B boot boots). Applies under `--fn-mixed` and the prompt cache unchanged (the rows end synced, as
+    /// today). End line `fnpfmtp187 rank<r>:`.
+    #[arg(long, value_parser = ["on", "off"])]
+    pub fn_pf_mtp_async: Option<String>,
     /// Flash-Next: the HOST pre-flight (no card): prompts, the PLE hash vs FN3's ids, the embedding
     /// rows vs FN3's, the dry-run launch law, the ledger at this budget.
     #[arg(long)]
@@ -1206,6 +1539,28 @@ pub struct FnFlags {
     /// [`FnFlags::default_mtp`]; the resolved value is `fn_mtp`.
     #[arg(long = "fn-mtp", value_name = "auto|0|k")]
     pub fn_mtp_arg: Option<FnMtp>,
+    /// QW4-DFP (docs/QW4-DFLASH2.md): the speculative drafter. `mtp` (THE DEFAULT) = the MTP layer
+    /// under `--fn-mtp`; `dflash2` = the DFlash2 block drafter of `--fn-draft-pack` (Qwen4 only,
+    /// mutually exclusive with `--fn-mtp k|auto`; `--fn-mtp` resolves to 0 under it). Round A1: the
+    /// flag, the pack and geometry checks; a dflash2 boot refuses by name until the loop is wired.
+    /// QW4-DFP-B3: `auto-df2` = both drafters resident, DFlash2 at decode buckets <=
+    /// `--fn-spec-df2-k`, the MTP layer (`--fn-mtp auto`, the default's path) above (opt-in).
+    #[arg(long = "fn-spec", value_name = "mtp|dflash2|auto-df2", default_value = super::df2spec::DEFAULT_FN_SPEC)]
+    pub fn_spec: String,
+    /// QW4-DFP-B3: the widest decode bucket `--fn-spec auto-df2` drafts with DFlash2 (1 | 2 | 4).
+    #[arg(long = "fn-spec-df2-k", value_name = "1|2|4", default_value_t = super::df2spec::DEFAULT_AUTO_K)]
+    pub fn_spec_df2_k: u32,
+    /// QW4-DFP: the DFlash2 drafter pack (`ink2-dflash2/1`, e.g.
+    /// `/mnt/nvme/saber-packs/qwen4-dflash2-incoai-w8`); only with `--fn-spec dflash2`.
+    #[arg(long = "fn-draft-pack", value_name = "DIR")]
+    pub fn_draft_pack: Option<PathBuf>,
+    /// QW4-W4/W6b: b1 tree verification for Qwen4 pure DFlash2 (`ancestor9` = 10-row best-first
+    /// tree, `adaptive` = per-step confidence-adaptive switch between `chain8` and `ancestor9`,
+    /// `best12` = 12-row, `best14` = 14-row, `best16` = 16-row, `off` = chain8 control).
+    /// Automatically falls back to chain verify at `n >= 2` or `ctx + W > 2048` via eager canonical
+    /// state commit.
+    #[arg(long = "fn-spec-tree", value_name = "off|ancestor9|adaptive|best12|best14|best16", default_value = "adaptive", value_parser = ["off", "ancestor9", "adaptive", "best12", "best14", "best16"])]
+    pub fn_spec_tree: String,
     /// The resolved `--fn-mtp` ([`FnFlags::resolved`]; not a flag).
     #[arg(skip)]
     pub fn_mtp: FnMtp,
@@ -1241,8 +1596,36 @@ pub struct FnFlags {
     /// verify step's outcome (accepted drafts a sequence), its width, rows and wall, as one JSON
     /// line a decode step (rank 0) at this path. Syncs every drafter pass, runs the passes eager and
     /// the FN119 round un-ahead (like the check arm): its walls are not the served walls.
+    /// FN174 (line `"v": 2`): runs under `--spec-couple on` too -- a coupled sampled row is KEPT
+    /// (its drafts are the race winners, not the top-1 ids) and every row carries, per draft
+    /// position, the DRAFTED token's prob (T 1 and the drafter's own s / T law over each rank's
+    /// top_k), its logit margin and its race margin, the accept flag, 1 / T and top_k.
     #[arg(long)]
     pub fn_mtp_conf_log: Option<PathBuf>,
+    /// Flash-Next (FN182, an ARM; absent = `off` = THE DEFAULT and the control): the b1
+    /// CONFIDENCE STOP -- at one running sequence under the issue-ahead step the drafter round's
+    /// passes after the first [`super::cstop::PRE_PASSES`] are issued one at a time, each only once
+    /// the previous pass's merged candidate top mass (both ranks' int2-tail scores, 8 bytes swapped)
+    /// mapped through FN175's isotonic table keeps the running product >= `--fn-conf-stop-theta`;
+    /// the next verify's width follows the drafts kept. Boots the b1 cap at 4 drafts
+    /// ([`super::cstop::CONF_STOP_TABLE`]) unless `--fn-mtp-table` is given. Target bytes are
+    /// depth-invariant (FN24's width-1 class). End line `fncstop182 rank0:`.
+    #[arg(long)]
+    pub fn_conf_stop: Option<String>,
+    /// Flash-Next (FN182): the stop's bar on the running product of calibrated acceptances
+    /// (absent = [`super::cstop::DEFAULT_FN_CONF_STOP_THETA`]; needs `--fn-conf-stop on`).
+    #[arg(long)]
+    pub fn_conf_stop_theta: Option<f64>,
+    /// Flash-Next (FN183): the GDN snapshot pools' LIVE-ROW TAIL -- `on`: a sequence region holds
+    /// `pool_w - 1` snapshot rows and the step tables send the widest verify row's snapshot to the
+    /// sequence's own live (prefill side-1) row, idle once a sequence decodes (the batch base one
+    /// row lower, every GDN index + 1, so slot 0's live row is index 1, never the null slot): the
+    /// b1 width 5 of `--fn-conf-stop on` boots with AUTO_TABLE's snapshot bytes (b > 1 keep their
+    /// widths and their forms); `off` = FN182's uniform `pool_w` rows (the control). Absent = `on`
+    /// under `--fn-conf-stop on`, else `off` (the default boot is unchanged). Needs MTP verify and
+    /// `--fn-pools-layout seq`.
+    #[arg(long)]
+    pub fn_pools_tail: Option<String>,
     /// Flash-Next (FN33): the drafter's head on the device chain's passes -- `bf16` (FN22's pass:
     /// the shared bf16 head over the whole vocabulary half, the control) or `int2` (the 27B's int2
     /// scorer picks the top `--fn-draft-head-k` candidates of the rank's half, the target head's
@@ -1431,6 +1814,13 @@ pub struct FnFlags {
     /// line is the which-path count.
     #[arg(long, default_value = DEFAULT_FN_HC_DOWN)]
     pub fn_hc_down: String,
+    /// Flash-Next (FN179): the PREFILL dq down (`m8w21t1k64qb`, every fp8-mixer mix of >= the dq
+    /// floor's rows at sps 1) -- `none` (THE DEFAULT: the shipped `flashnext_hc8p` down, the
+    /// control) or `lean` (the ADDED `flashnext_hc179` down: 64-row blocks, sps 1 specialized,
+    /// 110 VGPRs = two workgroups a WGP; byte-equal to the parent, LEDGER FN179). The `fnpfd179`
+    /// line is the which-path count.
+    #[arg(long, default_value = DEFAULT_FN_PREFILL_HC_DOWN)]
+    pub fn_prefill_hc_down: String,
     /// Flash-Next (FN141): the drained-ring twins whose ADDED symbols run -- `none` (THE DEFAULT:
     /// every shipped symbol, the control) or `all` / a list of `up` (the fp8-mixer decode up s1d:
     /// loads at entry + one-round q8 tail + select-free RNE, `flashnext_hc141`), `t8` (the out / o
@@ -1502,6 +1892,14 @@ pub struct FnFlags {
     /// 512 experts local). Needs `--fn-experts tp2` and the slab4 form.
     #[arg(long, default_value = "ep", value_parser = ["ep", "tp2"])]
     pub fn_mtp_split: String,
+    /// QW4-KV8b (byte-neutral, host-side only): each worker process's glibc malloc thresholds.
+    /// `fixed` (the default) pins `M_MMAP_THRESHOLD` 32 MiB + `M_TRIM_THRESHOLD` ~2 GiB at boot:
+    /// the drafter round's 4.2 MiB chain-input images (built per variant + the FN119c check, every
+    /// b > 1 verify step) come from the heap instead of fresh mmaps whose page faults landed on
+    /// the step's critical path in one rank of the fp8-KV Qwen4 boot (conc-8 -4..-13 %).
+    /// `dynamic` = glibc's adaptive thresholds (the control). End line `fnmalloc rank<r>:`.
+    #[arg(long, default_value = DEFAULT_FN_MALLOC, value_parser = ["fixed", "dynamic"])]
+    pub fn_malloc: String,
     /// Flash-Next (FN80b-2): the TARGET's routed experts -- `ep` (THE DEFAULT and the rollback:
     /// rank r owns experts [256r, +256) whole) or `tp2` (the ARM: every rank holds half r of every
     /// expert's intermediate dimension from the pack's `rank<r>/experts.tp2.xtier` (FN80a), both
@@ -1525,7 +1923,7 @@ pub struct FnFlags {
     /// IS THE DEFAULT = `macaq` whenever the boot is `--fn-experts tp2` on a pack carrying the MACaQ
     /// tier (the launcher's served pack `qwen38-flashnext-macaq-tp2-trunk8`), `mxfp4` on any other
     /// pack / form; `mxfp4` = the rollback (`FN_EXPERTS_FMT=mxfp4 tools/serve_flashnext.sh`).
-    #[arg(long, default_value = super::xtp2::DEFAULT_FN_EXPERTS_FMT, value_parser = ["auto", "mxfp4", "nvfp4", "macaq"])]
+    #[arg(long, default_value = super::xtp2::DEFAULT_FN_EXPERTS_FMT, value_parser = ["auto", "mxfp4", "nvfp4", "macaq", "tqd4", "tqdmix", "exl3"])]
     pub fn_experts_fmt: String,
     /// Flash-Next (MACFN5 / MACFN6): the TARGET's shared expert under `--fn-experts-fmt macaq` --
     /// `auto` (THE DEFAULT since MACFN6: `int4` when the MACaQ expert path is selected, `mxfp4`
@@ -1552,9 +1950,17 @@ pub struct FnFlags {
     /// Flash-Next (MACFN9): the MACaQ path's PREFILL expert cells (the > 512-row band, tm 4) --
     /// `legacy` (THE DEFAULT: `moe_macfn3`'s tm 4 cells, W loads nontemporal) or `wc` (`moe_macfn9`'s
     /// cached-W twins: the same int32 sums and epilogue = the same bytes; a route tile re-reads its
-    /// expert's W, so the cached loads hit L2). Inert off the MACaQ shared-expert route.
-    #[arg(long, default_value = DEFAULT_FN_MACAQ_PREFILL, value_parser = ["legacy", "wc"])]
+    /// expert's W, so the cached loads hit L2) or `go` (FN-MQFLAT, an ARM: `moe_mqflat`'s twins -- GLOBAL W
+    /// loads, the A stage first + branchless, LDS-only slab barriers; byte-equal). Inert off the MACaQ
+    /// shared-expert route.
+    #[arg(long, default_value = DEFAULT_FN_MACAQ_PREFILL, value_parser = ["legacy", "wc", "go"])]
     pub fn_macaq_prefill: String,
+    /// Flash-Next / Qwen4 (TQD-G): the tqd4 (pack v2) seven-launch route's silu / epi glue (prefill
+    /// chunks, the legacy train) -- `tqdg` (THE DEFAULT: one wave a route row, byte-equal) or `legacy`
+    /// (TQD-B's one block a tile, the control). Inert off a tqd4 pack.
+    /// Inert off a tqd4 pack.
+    #[arg(long, default_value = DEFAULT_FN_TQD4_PREFILL, value_parser = ["tqdi", "tqdh", "tqdg", "legacy"])]
+    pub fn_tqd4_prefill: String,
     /// Flash-Next (FN114c): where the TARGET's shared expert runs on the fused decode / verify
     /// train -- `rank0` (THE DEFAULT, today: the whole shared expert on rank 0 only) or `split`
     /// (the NUMERICS arm: each EP rank computes ITS half of the shared expert's intermediate
@@ -1577,9 +1983,28 @@ pub struct FnFlags {
     /// records resident), kept as the prefill control. FN108: `w8-hc8` (arm A) = `w8` + the HC
     /// MIXING MATRICES at fp8 (the reference's hc8m: e4m3 + f32 row-group scales, weight-only, from the
     /// pack's `shared/hc8.*`, `saber flashnext-pack --hc8`; the bf16 mixers are not uploaded, the
-    /// MTP layer's stay bf16) and `w8-hc8-head` (arm B) = `w8-head` + the same.
-    #[arg(long, default_value = "bf16", value_parser = ["bf16", "w8", "w8-head", "w8-decode", "w8-hc8", "w8-hc8-head"])]
+    /// MTP layer's stay bf16) and `w8-hc8-head` (arm B) = `w8-head` + the same. I8-TRUNK-B2:
+    /// `w8i-hc8-head` (an opt-in ARM) = `w8-hc8-head` with the target trunk's GDN in / out and QSA
+    /// q|k|v / o at the ROTATED INT8 form (FITQ plain8 = I8-TRUNK A's `r8`: had_2048 + signs on
+    /// the input, int8 1 x 128 activations, int8 per-row weights from `--fn-i8r-overlay`); the
+    /// head, the bf16 suffix rows and the MTP layer as `w8-hc8-head`.
+    #[arg(long, default_value = "bf16", value_parser = ["bf16", "w8", "w8-head", "w8-decode", "w8-hc8", "w8-hc8-head", "w8i-hc8-head"])]
     pub fn_trunk: String,
+    /// I8-TRUNK-B2: the rotated int8 trunk overlay `--fn-trunk w8i-hc8-head` reads
+    /// (`tools/pack/i8r_pack.py build`: `rank<r>/trunk8i.{json,pack}`). Unread by every other form.
+    #[arg(long, default_value = "/mnt/nvme/saber-packs/qwen4-35b-i8r-overlay")]
+    pub fn_i8r_overlay: PathBuf,
+    /// I8-TRUNK-B6: the rotation of `--fn-trunk w8i-hc8-head` -- `had2048` (B2..B5's plain8 rot_in, the
+    /// arm's default) or `had128` (a had_128 block rotation local to each 1 x 128 activation group:
+    /// no cross-wave / cross-workgroup exchange, no last arriver). Must equal the overlay's `rot`
+    /// (`tools/pack/i8r_pack.py build --rot`); e.g. /mnt/nvme/saber-packs/qwen4-35b-i8r-h128-overlay.
+    #[arg(long, default_value = "had2048", value_parser = ["had2048", "had128"])]
+    pub fn_i8r_rot: String,
+    /// I8-TRUNK-B7: the had128 arm's merged in-projection -- `stage` (the arm's default: rotation +
+    /// int8 quant in the A staging tile group by tile group, BN 128, `flashnext_trunk8i_s128`) or `b6`
+    /// (B6's whole-row prologue cell, the control); byte-identical. Inert off `--fn-i8r-rot had128`.
+    #[arg(long, default_value = "stage", value_parser = ["stage", "b6"])]
+    pub fn_i8r_inproj: String,
     /// Flash-Next (FN49b, the CONTROL of the DPP route switch): the pre-FN49b route symbols -- FN4's
     /// `moe_route_topk10_sort_e512` in the seven-launch train, the `ds_bpermute` LDS route / front
     /// half (`moe_route_topk10_sort_e512_lds`, `moe_front_e512_nw8_s*`) in the fused one. The
@@ -1689,6 +2114,13 @@ pub struct FnFlags {
     /// probes or the row sha still reads its row). Absent = [`DEFAULT_FN_PICK`].
     #[arg(long, value_parser = ["host", "device"])]
     pub fn_pick: Option<String>,
+    /// Flash-Next (FN-STACK2): the device pick's body -- `on` = `fn_pick_top64_bf16_r`
+    /// (`flashnext_pick2`: 1,024 threads a row, the row read once into VGPRs, LDS-only barriers,
+    /// DPP reductions; byte-equal to the parent by the total-order law), `off` = FN57's
+    /// `fn_pick_top64_bf16` (the control). Absent = [`DEFAULT_FN_PICK_REG`]; an explicit `on`
+    /// without the device pick is refused. Boot line `fnpick57 ... body`.
+    #[arg(long, value_parser = ["on", "off"])]
+    pub fn_pick_reg: Option<String>,
     /// Flash-Next (FN55b): serve IMAGES -- the pack's `vision/` member (FN55: Flash-Next's own
     /// tower, merger out 2,560) resident on each rank (ledger class `fn.vision`, billed before
     /// the expert slots), the tower's rows spliced into the prompt's embedding rows before the
@@ -2000,6 +2432,18 @@ pub const DEFAULT_FN_ROUTE163: &str = "none";
 
 pub const DEFAULT_FN_HC_DOWN: &str = "split";
 
+/// FN179 / QW4-W2: `--fn-prefill-hc-down lean` IS THE DEFAULT (both Flash-Next and Qwen4 ship
+/// zero-spill lean dq downs: `flashnext_hc179` / `flashnext_hc179_qw4`, 2 WGs/WGP); `none` = control.
+pub const DEFAULT_FN_PREFILL_HC_DOWN: &str = "lean";
+
+/// FN179: the prefill dq down of `--fn-prefill-hc-down` (`saber_kernels::flashnext::down179`).
+///
+/// # Errors
+/// An unknown form.
+pub fn down179(f: &FnFlags) -> anyhow::Result<u32> {
+    saber_kernels::flashnext::down179::parse(&f.fn_prefill_hc_down).map_err(|e| anyhow::anyhow!(e))
+}
+
 /// FN122b: `--fn-prefill-tiles` -- `hc` IS THE DEFAULT since FN122b's holds h3 + h4 (2026-10-14,
 /// pooled N A N A on the served line: prefill 4k / 8k / 16k / 34k +6.4 / +7.3 / +6.8 / +5.5 %,
 /// API c1 25/25 + seeded 20/20 identical, single / update p99 tied, conc-8 -0.8 % inside the floor);
@@ -2007,7 +2451,7 @@ pub const DEFAULT_FN_HC_DOWN: &str = "split";
 /// holds h6 + h7 (2026-10-14, both orders, pooled vs `hc`: prefill 4k / 8k / 16k / 34k +5.2 / +6.5 /
 /// +5.1 / +4.9 %, API c1 25/25 + seeded 20/20 identical, single tied, conc-8 +1.3 %, update p99
 /// +0.3 ms inside the floor); `hc` = FN122b's form.
-pub const DEFAULT_FN_PREFILL_TILES: &str = "hc,dq";
+pub const DEFAULT_FN_PREFILL_TILES: &str = "hc,dq,dqb,qsa";
 
 /// FN122b: the prefill tiles of `--fn-prefill-tiles` (`saber_kernels::flashnext::prefill122`).
 ///
@@ -2133,9 +2577,8 @@ impl GlueCensus {
 /// dense`: the same forms, all dense).
 #[must_use]
 pub fn glue_forms(f: &FnFlags, max_ctx: u32, pool_w: u32) -> Vec<(u32, u32, bool, u32)> {
-    let mut bands: Vec<u32> = super::kvwire::CTX_BANDS
-        .iter()
-        .copied()
+    let mut bands: Vec<u32> = super::kvwire::ctx_bands(max_ctx)
+        .into_iter()
         .filter(|&b| b < max_ctx)
         .collect();
     bands.push(max_ctx);
@@ -2145,10 +2588,21 @@ pub fn glue_forms(f: &FnFlags, max_ctx: u32, pool_w: u32) -> Vec<(u32, u32, bool
         bands = vec![max_ctx];
     }
     let long = max_ctx > saber_kernels::fn19::DENSE_MAX_POS + 1;
+    // FN183: under the live-row tail a bucket > 1 keeps its forms at the rows the pools hold (its
+    // table width when wider): only bucket 1 runs the stride's widest width
+    let tail = f.pools_tail().unwrap_or(false) && pool_w > 1;
+    let law = f.mtp_law().ok().flatten();
+    let wmax = |b: u32| {
+        if tail && b > 1 {
+            (pool_w - 1).max(law.as_ref().map_or(0, |l| l.table_width(b)))
+        } else {
+            pool_w.max(1)
+        }
+    };
     let mut v = Vec::new();
     for (i, &band) in bands.iter().enumerate() {
         for &b in &super::worker::BUCKETS {
-            for w in 1..=pool_w.max(1) {
+            for w in 1..=wmax(b) {
                 if i == 0 {
                     v.push((b, w, true, band));
                 }
@@ -2174,6 +2628,17 @@ pub fn glue_census(
     prompts: &[Prompt],
     xtp2: bool,
 ) -> anyhow::Result<GlueCensus> {
+    glue_census_tp(decls, rules, f, prompts, xtp2, 2)
+}
+
+pub fn glue_census_tp(
+    decls: &Decls,
+    rules: &FlashNextRules,
+    f: &FnFlags,
+    prompts: &[Prompt],
+    xtp2: bool,
+    tp: u32,
+) -> anyhow::Result<GlueCensus> {
     let (max_ctx, pool_w) = super::worker::pools_geometry(f, prompts)?;
     let mut forms = Vec::new();
     for (b, w, short, band) in glue_forms(f, max_ctx, pool_w) {
@@ -2188,9 +2653,10 @@ pub fn glue_census(
             qsa_short: short || f.fn_qsa == saber_kernels::fn19::QsaMode::Dense,
             ..super::exec::ChunkConsts::default()
         };
-        let (zero, ones) = plan::dry_run_glue(
+        let (zero, ones) = plan::dry_run_glue_tp(
             decls,
             rules,
+            tp,
             cc,
             f.fn_verify_class,
             f.fn_moe_train,
@@ -2729,6 +3195,11 @@ pub const DEFAULT_FN_HOST_WAIT: saber_exec::HostWait = saber_exec::HostWait::Blo
 /// control.
 pub const DEFAULT_FN_PICK: &str = "device";
 
+/// FN-STACK2: the device pick's body when `--fn-pick-reg` is absent: `off` (FN57's
+/// `fn_pick_top64_bf16`, the control) until a served hold flips it; `on` = the register-resident
+/// twin `fn_pick_top64_bf16_r` (an ARM, LEDGER FN-STACK2).
+pub const DEFAULT_FN_PICK_REG: &str = "off";
+
 /// FN55c: the vision form when `--fn-vision` is absent: `lazy` since 2026-10-08 (the user's word)
 /// -- the tower's region is lent to the expert tier until the first image request loads it
 /// (~240 ms), released after `--fn-vision-idle-s`; text bytes and text speed are `off`'s (LEDGER
@@ -2756,6 +3227,44 @@ pub const DEFAULT_FN_VISION_IDLE_S: u64 = 300;
 /// the tree / the cache, the tower deferred. `off` = FN55b's bypass, the control (a cold image
 /// prompt may answer differently from it through the tree's cut law -- FN113's move).
 pub const DEFAULT_FN_IMAGE_CACHE: &str = "on";
+
+/// FN181 (2026-11-29, the user's decision on FN178's basis: bytes identical at every gate, BetterBench
+/// --quick prefill 16k +2.1 % / 34k +3.3 %, unique 25k wall -3.8 %, single / conc-8 / TTFT tied): the
+/// prefill chunk pipeline is THE DEFAULT; `off` = the control.
+pub const DEFAULT_FN_PF_PIPE: &str = "on";
+
+/// FN178: the prefill chunk pipeline is on (`--fn-pf-pipe on`, THE DEFAULT since FN181; `off` = the
+/// control).
+#[must_use]
+pub fn pf_pipe_on(f: &FnFlags) -> bool {
+    f.fn_pf_pipe == "on"
+}
+
+/// FN188 (2026-11-29, the orchestrator's flip under the user's standing "proceed with your
+/// recommendations", on FN187 h1 + FN188 h2 pooled, four boots an arm: bytes identical at every gate,
+/// BetterBench --quick prefill 34k +1.6 %, unique 25k wall -1.5 %, 16k +0.6 %, single / conc-4 / conc-8
+/// inside -1 %, update p99 median +0.0 ms): the drafter's prefill rows without a host sync a piece
+/// are THE DEFAULT; `off` = the control and the rollback.
+pub const DEFAULT_FN_PF_MTP_ASYNC: &str = "on";
+
+/// FN187: the drafter's prefill rows without a host sync a piece (`--fn-pf-mtp-async`; absent =
+/// [`DEFAULT_FN_PF_MTP_ASYNC`] = `on` since FN188, `off` = the control). The default needs the MTP
+/// drafter and stands down without it (a SPEC 0 / harness boot runs the synced form).
+/// # Errors
+/// An explicit `on` without the MTP drafter (`--fn-mtp`).
+pub fn pf_mtp_async(f: &FnFlags) -> anyhow::Result<bool> {
+    match f.fn_pf_mtp_async.as_deref() {
+        Some("on") => {
+            ensure!(
+                f.fn_mtp.on(),
+                "--fn-pf-mtp-async on runs the MTP drafter's prefill rows: it needs --fn-mtp"
+            );
+            Ok(true)
+        }
+        Some(_) => Ok(false),
+        None => Ok(DEFAULT_FN_PF_MTP_ASYNC == "on" && f.fn_mtp.on()),
+    }
+}
 
 /// FN125: whether image prompts meet the prefix tree / prompt cache (`--fn-image-cache on`).
 #[must_use]
@@ -2786,8 +3295,8 @@ pub enum VisionMode {
     Lazy,
 }
 
-/// FN57: the thread placement when `--fn-pin` is absent: the scheduler's (today's).
-pub const DEFAULT_FN_PIN: &str = "off";
+/// FN57: the thread placement when `--fn-pin` is absent: pin each rank's HIP + CPU pool to its GPU CCD.
+pub const DEFAULT_FN_PIN: &str = "auto";
 
 /// FN57: `--host-wait` for Flash-Next (absent = [`DEFAULT_FN_HOST_WAIT`]).
 ///
@@ -2954,6 +3463,17 @@ impl FnFlags {
     #[must_use]
     pub fn device_pick(&self) -> bool {
         self.fn_pick.as_deref().unwrap_or(DEFAULT_FN_PICK) == "device"
+    }
+
+    /// FN-STACK2: whether the device pick runs the register-resident twin (`--fn-pick-reg on`);
+    /// refused by name without the device pick.
+    pub fn pick_reg(&self) -> anyhow::Result<bool> {
+        let on = self.fn_pick_reg.as_deref().unwrap_or(DEFAULT_FN_PICK_REG) == "on";
+        anyhow::ensure!(
+            !on || self.device_pick(),
+            "--fn-pick-reg on is the device pick's body: it needs --fn-pick device"
+        );
+        Ok(on)
     }
 
     /// FN57: whether the rank's threads are pinned this boot.
@@ -3234,7 +3754,14 @@ impl FnFlags {
     #[must_use]
     pub fn resolved(&self) -> FnFlags {
         let mut f = self.clone();
-        f.fn_mtp = self.fn_mtp_arg.unwrap_or_else(|| self.default_mtp());
+        f.fn_mtp = self.fn_mtp_arg.unwrap_or_else(|| {
+            // QW4-DFP: the DFlash2 drafter replaces the MTP layer (mutually exclusive)
+            if self.fn_spec == super::df2spec::SPEC_DFLASH2 {
+                FnMtp::Off
+            } else {
+                self.default_mtp()
+            }
+        });
         f
     }
 
@@ -3244,16 +3771,87 @@ impl FnFlags {
     /// `mxfp4` otherwise (an MXFP4 pack, `--fn-experts ep`); an explicit format is taken as given.
     /// `run::main` resolves it once, before anything reads the format (rank 1 resolves the same argv
     /// on the same pack); an unresolved `auto` reads as MXFP4 ([`FnFlags::experts_fmt`]).
+    ///
+    /// TQD-B: `tqd4` when the boot is the tp2 form and the pack carries the tag-4 tqd t4 tier on both
+    /// ranks (`rank<r>/experts.tqd4.xtier`; pack v2 `qwen4-35b-tqd4-tp2-trunk8`, which carries no
+    /// MACaQ routed tier). TQD-D: a tqd4 boot runs the fused train at the defaults (the tqd4 fused
+    /// back half `tqd4_back`, the token rows inside); `--fn-moe-train legacy` = TQD-B's
+    /// seven-launch tqd4 route, the control and the rollback. A MACaQ pack resolves exactly as
+    /// before.
     #[must_use]
     pub fn with_experts_fmt_of(&self, pack: &Path) -> FnFlags {
+        self.with_experts_fmt_of_tp(pack, 2)
+    }
+
+    #[must_use]
+    pub fn with_experts_fmt_of_tp(&self, pack: &Path, tp: u32) -> FnFlags {
         let mut f = self.clone();
+        // Option A native FITQ: when `--pack` is a `.fitq` file or directory without
+        // `manifest.json`, resolve all FitQ-native defaults automatically (zero pack prep).
+        if saber_mem::fitq::is_fitq_source(pack) {
+            f.fn_experts = if tp == 1 { "ep" } else { "tp2" }.to_string();
+            if f.fn_experts_fmt == "auto" {
+                f.fn_experts_fmt = "tqdmix".to_string();
+            }
+            if f.fn_trunk == "bf16" {
+                f.fn_trunk = "w8i-hc8-head".to_string();
+            }
+            if f.fn_i8r_rot == "had2048" {
+                f.fn_i8r_rot = "had128".to_string();
+            }
+            if f.fn_ple_fmt.is_none() {
+                f.fn_ple_fmt = Some("int8row".to_string());
+            }
+            if f.fn_draft_pack.is_some() && f.fn_spec == super::df2spec::DEFAULT_FN_SPEC {
+                f.fn_spec = super::df2spec::SPEC_DFLASH2.to_string();
+            }
+            if f.fn_mtp_arg.is_none() {
+                f.fn_mtp = FnMtp::Off;
+            }
+            if f.fn_kv_dtype == "fp8"
+                && f.fn_kv_scales.is_none()
+                && !pack.join(super::kvscale::PACK_FILE).is_file()
+            {
+                f.fn_kv_dtype = "int8".to_string();
+            }
+            return f;
+        }
+        // Native EXL3 v2: when `--pack` is an EXL3 safetensors directory without `manifest.json`,
+        // resolve all EXL3-native defaults automatically (zero pack prep).
+        if saber_mem::exl3::is_exl3_source(pack) {
+            f.fn_experts = "tp2".to_string();
+            if f.fn_experts_fmt == "auto" {
+                f.fn_experts_fmt = "exl3".to_string();
+            }
+            if f.fn_trunk == "bf16" {
+                f.fn_trunk = "w8i-hc8-head".to_string();
+            }
+            if f.fn_i8r_rot == "had2048" {
+                f.fn_i8r_rot = "had128".to_string();
+            }
+            if f.fn_ple_fmt.is_none() {
+                f.fn_ple_fmt = Some("exl3".to_string());
+            }
+            if f.fn_draft_pack.is_some() && f.fn_spec == super::df2spec::DEFAULT_FN_SPEC {
+                f.fn_spec = super::df2spec::SPEC_DFLASH2.to_string();
+            }
+            if f.fn_mtp_arg.is_none() {
+                f.fn_mtp = FnMtp::Off;
+            }
+            if f.fn_kv_dtype == "fp8"
+                && f.fn_kv_scales.is_none()
+                && !pack.join(super::kvscale::PACK_FILE).is_file()
+            {
+                f.fn_kv_dtype = "int8".to_string();
+            }
+            return f;
+        }
         if f.fn_experts_fmt == "auto" {
-            let has = (0..2u32).all(|r| {
-                pack.join(format!("rank{r}/{}", super::xtp2::XGeom::MACAQ_FILE))
-                    .exists()
-            });
-            f.fn_experts_fmt = if f.experts_tp2() && has {
+            let has = |file: &str| (0..2u32).all(|r| pack.join(format!("rank{r}/{file}")).exists());
+            f.fn_experts_fmt = if f.experts_tp2() && has(super::xtp2::XGeom::MACAQ_FILE) {
                 "macaq"
+            } else if f.experts_tp2() && has(super::xtp2::XGeom::TQD4_FILE) {
+                "tqd4"
             } else {
                 "mxfp4"
             }
@@ -3265,20 +3863,58 @@ impl FnFlags {
     /// FN68: the main K/V pages' dtype (`--fn-kv-dtype`).
     #[must_use]
     pub fn kv_dtype(&self) -> saber_mem::kv_tier::KvDtype {
-        if self.fn_kv_dtype == "fp8" {
-            saber_mem::kv_tier::KvDtype::Fp8
-        } else {
-            saber_mem::kv_tier::KvDtype::Bf16
+        match self.fn_kv_dtype.as_str() {
+            "fp8" => saber_mem::kv_tier::KvDtype::Fp8,
+            "int8" => saber_mem::kv_tier::KvDtype::Int8,
+            _ => saber_mem::kv_tier::KvDtype::Bf16,
         }
     }
 
-    /// FN68d: the MTP layer's K/V page dtype (`--fn-kv-mtp-dtype`; the main dtype under bf16
+    /// QW4-W4: resolved tree-verification row count (`0` = off, `10` = ancestor9, `12` = best12,
+    /// `14` = best14, `16` = best16) for Qwen4 pure DFlash2 b1 steps.
+    #[must_use]
+    pub fn spec_tree_rows(&self) -> u32 {
+        if !super::df2spec::on(self)
+            || self.fn_one_process
+            || self.fn_gdn_state_f32
+            || self.fn_mtp_no_rollback
+        {
+            return 0;
+        }
+        match self.fn_spec_tree.as_str() {
+            "best16" => 16,
+            "best14" => 14,
+            "best12" => 12,
+            "ancestor9" | "adaptive" => 10,
+            _ => 0,
+        }
+    }
+
+    /// QW4-W6b: whether b1 tree mode adaptively falls back to `chain8` on high-confidence steps.
+    #[must_use]
+    pub fn spec_tree_adaptive(&self) -> bool {
+        self.fn_spec_tree == "adaptive" && self.spec_tree_rows() > 0
+    }
+
+    /// QW4-W4: GDN conv window length (`3 + pool_w - 1`, bumped to `18` when tree verify is on).
+    #[must_use]
+    pub fn spec_tree_conv_l(&self, pool_w: u32) -> u64 {
+        let base = u64::from(3 + pool_w - 1);
+        let tr = self.spec_tree_rows();
+        if tr > 0 {
+            base.max(u64::from(3 + tr - 1))
+        } else {
+            base
+        }
+    }
+
+    /// FN68d: the MTP layer's K/V page dtype (`--fn-kv-mtp-dtype`; the main dtype under bf16/int8
     /// pages and in the one-process form).
     #[must_use]
     pub fn kv_mtp_dtype(&self) -> saber_mem::kv_tier::KvDtype {
         use saber_mem::kv_tier::KvDtype;
         let main = self.kv_dtype();
-        if main == KvDtype::Bf16 || self.fn_one_process {
+        if main != KvDtype::Fp8 || self.fn_one_process {
             return main;
         }
         match self
@@ -3327,14 +3963,20 @@ impl FnFlags {
     pub fn trunk8_prefill(&self) -> bool {
         matches!(
             self.fn_trunk.as_str(),
-            "w8" | "w8-head" | "w8-hc8" | "w8-hc8-head"
+            "w8" | "w8-head" | "w8-hc8" | "w8-hc8-head" | "w8i-hc8-head"
         )
+    }
+
+    /// I8-TRUNK-B2: the target trunk at the rotated int8 form (`--fn-trunk w8i-hc8-head`).
+    #[must_use]
+    pub fn i8r(&self) -> bool {
+        self.fn_trunk == "w8i-hc8-head"
     }
 
     /// FN61d: the head too runs W8A8 (`--fn-trunk w8-head`, FN61c's form; `w8` keeps it bf16).
     #[must_use]
     pub fn trunk8_head(&self) -> bool {
-        self.fn_trunk == "w8-head" || self.fn_trunk == "w8-hc8-head"
+        self.fn_trunk == "w8-head" || self.fn_trunk == "w8-hc8-head" || self.i8r()
     }
 
     /// FN108: the target's HC mixing matrices run at fp8 (`--fn-trunk w8-hc8` / `w8-hc8-head`):
@@ -3342,13 +3984,49 @@ impl FnFlags {
     /// records and the bf16 mixers are not uploaded (the MTP layer's three stay bf16).
     #[must_use]
     pub fn hc8(&self) -> bool {
-        self.fn_trunk == "w8-hc8" || self.fn_trunk == "w8-hc8-head"
+        self.fn_trunk == "w8-hc8" || self.fn_trunk == "w8-hc8-head" || self.i8r()
     }
 
     /// The MTP width law of these flags (`None` at SPEC 0).
     ///
     /// # Errors
     /// A `--fn-mtp-table` the parser refuses, or one past the verify cap.
+    /// FN182: the confidence stop's flags, resolved.
+    /// # Errors
+    /// As [`super::cstop::ConfStop::from_flags`].
+    pub fn conf_stop(&self) -> anyhow::Result<super::cstop::ConfStop> {
+        super::cstop::ConfStop::from_flags(self.fn_conf_stop.as_deref(), self.fn_conf_stop_theta)
+    }
+
+    /// FN183: the snapshot pools' live-row tail (`--fn-pools-tail`, absent = the conf stop's
+    /// `on`, else `off`).
+    /// # Errors
+    /// An unknown value; `on` without MTP verify, under `--fn-pools-layout layer`, or at width 1.
+    pub fn pools_tail(&self) -> anyhow::Result<bool> {
+        let on = match self.fn_pools_tail.as_deref() {
+            None => self.conf_stop()?.on,
+            Some("off") => false,
+            Some("on") => true,
+            Some(x) => anyhow::bail!("--fn-pools-tail {x}: expected off | on"),
+        };
+        if on {
+            ensure!(
+                super::worker::mtp_verify(self),
+                "--fn-pools-tail on needs the MTP verify step (--fn-mtp, not the shadow / ref)"
+            );
+            ensure!(
+                self.pools_layout() == super::seqpool::PoolsLayout::Seq,
+                "--fn-pools-tail on needs --fn-pools-layout seq (the live row sits right below \
+                 snapshot 0 only in a sequence region)"
+            );
+            ensure!(
+                self.mtp_k() >= 1,
+                "--fn-pools-tail on needs a verify width >= 2"
+            );
+        }
+        Ok(on)
+    }
+
     pub fn mtp_law(&self) -> anyhow::Result<Option<super::worker::verify::MtpLaw>> {
         super::worker::verify::MtpLaw::from_flags(self)
     }
@@ -3380,6 +4058,14 @@ impl FnFlags {
             saber_mem::xtier::XtierFormat::Nvfp4E4m3G16
         } else if self.fn_experts_fmt == "macaq" {
             saber_mem::xtier::XtierFormat::MacaqI4RowTsh
+        } else if self.fn_experts_fmt == "tqd4" {
+            saber_mem::xtier::XtierFormat::TqdT4
+        } else if self.fn_experts_fmt == "tqdmix" {
+            // FITQ-I2: a FITQ file's routed experts (tag 5, `tools/pack/fitq_import.py`), OPT-IN only
+            saber_mem::xtier::XtierFormat::TqdMix
+        } else if self.fn_experts_fmt == "exl3" {
+            // Native EXL3 v2 routed experts (tag 6, zero-repack safetensors)
+            saber_mem::xtier::XtierFormat::Exl3
         } else {
             saber_mem::xtier::XtierFormat::Mxfp4E8m0
         }
@@ -3387,11 +4073,27 @@ impl FnFlags {
 
     /// MACFN5: the shared expert on its MACaQ int4 records (`--fn-macaq-shared int4`, or `auto` --
     /// the default since MACFN6 -- under `--fn-experts-fmt macaq`).
+    /// FITQ-I2: the tqd route family -- pack v2's tag-4 t4 tier, FITQ's tag-5 mixed-code tier,
+    /// or native EXL3's tag-6 trellis tier (all share the tqd4 route and load their own kernels).
+    #[must_use]
+    pub fn tqd_family(&self) -> bool {
+        matches!(
+            self.experts_fmt(),
+            saber_mem::xtier::XtierFormat::TqdT4
+                | saber_mem::xtier::XtierFormat::TqdMix
+                | saber_mem::xtier::XtierFormat::Exl3
+        )
+    }
+
     #[must_use]
     pub fn macaq_shared(&self) -> bool {
         match self.fn_macaq_shared.as_str() {
             "int4" => true,
-            "auto" => self.fn_experts_fmt == "macaq",
+            // TQD-B: a tqd4/tqdmix/exl3 pack's shared expert IS MACFN5's int4 half
+            "auto" => matches!(
+                self.fn_experts_fmt.as_str(),
+                "macaq" | "tqd4" | "tqdmix" | "exl3"
+            ),
             _ => false,
         }
     }
@@ -3412,6 +4114,11 @@ impl FnFlags {
     #[must_use]
     pub fn macaq_prefill_wc(&self) -> bool {
         self.fn_macaq_prefill == "wc"
+    }
+    /// FN-MQFLAT: the MACaQ prefill cells' GLOBAL-addressed twins (`--fn-macaq-prefill go`).
+    #[must_use]
+    pub fn macaq_prefill_go(&self) -> bool {
+        self.fn_macaq_prefill == "go"
     }
 
     /// FN114c: the shared expert split across the EP ranks (`--fn-shared-expert split`).
@@ -3452,7 +4159,13 @@ impl FnFlags {
             && !self.macaq_shared()
             && self.fn_macaq_back == DEFAULT_FN_MACAQ_BACK
             && self.fn_macaq_prefill == DEFAULT_FN_MACAQ_PREFILL
+            && self.fn_tqd4_prefill == DEFAULT_FN_TQD4_PREFILL
             && self.fn_mtp_split == "ep"
+            && self.fn_spec == super::df2spec::DEFAULT_FN_SPEC
+            && self.fn_spec_df2_k == super::df2spec::DEFAULT_AUTO_K
+            && self.fn_draft_pack.is_none()
+            && self.fn_spec_tree == "adaptive"
+            && self.fn_malloc == DEFAULT_FN_MALLOC
             && self.fn_shared_expert == super::shx114::DEFAULT_FN_SHARED_EXPERT
             && self.fn_prompts.is_empty()
             && self.fn_long.is_empty()
@@ -3494,6 +4207,9 @@ impl FnFlags {
             && self.fn_poison.is_none()
             && self.fn_control.is_none()
             && self.fn_ple_drive_keepalive_ms.is_none()
+            && self.fn_ple_fmt.is_none()
+            && !self.fn_ple_resident
+            && self.fn_decode_gap_ms == 0
             && self.fn_ple_prefetch.is_none()
             && self.fn_ple_keep_ms == super::ple121::DEFAULT_FN_PLE_KEEP_MS
             && self.fn_ple_trace.is_none()
@@ -3513,6 +4229,9 @@ impl FnFlags {
             && !self.no_fn_mtp_device_chain
             && !self.fn_mtp_chain_check
             && self.fn_mtp_conf_log.is_none()
+            && self.fn_conf_stop.is_none()
+            && self.fn_conf_stop_theta.is_none()
+            && self.fn_pools_tail.is_none()
             && !self.fn_mtp_chain_selftest
             && !self.fn_mtp_chain_graph
             && !self.fn_mtp_shadow
@@ -3535,6 +4254,7 @@ impl FnFlags {
             && self.fn_tiles == DEFAULT_FN_TILES
             && self.fn_sel128 == DEFAULT_FN_SEL128
             && self.fn_hc_down == DEFAULT_FN_HC_DOWN
+            && self.fn_prefill_hc_down == DEFAULT_FN_PREFILL_HC_DOWN
             && self.fn_k141 == DEFAULT_FN_K141
             && self.fn_route163 == DEFAULT_FN_ROUTE163
             && self.fn_prefill_tiles == DEFAULT_FN_PREFILL_TILES
@@ -3556,6 +4276,7 @@ impl FnFlags {
             && self.fn_hand.is_none()
             && self.fn_hand_skew_us == 0
             && self.fn_pick.is_none()
+            && self.fn_pick_reg.is_none()
             && self.fn_pin.is_none()
             && self.fn_ple_overlap.is_none()
             && self.fn_mem_valve == "off"
@@ -3589,7 +4310,9 @@ impl FnFlags {
             && self.fn_kv_pcache_align == DEFAULT_FN_KV_PCACHE_ALIGN
             && self.fn_prefix_tree.is_none()
             && self.fn_image_cache.is_none()
-            && self.fn_prefix_tree_ram_gib == DEFAULT_FN_PREFIX_TREE_RAM_GIB
+            && self.fn_pf_pipe == DEFAULT_FN_PF_PIPE
+            && self.fn_pf_mtp_async.as_deref() != Some("on")
+            && self.fn_prefix_tree_ram_gib == PrefixTreeRam::Auto
             && self.fn_prefix_tree_end == DEFAULT_FN_PREFIX_TREE_END
             && self.fn_prefix_tree_demote == "on"
             && self.fn_prefix_tree_min_gap == saber_mem::prefix_tree::DEFAULT_MIN_GAP
@@ -3773,6 +4496,42 @@ pub fn rope_table(max_pos: u32) -> Vec<u8> {
     out
 }
 
+/// QW4-WP1c: one PLE row's bytes at the boot geometry (bf16 `row_dim`; Flash-Next 160 -> 320).
+#[must_use]
+pub fn geo_ple_row_bytes() -> u64 {
+    u64::from(super::boot_geom().ple_row_dim) * 2
+}
+
+/// FITQ-I4: `--fn-ple-fmt` -> the PLE source kind (`bf16` default, `int8row` opt-in).
+pub fn ple_source_kind(f: &FnFlags) -> anyhow::Result<PleSourceKind> {
+    match f.fn_ple_fmt.as_deref() {
+        None | Some("bf16") => Ok(PleSourceKind::CkptBf16),
+        Some("int8row") => Ok(PleSourceKind::FitqInt8Row),
+        Some("exl3") => Ok(PleSourceKind::Exl3NgramTrellis),
+        Some(x) => anyhow::bail!("--fn-ple-fmt bf16 | int8row | exl3, not {x:?}"),
+    }
+}
+
+/// FITQ-I4: the row cache's rows for `--ple-cache-mib` at the index's CACHED row (the int8row
+/// source caches its 128 B read rows, so the same MiB holds twice the bf16 rows).
+#[must_use]
+pub fn ple_cache_rows(f: &FnFlags, idx: &PleIndex) -> u32 {
+    let rb = match idx.kind {
+        PleSourceKind::FitqInt8Row
+        | PleSourceKind::FitqPackedRow
+        | PleSourceKind::Exl3NgramTrellis => idx.row_bytes,
+        _ => geo_ple_row_bytes(),
+    };
+    ((f.xtier.ple_cache_mib << 20) / rb) as u32
+}
+
+/// QW4-WP1c: one token's PLE rows' bytes (`heads x row_dim` bf16; Flash-Next 16 x 160 -> 5,120).
+#[must_use]
+pub fn geo_ple_token_bytes() -> u64 {
+    let g = super::boot_geom();
+    u64::from(g.ple_heads) * u64::from(g.ple_row_dim) * 2
+}
+
 /// The entry from `saber engine` on a Flash-Next pack.
 pub fn main(
     pack: &Path,
@@ -3785,7 +4544,7 @@ pub fn main(
     // FN16f: `--fn-mtp` absent -> auto under `--fn-serve`, SPEC 0 in the harness
     // MACFN8: `--fn-experts-fmt auto` (the default) -> the pack's format (macaq | mxfp4)
     let given = f.fn_experts_fmt.clone();
-    let f = &f.resolved().with_experts_fmt_of(pack);
+    let f = &f.resolved().with_experts_fmt_of_tp(pack, tp);
     println!(
         "fnxfmt rank{}: --fn-experts-fmt {given} -> {} (--fn-experts {}, {})",
         f.fn_rank,
@@ -3800,17 +4559,30 @@ pub fn main(
         super::paths::model_file(pack, &ckpt, "config.json"),
     )?)
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // QW4-WP1: the pack's geometry (its manifest `dims`, Flash-Next's without one) must be the
+    // checkpoint's, and every site still pinned to Flash-Next's dims refuses another by name.
+    let geom = super::pack_geom(pack)?;
+    geom.check_against_config(&cfg)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", pack.display()))?;
+    // QW4-WP1c: the process's boot geometry, before anything is sized (rank 1 re-enters here)
+    super::set_boot_geom(&geom)?;
+    super::worker::set_max_seqs_for_tp(tp);
+    super::geom_gate(&geom)?;
+    // QW4-DFP: `--fn-spec dflash2` checks its flags, the drafter pack and the geometry, then
+    // refuses by name until the drafter loop is wired (docs/QW4-DFLASH2.md §4)
+    super::df2spec::boot_check(f, &geom)?;
     ensure!(
-        cfg.num_layers() == LAYERS,
+        cfg.num_layers() == geo_layers(),
         "config: {} layers",
         cfg.num_layers()
     );
     println!(
-        "fnmodel: {} manifest model qwen4_exp -> the Flash-Next path (config: {} layers, hidden {}, {} experts top-{}, \
+        "fnmodel: {} manifest model {} -> the Flash-Next path (config: {} layers, hidden {}, {} experts top-{}, \
          PLE layer {:?}, checkpoint {}); the 27B path is not entered",
         pack.display(),
+        geom.family.model_type(),
         cfg.num_layers(),
-        H,
+        geom.hidden,
         cfg.moe.num_experts,
         cfg.moe.top_k,
         cfg.ple.layer_indices(),
@@ -3818,7 +4590,8 @@ pub fn main(
     );
     // FN17: the pad-law gate's long prompt runs in chunks of MAX_ROWS (the serve plane's cut)
     // FN19: every prompt up to the rope table (past 2,048: 2,048-row chunks)
-    let max_len = ROPE_POS_MAX;
+    // QW4-WP1: the geometry's own maximum (Flash-Next's = ROPE_POS_MAX)
+    let max_len = rope_pos_max(&geom);
     // `--prompt-ids` absent: only a served boot may go without (the harness runs the prompts; a
     // server sizes its pools from `--fn-max-ctx`). The built-in set keeps the longest FN3 prompt's
     // length (295 tokens), the one number the served boot's geometry reads from the prompts.
@@ -3854,33 +4627,48 @@ pub fn main(
     };
     let _drive_keepalive = match keep_ms {
         ms if ms > 0 && f.fn_rank == 0 => {
-            let idx = PleIndex::from_json(
-                &std::fs::read_to_string(pack.join("ple/ple_index.json"))?,
-                PleSourceKind::CkptBf16,
-                PleGate::Default,
-                super::paths::ple_root(pack, &ckpt).as_deref(),
-            )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let p = idx.files.first().context("the PLE index names no file")?;
-            let mut ks = Vec::new();
-            if form121.keep {
-                let recs = super::store::PackRecs::open(pack, &ckpt)?;
-                let (emb, _, _) = recs.extent(0, "model.language_model.embed_tokens.weight")?;
-                let mut all: Vec<std::path::PathBuf> = idx.files.clone();
-                all.push(emb);
-                let (devs, line) = super::keepalive::drive_cover(&all)?;
+            if let Some((fp, _)) = saber_mem::fitq::resolve_fitq_target(pack) {
+                let (k, line) = super::keepalive::start_drive(&fp, ms)?;
                 println!("{line}");
-                for d in devs {
-                    let (k, line) = super::keepalive::start_drive(&d, ms)?;
+                Some(vec![k])
+            } else if let Some(mdir) = saber_mem::exl3::resolve_exl3_target(pack) {
+                let target = if mdir.join("ngram_embedding.safetensors").is_file() {
+                    mdir.join("ngram_embedding.safetensors")
+                } else {
+                    mdir.join("config.json")
+                };
+                let (k, line) = super::keepalive::start_drive(&target, ms)?;
+                println!("{line}");
+                Some(vec![k])
+            } else {
+                let idx = PleIndex::from_json(
+                    &std::fs::read_to_string(pack.join("ple/ple_index.json"))?,
+                    PleSourceKind::CkptBf16,
+                    PleGate::Default,
+                    super::paths::ple_root(pack, &ckpt).as_deref(),
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let p = idx.files.first().context("the PLE index names no file")?;
+                let mut ks = Vec::new();
+                if form121.keep {
+                    let recs = super::store::PackRecs::open(pack, &ckpt)?;
+                    let (emb, _, _) = recs.extent(0, "model.language_model.embed_tokens.weight")?;
+                    let mut all: Vec<std::path::PathBuf> = idx.files.clone();
+                    all.push(emb);
+                    let (devs, line) = super::keepalive::drive_cover(&all)?;
+                    println!("{line}");
+                    for d in devs {
+                        let (k, line) = super::keepalive::start_drive(&d, ms)?;
+                        println!("{line}");
+                        ks.push(k);
+                    }
+                } else {
+                    let (k, line) = super::keepalive::start_drive(p, ms)?;
                     println!("{line}");
                     ks.push(k);
                 }
-            } else {
-                let (k, line) = super::keepalive::start_drive(p, ms)?;
-                println!("{line}");
-                ks.push(k);
+                Some(ks)
             }
-            Some(ks)
         }
         _ => None,
     };
@@ -3905,19 +4693,26 @@ pub fn main(
         tp == 2 || mixer_ar_push(f) != super::dev::MixPush::B1,
         "--fn-mixer-ar-push b1 (FN164) fuses the TP=2 mixer-out all-reduce; a single-rank boot has none"
     );
+    let fitq_tp1 = tp == 1 && saber_mem::fitq::is_fitq_source(pack);
     // the ledger plans (and refuses) on the host, before a HIP call
-    let boot = if tp == 2 {
-        Some(plan_boot(pack, prebuilt, &prompts, f)?)
+    let boot = if tp == 2 || fitq_tp1 {
+        Some(plan_boot_tp(pack, prebuilt, &prompts, f, tp)?)
     } else {
         None
     };
     // the worker form opens its HIP runtime inside each rank's process
-    let hip0 = if tp == 2 && !f.fn_one_process {
+    let hip0 = if (tp == 2 && !f.fn_one_process) || fitq_tp1 {
         None
     } else {
         Some(crate::open_hip(hip_lib)?)
     };
     let r = match (tp, boot) {
+        (1, Some(boot)) if fitq_tp1 => {
+            drop(hip0);
+            return super::worker::engine_worker(
+                hip_lib, boot, pack, &ckpt, &cfg, prebuilt, &prompts, &out, f,
+            );
+        }
         (1, _) => gate_a(
             hip0.as_ref().context("hip")?,
             pack,
@@ -4018,7 +4813,7 @@ fn preflight(
     }
     println!("preflight: PLE ids == FN3 ple_ids {ple_ok}/{n}; embed rows (pack identity records) == FN3 embed {emb_ok}/{n}");
     let decls = Decls::load(prebuilt)?;
-    let rules = FlashNextRules::prod()?;
+    let rules = super::geom_rules()?;
     for (tp, m) in [(1u32, 295u32), (2, 295), (2, 2048)] {
         let dr = plan::dry_run(&decls, &rules, tp, m)?;
         println!(
@@ -4064,12 +4859,12 @@ impl Seq {
             Ok(a)
         };
         let mut st = Vec::new();
-        for l in 0..LAYERS {
+        for l in 0..geo_layers() {
             let mut s = LayerState::default();
             if plan::kind(l) == saber_model::qwen4_exp::LayerKind::Qsa {
                 s.kv = take(nb * dims.nkv * 16 * 512 * 2, &mut bufs)?;
-                s.ring = take(RING * 128 * 2, &mut bufs)?;
-                s.ringp = take(RING * 3 * 8, &mut bufs)?;
+                s.ring = take(crate::flashnext::exec::ring() * 128 * 2, &mut bufs)?;
+                s.ringp = take(crate::flashnext::exec::ring() * 3 * 8, &mut bufs)?;
                 s.comp = take(nb * 4 * 128 * 2, &mut bufs)?;
             } else {
                 s.cst = take(dims.conv * 3 * 2, &mut bufs)?;
@@ -4080,8 +4875,8 @@ impl Seq {
             }
             if l == PLE_LAYER {
                 s.ple_st = [
-                    take(PLE_HIST * W * 2, &mut bufs)?,
-                    take(PLE_HIST * W * 2, &mut bufs)?,
+                    take(crate::flashnext::exec::ple_hist() * geo_w() * 2, &mut bufs)?,
+                    take(crate::flashnext::exec::ple_hist() * geo_w() * 2, &mut bufs)?,
                 ];
             }
             st.push(s);
@@ -4206,18 +5001,29 @@ pub fn long_rows(t: usize) -> Vec<usize> {
     r.into_iter().collect()
 }
 
+/// QW4-WP6b: a capture's route-id row bytes (`top_k` i32: Flash-Next 40, Qwen4 32). The device's
+/// ids are `[m, top_k]`; the old 40-byte slot read top-8 ids plus the route weights after them,
+/// which made every layer past 0 look like chance in WP6a's router-overlap tap.
+pub(super) fn cap_ids_w() -> usize {
+    4 * super::boot_geom().top_k as usize
+}
+/// QW4-WP6b: a capture's router-logit row bytes (`experts` bf16: Flash-Next 1,024, Qwen4 512).
+pub(super) fn cap_rlog_w() -> usize {
+    2 * super::boot_geom().experts as usize
+}
+
 impl Cap {
     pub(super) fn new(t: usize) -> Cap {
-        let l = LAYERS as usize;
+        let l = geo_layers() as usize;
         Cap {
             t,
-            resid: vec![0; l * t * W as usize * 2],
-            att: vec![0; l * t * H as usize * 2],
-            mlp: vec![0; l * t * H as usize * 2],
-            ids: vec![0; l * t * 40],
-            rlog: vec![0; l * t * 1024],
-            ple: vec![0; t * W as usize * 2],
-            fin: vec![0; t * H as usize * 2],
+            resid: vec![0; l * t * geo_w() as usize * 2],
+            att: vec![0; l * t * geo_h() as usize * 2],
+            mlp: vec![0; l * t * geo_h() as usize * 2],
+            ids: vec![0; l * t * cap_ids_w()],
+            rlog: vec![0; l * t * cap_rlog_w()],
+            ple: vec![0; t * geo_w() as usize * 2],
+            fin: vec![0; t * geo_h() as usize * 2],
             logits: Vec::new(),
             keep: None,
             sel: Vec::new(),
@@ -4229,23 +5035,43 @@ impl Cap {
 
     /// FN19: a prompt's capture -- every position up to 2,048 tokens ([`Cap::new`]); past it the
     /// reference's row subset (no mlp_out / router logits) + the sparse rows' selections.
+    /// QW4-WP6b (`--fn-dump-fin`): the final hidden of every position and nothing else.
+    pub(super) fn fin_only(n: usize) -> Cap {
+        Cap {
+            t: n,
+            resid: Vec::new(),
+            att: Vec::new(),
+            mlp: Vec::new(),
+            ids: Vec::new(),
+            rlog: Vec::new(),
+            ple: Vec::new(),
+            fin: vec![0; n * geo_h() as usize * 2],
+            logits: Vec::new(),
+            keep: None,
+            sel: Vec::new(),
+            sel_rows: 0,
+            iq: Vec::new(),
+            comp: Vec::new(),
+        }
+    }
+
     pub(super) fn for_prompt(n: usize) -> Cap {
         if n <= 2048 {
             return Cap::new(n);
         }
         let keep = long_rows(n);
         let t = keep.len();
-        let l = LAYERS as usize;
+        let l = geo_layers() as usize;
         let sel_rows = n.saturating_sub(2051);
         Cap {
             t,
-            resid: vec![0; l * t * W as usize * 2],
-            att: vec![0; l * t * H as usize * 2],
+            resid: vec![0; l * t * geo_w() as usize * 2],
+            att: vec![0; l * t * geo_h() as usize * 2],
             mlp: Vec::new(),
-            ids: vec![0; l * t * 40],
+            ids: vec![0; l * t * cap_ids_w()],
             rlog: Vec::new(),
-            ple: vec![0; t * W as usize * 2],
-            fin: vec![0; t * H as usize * 2],
+            ple: vec![0; t * geo_w() as usize * 2],
+            fin: vec![0; t * geo_h() as usize * 2],
             logits: Vec::new(),
             keep: Some(keep),
             sel: vec![0; 12 * sel_rows * 512 * 4],
@@ -4257,8 +5083,9 @@ impl Cap {
 
     /// FN19: QSA layer `l`'s compressed keys of the whole prompt (`[groups, 128]` bf16).
     pub(super) fn put_comp(&mut self, l: usize, bytes: &[u8]) {
-        if l % 4 == 3 && l / 4 < self.comp.len() {
-            self.comp[l / 4] = bytes.to_vec();
+        let iv = super::boot_geom().full_attention_interval as usize;
+        if l % iv == iv - 1 && l / iv < self.comp.len() {
+            self.comp[l / iv] = bytes.to_vec();
         }
     }
 
@@ -4319,19 +5146,19 @@ impl Cap {
             if b.is_empty() {
                 return Vec::new();
             }
-            (0..LAYERS as usize)
+            (0..geo_layers() as usize)
                 .map(|l| sha256_hex(&b[l * t * w..(l + 1) * t * w]))
                 .collect()
         };
         let lg: Vec<u8> = self.logits.iter().flat_map(|x| x.to_le_bytes()).collect();
-        json!({"resid": per(&self.resid, W as usize * 2), "attn_out": per(&self.att, H as usize * 2),
-               "mlp_out": per(&self.mlp, H as usize * 2), "router_ids": per(&self.ids, 40),
+        json!({"resid": per(&self.resid, geo_w() as usize * 2), "attn_out": per(&self.att, geo_h() as usize * 2),
+               "mlp_out": per(&self.mlp, geo_h() as usize * 2), "router_ids": per(&self.ids, 4 * super::boot_geom().top_k as usize),
                "ple_out": sha256_hex(&self.ple), "final_hidden": sha256_hex(&self.fin), "logits": sha256_hex(&lg)})
     }
     pub(super) fn write(&self, dir: &Path, p: &Prompt, producer: &str) -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)?;
         let t = self.t;
-        let l = LAYERS as usize;
+        let l = geo_layers() as usize;
         let mut kinds = serde_json::Map::new();
         let mut bin = |name: &str,
                        data: &[u8],
@@ -4342,23 +5169,36 @@ impl Cap {
             kinds.insert(name.into(), json!({"file": format!("{name}.bin"), "dtype": "bf16", "shape": shape, "axes": axes}));
             Ok(())
         };
+        if self.resid.is_empty() {
+            // QW4-WP6b: a final-hidden-only capture (`--fn-dump-fin`)
+            bin(
+                "final_hidden",
+                &self.fin,
+                vec![t, geo_h() as usize],
+                vec!["pos", "hidden"],
+            )?;
+            let m = json!({"format": "flashnext-capture/1", "prompt_id": p.id, "token_ids": p.ids,
+                           "generated_ids": [], "kinds": kinds, "producer": producer});
+            std::fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&m)?)?;
+            return Ok(());
+        }
         bin(
             "resid",
             &self.resid,
-            vec![l, t, W as usize],
+            vec![l, t, geo_w() as usize],
             vec!["layer", "pos", "hc_hidden"],
         )?;
         bin(
             "attn_out",
             &self.att,
-            vec![l, t, H as usize],
+            vec![l, t, geo_h() as usize],
             vec!["layer", "pos", "hidden"],
         )?;
         if !self.mlp.is_empty() {
             bin(
                 "mlp_out",
                 &self.mlp,
-                vec![l, t, H as usize],
+                vec![l, t, geo_h() as usize],
                 vec!["layer", "pos", "hidden"],
             )?;
         }
@@ -4366,24 +5206,26 @@ impl Cap {
             bin(
                 "router_logits",
                 &self.rlog,
-                vec![l, t, 512],
+                vec![l, t, super::boot_geom().experts as usize],
                 vec!["layer", "pos", "expert"],
             )?;
         }
         bin(
             "ple_out",
             &self.ple,
-            vec![t, W as usize],
+            vec![t, geo_w() as usize],
             vec!["pos", "hc_hidden"],
         )?;
         bin(
             "final_hidden",
             &self.fin,
-            vec![t, H as usize],
+            vec![t, geo_h() as usize],
             vec!["pos", "hidden"],
         )?;
-        npy(&dir.join("router_ids.npy"), "<i4", &[l, t, 10], &self.ids)?;
-        kinds.insert("router_ids".into(), json!({"file": "router_ids.npy", "dtype": "i32", "shape": [l, t, 10], "axes": ["layer", "pos", "k"]}));
+        // QW4-WP6: the geometry's top-k (Flash-Next 10)
+        let tk = super::boot_geom().top_k as usize;
+        npy(&dir.join("router_ids.npy"), "<i4", &[l, t, tk], &self.ids)?;
+        kinds.insert("router_ids".into(), json!({"file": "router_ids.npy", "dtype": "i32", "shape": [l, t, tk], "axes": ["layer", "pos", "k"]}));
         let lg: Vec<u8> = self.logits.iter().flat_map(|x| x.to_le_bytes()).collect();
         npy(&dir.join("logits_last.npy"), "<f4", &[VOCAB as usize], &lg)?;
         kinds.insert(
@@ -4394,13 +5236,13 @@ impl Cap {
             npy(
                 &dir.join("idx_sel.npy"),
                 "<i4",
-                &[12, self.sel_rows, 512],
+                &[super::boot_geom().qsa_layers() as usize, self.sel_rows, 512],
                 &self.sel,
             )?;
             kinds.insert(
                 "idx_sel".into(),
                 json!({"file": "idx_sel.npy", "dtype": "i32",
-                "shape": [12, self.sel_rows, 512], "axes": ["qsa_layer", "sparse_row", "k"]}),
+                "shape": [super::boot_geom().qsa_layers(), self.sel_rows, 512], "axes": ["qsa_layer", "sparse_row", "k"]}),
             );
             let rows: Vec<u8> = (2051..2051 + self.sel_rows as i32)
                 .flat_map(i32::to_le_bytes)
@@ -4460,10 +5302,15 @@ fn gate_a(
 ) -> anyhow::Result<()> {
     hip.set_device(0)?;
     let decls = Decls::load(prebuilt)?;
-    let rules = FlashNextRules::prod()?;
+    let rules = super::geom_rules()?;
     let lc = LoadCounters::new();
-    let ps = PluginSet::load_named(hip, prebuilt, &PLUGINS, &lc)?;
-    let table = ps.functions(hip)?;
+    let ps = PluginSet::load_named(
+        hip,
+        prebuilt,
+        &super::kern::plugins_fmt(f.experts_fmt())?,
+        &lc,
+    )?;
+    let table = ps.functions_as(hip, super::kern::plugin_aliases(f.experts_fmt()))?;
     let ck = Ckpt::open(ckpt)?;
     let recs = PackRecs::open(pack, ckpt)?;
     let m_max = prompts
@@ -4489,10 +5336,16 @@ fn gate_a(
     em.moe_train = f.fn_moe_train;
     em.macaq_back = f.macaq_back();
     em.macaq_prefill_wc = f.macaq_prefill_wc();
+    em.macaq_prefill_go = f.macaq_prefill_go();
+    em.tqd4_pf_w8 = f.fn_tqd4_prefill != "legacy";
+    em.tqd4_pf_h = f.fn_tqd4_prefill == "tqdh" || f.fn_tqd4_prefill == "tqdi";
+    em.tqd4_pf_i = f.fn_tqd4_prefill == "tqdi";
     em.route_form = route_form(f);
     em.glue_v1 = f.fn_glue_control;
     em.kv8 = f.kv_dtype() == saber_mem::kv_tier::KvDtype::Fp8;
     em.kv8_mtp = em.kv8;
+    em.kv_i8 = f.kv_dtype() == saber_mem::kv_tier::KvDtype::Int8;
+    em.kv_i8_mtp = em.kv_i8;
     ensure!(
         !kv_desc_on(f),
         "--fn-kv-dtype fp8's scale law (FN68b) runs in the worker form at TP=2; pass \
@@ -4557,7 +5410,7 @@ fn gate_a(
         let embed = hip.malloc(e.len() as u64)?;
         hip.memcpy_h2d_blocking(&embed, &e, &dev.stream)?;
         let ids = ph.ids(PleContext::start(cfg.eos_token_id), &p.ids);
-        let mut staged = vec![0u8; ids.len() * 320];
+        let mut staged = vec![0u8; ids.len() * geo_ple_row_bytes() as usize];
         ple.gather(&ids, &mut staged)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let rows = hip.malloc(staged.len() as u64)?;
@@ -4584,7 +5437,7 @@ fn gate_a(
     hip.sync_stream(&dev.stream)?;
     let mut launch_bad = Vec::new();
     let t_all = Instant::now();
-    for l in 0..f.fn_depth.min(LAYERS) {
+    for l in 0..f.fn_depth.min(geo_layers()) {
         let t0 = Instant::now();
         let mut owned = Owned::new();
         let mut lw = model::dense_layer(
@@ -4629,7 +5482,7 @@ fn gate_a(
                     q.m, o.launches
                 ));
             }
-            let rs = em.arena.take(m * W * 2, super::kern::Seed::None)?;
+            let rs = em.arena.take(m * geo_w() * 2, super::kern::Seed::None)?;
             em.materialize(&o.pend, m, rs)?;
             dev.exec(&table, &mut em)?;
             let g = |a: u64, n: u64, base: &DevicePtr| -> anyhow::Result<String> {
@@ -4638,10 +5491,10 @@ fn gate_a(
             let arena = &dev.arena;
             q.hashes.push(json!({
                 "layer": l,
-                "resid": g(rs, m * W * 2, arena)?,
-                "att": g(o.att, m * H * 2, arena)?,
-                "mo": g(o.pend.mo, m * H * 2, &q.carry_mem)?,
-                "ids": g(o.ids, m * 40, arena)?,
+                "resid": g(rs, m * geo_w() * 2, arena)?,
+                "att": g(o.att, m * geo_h() * 2, arena)?,
+                "mo": g(o.pend.mo, m * geo_h() * 2, &q.carry_mem)?,
+                "ids": g(o.ids, m * super::exec::rid_w(), arena)?,
                 "launches": o.launches,
             }));
             q.carry = em.arena.carry;
@@ -4656,7 +5509,7 @@ fn gate_a(
         drop(owned);
     }
     let mut res = serde_json::Map::new();
-    if f.fn_depth >= LAYERS {
+    if f.fn_depth >= geo_layers() {
         let mut owned = Owned::new();
         let fm = model::final_mixer(&Src::Ckpt(&ck), &mut owned, hip, &dev.stream, false)?;
         let head = model::head(&Src::Ckpt(&ck), &mut owned, hip, &dev.stream)?;
@@ -4668,7 +5521,7 @@ fn gate_a(
             };
             let (fh, lg) = emit_post(&mut em, &fm, head, &pend, m, false)?;
             dev.exec(&table, &mut em)?;
-            let fb = d2h_in(&dev, &dev.arena, fh, (m * H * 2) as usize)?;
+            let fb = d2h_in(&dev, &dev.arena, fh, (m * geo_h() * 2) as usize)?;
             let lb = d2h_in(&dev, &dev.arena, lg, (VOCAB * 2) as usize)?;
             let (top, v1, v2) = argmax(&bf16_to_f32(&lb));
             res.insert(
@@ -4895,7 +5748,7 @@ impl XptrHook for Demand<'_, '_, '_> {
         }
         for r in 0..ems.len() {
             let dev = &self.devs[r];
-            let b = d2h_in(dev, &dev.arena, ids[r], (m * 40) as usize)?;
+            let b = d2h_in(dev, &dev.arena, ids[r], (m * super::exec::rid_w()) as usize)?;
             let routed: Vec<u32> = b
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -4978,6 +5831,9 @@ pub(super) fn boot_pool_reader(
     x: &XtierFlags,
     rank: usize,
 ) -> anyhow::Result<Option<saber_hsa::NvmeVram>> {
+    if xt.is_fitq() || xt.is_exl3() {
+        return Ok(None);
+    }
     let (try_pool, must) = x.boot_fill_pool();
     if !try_pool && !x.nvme_p2p() {
         return Ok(None);
@@ -5278,6 +6134,17 @@ pub(super) fn mem_total() -> anyhow::Result<u64> {
     Ok(kb * 1024)
 }
 
+pub(super) fn mem_available() -> Option<u64> {
+    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = m
+        .lines()
+        .find(|l| l.starts_with("MemAvailable:"))
+        .and_then(|l| l.split_whitespace().nth(1))?
+        .parse()
+        .ok()?;
+    Some(kb * 1024)
+}
+
 /// The next request's PLE rows gathered ahead: (request index, row ids, (distinct, cache hits,
 /// NVMe reads, read s), gather ms).
 type Prefetched = (usize, Vec<u64>, (u64, u64, u64, f64), f64);
@@ -5308,7 +6175,9 @@ struct ReqStat {
 /// What the boot plans on the HOST before a card is touched: the kernel declarations, the arena
 /// (sized by emitting the widest chunk), the per-rank byte ledger (which REFUSES an over-commit
 /// here, before any HIP call), the host budget and the tier laws.
+#[derive(Clone)]
 pub struct Boot {
+    pub tp: u32,
     pub decls: Decls,
     pub rules: FlashNextRules,
     pub dr: plan::DryRun,
@@ -5331,6 +6200,10 @@ pub struct Boot {
     pub xg: super::xtp2::XGeom,
     /// FN120e: the glue-fold census and the region it sized (the class `fn.glue120`).
     pub glue: GlueCensus,
+    /// Resolved per-rank prefix tree RAM tier from `plan_boot`:
+    /// `None` = prefix tree off; `Some(0)` = `auto` stood down (insufficient host RAM);
+    /// `Some(h)` = resolved `0.5 GiB` tier `h` (applied identically on all ranks).
+    pub prefix_tree_half_gib: Option<u8>,
 }
 
 /// FN18: the default runtime ledger (`--fn-ledger-exact` / `--no-fn-ledger-exact`). FN18c
@@ -5433,16 +6306,28 @@ pub fn exact_runtime(
     arena: u64,
     glue: super::exec::GlueRegion,
 ) -> anyhow::Result<Vec<saber_mem::flashnext_budget::Class>> {
+    exact_runtime_tp(f, prompts, r, 2, arena, glue)
+}
+
+pub fn exact_runtime_tp(
+    f: &FnFlags,
+    prompts: &[Prompt],
+    r: u32,
+    tp: u32,
+    arena: u64,
+    glue: super::exec::GlueRegion,
+) -> anyhow::Result<Vec<saber_mem::flashnext_budget::Class>> {
     use saber_mem::flashnext_budget::Class;
     let (max_ctx, pool_w) = super::worker::pools_geometry(f, prompts)?;
-    let dm = super::exec::Dims::new(2, r);
-    let kv = f.kv_geom(max_ctx);
+    let dm = super::exec::Dims::new(tp, r);
+    let kv = f.kv_geom_tp(max_ctx, tp);
     let pools = super::worker::Pools::plan_bytes(
         &dm,
         max_ctx,
         f.fn_gdn_state_f32,
-        pool_w,
-        u64::from(3 + pool_w - 1),
+        super::worker::pools_rows(f, pool_w)?,
+        super::worker::pools_rows(f, pool_w)? < pool_w,
+        f.spec_tree_conv_l(pool_w),
         kv.is_some(),
         kv.map_or(0, |g| g.ix_pages()),
         f.kv_dtype(),
@@ -5450,18 +6335,26 @@ pub fn exact_runtime(
         f.pools_layout(),
         f.loop_passes(),
     );
-    let (h, w, rows) = (super::exec::H, super::exec::W, u64::from(f.max_chunk()));
+    let (h, w, rows) = (
+        super::exec::geo_h(),
+        super::exec::geo_w(),
+        u64::from(f.max_chunk()),
+    );
     let mtp = if f.fn_mtp.on() || f.fn_mtp_ref.is_some() {
         rows * w * 2 + u64::from(super::worker::MAX_SEQS + 1) * w * 2 + w * 2
     } else {
         0
     };
     let mb = super::dev::ar_mb(f.max_chunk());
-    let ar = super::dev::ar_ledger_bytes(mb);
+    let ar = if tp == 2 {
+        super::dev::ar_ledger_bytes(mb)
+    } else {
+        0
+    };
     let buffers = (8 << 20)
         + rope_bytes(rope_pos(max_ctx))
         + 2 * rows * h * 2
-        + u64::from(LAYERS) * rows * 40
+        + u64::from(geo_layers()) * rows * 40
         + 256
         + mtp
         + ar;
@@ -5494,12 +6387,12 @@ pub fn exact_runtime(
         mk("fn.arena.prefill", arena),
         mk("fn.buffers", buffers),
         mk("xtier.xptr", geometry::XPTR_BYTES),
-        mk("fn.moe.sync", moe_sync_class(f, r)),
+        mk("fn.moe.sync", moe_sync_class_tp(f, r, tp)),
         mk("fn.glue120", glue_class(f, glue)),
         mk("fn.df120", dataflow_class(f)),
         mk("fn.qsa124", qsa124_class(f)),
         mk("fn.draft.int2", draft_int2_class(f)),
-        mk("fn.pick", super::worker::pick_class_bytes(f.device_pick())),
+        mk("fn.pick", super::worker::pick_class_bytes_tp(f.device_pick(), tp)),
         mk("xtier.hsa.words", hsa_words_class(f)),
         mk("fn.kv.desc", kv_desc_class(f)),
     ]
@@ -5522,7 +6415,7 @@ pub fn buffers_census(
     let mtp_on = f.fn_mtp.on() || f.fn_mtp_ref.is_some();
     let mb = super::dev::ar_mb(rows);
     let ar = super::dev::ar_ledger_bytes(mb);
-    let w = super::exec::W;
+    let w = super::exec::geo_w();
     let small = if mtp_on {
         u64::from(super::worker::MAX_SEQS + 1) * w * 2 + w * 2
     } else {
@@ -5532,9 +6425,9 @@ pub fn buffers_census(
         rows,
         f.xtier.xtier_lend_arena_top_rows,
         mtp_on,
-        super::exec::H,
+        super::exec::geo_h(),
         w,
-        u64::from(LAYERS),
+        u64::from(geo_layers()),
         rope_bytes(rope_pos(max_ctx)),
         ar,
         small,
@@ -5603,10 +6496,15 @@ pub fn kv_desc_on(f: &FnFlags) -> bool {
 /// at TP=2 under `--fn-moe-train fused`, the default since FN30d; one 256 B stub under `legacy`).
 #[must_use]
 pub fn moe_sync_class(f: &FnFlags, r: u32) -> u64 {
+    moe_sync_class_tp(f, r, 2)
+}
+
+#[must_use]
+pub fn moe_sync_class_tp(f: &FnFlags, r: u32, tp: u32) -> u64 {
     if f.fn_moe_train == super::exec::MoeTrain::Fused {
         // FN80b-2: the TP-split form routes 512 local experts (the slot's tile bound doubles)
-        let dm = super::exec::Dims::new(2, r);
-        super::exec::moe_sync_bytes(if f.experts_tp2() {
+        let dm = super::exec::Dims::new(tp, r);
+        super::exec::moe_sync_bytes(if tp == 2 && f.experts_tp2() {
             dm.experts_tp2().eloc
         } else {
             dm.eloc
@@ -5622,7 +6520,7 @@ pub fn moe_sync_class(f: &FnFlags, r: u32) -> u64 {
 #[must_use]
 pub fn draft_int2_class(f: &FnFlags) -> u64 {
     if draft_int2_on(f) {
-        saber_kernels::fn33::pack_bytes(super::exec::VOCAB / 2)
+        saber_kernels::fn33::pack_bytes_at(super::exec::VOCAB / 2, super::exec::geo_h() as usize)
     } else {
         256
     }
@@ -5678,7 +6576,7 @@ pub fn harness_tokens(f: &FnFlags, prompts: &[Prompt]) -> u32 {
         0
     };
     let width = if f.fn_mtp_arg.unwrap_or(f.fn_mtp).on() {
-        super::exec::WMAX
+        crate::flashnext::exec::wmax()
     } else {
         1
     };
@@ -5731,7 +6629,7 @@ pub fn arena_top_need(
     let (t8, head8, t8p) = (f.trunk8(), f.trunk8_head(), f.trunk8_prefill());
     let mut dec = 0u64;
     for b in [1u32, 2, 4, 8] {
-        for w in 1..=super::exec::WMAX {
+        for w in 1..=crate::flashnext::exec::wmax() {
             let d = plan::dry_run_verify_t8(decls, rules, b, w, pctx, t8, head8)?;
             dec = dec.max(d.sizes.scratch);
             for x in mtp_forms(f) {
@@ -5770,18 +6668,31 @@ pub fn arena_top_need(
 /// # Errors
 /// An unknown arm.
 pub fn boot_rules(f: &FnFlags) -> anyhow::Result<FlashNextRules> {
-    let mut rules = FlashNextRules::prod()?;
+    // QW4-WP6: the boot geometry's table (`for_geom`; Flash-Next's = `prod()` exactly)
+    let mut rules = super::geom_rules()?;
     // FN37: the producer-rr law rides the rules every emitter of this boot reads (both forms)
     rules.hc.rr_producer = f.hc_rr_producer();
     // FN85: the prologue-reduce arm rides the rules too (every emitter of the boot, dry runs)
     rules.hc.ar_prologue = ar_prologue(f);
     // FN86b: the launch-fusion families ride the rules too (every emitter of the boot, dry runs)
     rules.hc.fuse86 = fuse86(f)?;
+    // I8-TRUNK-B2/B3: the rotated int8 trunk. B3: families 1 / 5 / 7 stay (the out / o GEMM
+    // reads their bf16 row and rotates it in its prologue; their e4m3 codes go unread); 2 / 4 stand
+    // down (the merged projection's own one-launch rotated cell replaces them)
+    rules.hc.i8r = f.i8r();
+    rules.hc.i8r_b128 = f.i8r() && f.fn_i8r_rot == "had128";
+    rules.hc.i8r_s128 = rules.hc.i8r_b128 && f.fn_i8r_inproj == "stage";
+    if rules.hc.i8r {
+        use saber_kernels::flashnext::fuse86 as f86;
+        rules.hc.fuse86 &= !(f86::F2 | f86::F4);
+    }
     // FN111: the re-tiles ride the rules too
     rules.hc.tiles111 = tiles111(f)?;
     rules.hc.sel128 = sel128(f)?;
     // FN131: the phase-split decode downs ride the rules too
     rules.hc.down131 = down131(f)?;
+    // FN179: the lean prefill dq down rides the rules too
+    rules.hc.down179 = down179(f)?;
     // FN141: the drained-ring twins ride the rules too
     rules.hc.k141 = k141(f)?;
     // FN163: the route twins ride the rules too
@@ -5845,8 +6756,119 @@ pub fn mq3_rows(f: &FnFlags) -> u64 {
 #[must_use]
 pub fn mq3_region_bytes(f: &FnFlags) -> u64 {
     let rows = mq3_rows(f);
-    super::exec::Mq3Region::TSH_BYTES
-        + super::exec::Mq3Region::scratch_bytes(rows, super::exec::Mq3Region::tiles_for(rows))
+    if f.tqd_family() {
+        mq3_tqd4_offset(f) + super::exec::Tqd4Region::bytes(rows)
+    } else {
+        super::exec::Mq3Region::tsh_bytes()
+            + super::exec::Mq3Region::scratch_bytes(rows, super::exec::Mq3Region::tiles_for(rows))
+    }
+}
+
+/// TQD-B: the tqd4 route's part's offset inside the MACaQ region (after the tsh + MACFN3b's scratch).
+#[must_use]
+pub fn mq3_tqd4_offset(f: &FnFlags) -> u64 {
+    let rows = mq3_rows(f);
+    (super::exec::Mq3Region::tsh_bytes()
+        + super::exec::Mq3Region::scratch_bytes(rows, super::exec::Mq3Region::tiles_for(rows)))
+    .div_ceil(256)
+        * 256
+}
+
+/// Option A native FITQ: synthesize the per-rank VRAM weight classes directly from `QwGeom`
+/// without needing an on-disk `plan.json` (zero MTP classes since FitQ releases omit MTP).
+fn fitq_plan_weights(
+    g: &saber_model::qwen4_exp::QwGeom,
+    r: u32,
+    tp: u32,
+) -> Vec<saber_mem::flashnext_budget::Class> {
+    use saber_mem::flashnext_budget::Class;
+    let tp64 = u64::from(tp);
+    let nl = u64::from(g.layers);
+    let qsa = nl / u64::from(g.full_attention_interval);
+    let gdn = nl - qsa;
+    let h = u64::from(g.hidden);
+    let w = u64::from(g.hc_width());
+    let lr = u64::from(g.hc_lowrank);
+    let kd = u64::from(g.gdn_k_heads * g.gdn_k_dim);
+    let vd = u64::from(g.gdn_v_heads * g.gdn_v_dim);
+    let qkv_z_n = (2 * kd + 2 * vd) / tp64;
+    let vd_loc = vd / tp64;
+    let q_loc = (u64::from(g.attn_heads * g.head_dim) * 2) / tp64; // Q + gate
+    let kv_loc = u64::from(g.attn_kv_heads * g.head_dim) / tp64;
+    let o_k = u64::from(g.attn_heads * g.head_dim) / tp64;
+    let v_h = u64::from(g.gdn_v_heads) / tp64;
+    let conv_c = (2 * kd + vd) / tp64;
+    let gdn_rank_b = gdn
+        * (qkv_z_n * h * 2
+            + h * vd_loc * 2
+            + 2 * v_h * h * 2
+            + conv_c * u64::from(g.gdn_conv_kernel) * 2
+            + 2 * v_h * 4);
+    let qsa_qo_b = qsa * (q_loc * h * 2 + h * o_k * 2);
+    let qsa_kv_b = qsa * (2 * kv_loc * h * 2);
+    let embed_b = u64::from(g.vocab / tp) * h * 2;
+    let hc_b = (2 * nl + 1) * (w * 2 + 2 * lr * w * 2) + 2 * nl * (u64::from(g.hc_count) * w * 2);
+    let router_b = nl * ((u64::from(g.experts) + 1) * h * 2);
+    let idx_b = qsa * (640 * h * 2 + 2 * u64::from(g.head_dim) * 2 + 2 * 128 * 2);
+    let ple_b = (w * h + h * h + 3 * w + w * u64::from(g.ple_conv_kernel)) * 2 + 280;
+    let sh_whole = nl * saber_mem::xtier::record_layout(h, u64::from(g.shared_inter)).1;
+    let cls = |name: String, bytes: u64| Class { name, bytes };
+    vec![
+        cls(format!("fn.w.rank{r}.gdn"), gdn_rank_b),
+        cls(format!("fn.w.rank{r}.attn.qo"), qsa_qo_b),
+        cls(format!("fn.w.rank{r}.attn.kv"), qsa_kv_b),
+        cls(format!("fn.w.rank{r}.embed"), embed_b),
+        cls(format!("fn.w.rank{r}.lm_head"), embed_b),
+        cls("fn.w.shared.gdn".into(), gdn * u64::from(g.gdn_v_dim) * 2),
+        cls("fn.w.shared.indexer".into(), idx_b),
+        cls("fn.w.shared.hc".into(), hc_b),
+        cls("fn.w.shared.router".into(), router_b),
+        cls("fn.w.shared.shared_expert".into(), sh_whole),
+        cls("fn.w.shared.ple.dense".into(), ple_b),
+    ]
+}
+
+fn fitq_trunk8_rank_bytes(g: &saber_model::qwen4_exp::QwGeom, head: bool, tp: u32) -> u64 {
+    let tp64 = u64::from(tp);
+    let nl = u64::from(g.layers);
+    let qsa = nl / u64::from(g.full_attention_interval);
+    let gdn = nl - qsa;
+    let h = u64::from(g.hidden);
+    let kd = u64::from(g.gdn_k_heads * g.gdn_k_dim);
+    let vd = u64::from(g.gdn_v_heads * g.gdn_v_dim);
+    let qkv_z_n = (2 * kd + 2 * vd) / tp64;
+    let vd_loc = vd / tp64;
+    let q_loc = (u64::from(g.attn_heads * g.head_dim) * 2) / tp64;
+    let kv_loc = u64::from(g.attn_kv_heads * g.head_dim) / tp64;
+    let o_k = u64::from(g.attn_heads * g.head_dim) / tp64;
+    let gdn_b = gdn * (qkv_z_n * (h + 4) + h * (vd_loc + 4) + (h + vd_loc) * 4);
+    let qsa_b = qsa * ((q_loc + 2 * kv_loc) * (h + 4) + h * (o_k + 4) + (h + o_k) * 4);
+    let head_b = if head {
+        u64::from(g.vocab / tp) * (h + 4) + h * 4
+    } else {
+        0
+    };
+    gdn_b + qsa_b + head_b
+}
+
+fn fitq_trunk8_dropped_bf16(g: &saber_model::qwen4_exp::QwGeom, tp: u32) -> Vec<(String, u64)> {
+    let tp64 = u64::from(tp);
+    let nl = u64::from(g.layers);
+    let qsa = nl / u64::from(g.full_attention_interval);
+    let gdn = nl - qsa;
+    let h = u64::from(g.hidden);
+    let kd = u64::from(g.gdn_k_heads * g.gdn_k_dim);
+    let vd = u64::from(g.gdn_v_heads * g.gdn_v_dim);
+    let qkv_z_n = (2 * kd + 2 * vd) / tp64;
+    let vd_loc = vd / tp64;
+    let q_loc = (u64::from(g.attn_heads * g.head_dim) * 2) / tp64;
+    let kv_loc = u64::from(g.attn_kv_heads * g.head_dim) / tp64;
+    let o_k = u64::from(g.attn_heads * g.head_dim) / tp64;
+    vec![
+        ("gdn".into(), gdn * (qkv_z_n * h * 2 + h * vd_loc * 2)),
+        ("attn.qo".into(), qsa * (q_loc * h * 2 + h * o_k * 2)),
+        ("attn.kv".into(), qsa * (2 * kv_loc * h * 2)),
+    ]
 }
 
 pub fn plan_boot(
@@ -5855,10 +6877,20 @@ pub fn plan_boot(
     prompts: &[Prompt],
     f: &FnFlags,
 ) -> anyhow::Result<Boot> {
-    let b = plan_boot_at(pack, prebuilt, prompts, f, None)?;
+    plan_boot_tp(pack, prebuilt, prompts, f, 2)
+}
+
+pub fn plan_boot_tp(
+    pack: &Path,
+    prebuilt: &Path,
+    prompts: &[Prompt],
+    f: &FnFlags,
+    tp: u32,
+) -> anyhow::Result<Boot> {
+    let b = plan_boot_at_tp(pack, prebuilt, prompts, f, None, tp)?;
     // FN150: an NVFP4 boot prints its ledger (the 676-page slots) and then refuses by name every
     // piece with no NVFP4 body yet -- a half-wired boot cannot start
-    let no = super::xtp2::nvfp4_refusals(f, 2);
+    let no = super::xtp2::nvfp4_refusals(f, tp);
     ensure!(
         no.is_empty(),
         "--fn-experts-fmt nvfp4: the expert cells are wired (FN150) but this boot needs pieces \
@@ -5866,15 +6898,22 @@ pub fn plan_boot(
         no.join("; ")
     );
     // MACFN3b: the MACaQ route runs only where its cells exist
-    let no = super::xtp2::macaq_refusals(f, 2);
+    let no = super::xtp2::macaq_refusals(f, tp);
     ensure!(
         no.is_empty(),
         "--fn-experts-fmt macaq: this boot needs pieces with no MACaQ body: {}",
         no.join("; ")
     );
-    // MACFN5: the MACaQ shared expert rides the MACaQ route only
+    // MACFN5: the MACaQ shared expert rides the MACaQ route only (TQD-B: + the tqd4 route, its own)
     ensure!(
-        !f.macaq_shared() || f.experts_fmt() == saber_mem::xtier::XtierFormat::MacaqI4RowTsh,
+        !f.macaq_shared()
+            || matches!(
+                f.experts_fmt(),
+                saber_mem::xtier::XtierFormat::MacaqI4RowTsh
+                    | saber_mem::xtier::XtierFormat::TqdT4
+                    | saber_mem::xtier::XtierFormat::TqdMix
+                    | saber_mem::xtier::XtierFormat::Exl3
+            ),
         "--fn-macaq-shared int4 needs --fn-experts-fmt macaq (the token int8 row and the MACaQ \
          cells are that route's)"
     );
@@ -5890,22 +6929,30 @@ pub fn plan_boot_at(
     f: &FnFlags,
     xg_at: Option<super::xtp2::XGeom>,
 ) -> anyhow::Result<Boot> {
-    f.kv_tier_check(2)?;
+    plan_boot_at_tp(pack, prebuilt, prompts, f, xg_at, 2)
+}
+
+pub fn plan_boot_at_tp(
+    pack: &Path,
+    prebuilt: &Path,
+    prompts: &[Prompt],
+    f: &FnFlags,
+    xg_at: Option<super::xtp2::XGeom>,
+    tp: u32,
+) -> anyhow::Result<Boot> {
+    f.kv_tier_check(tp)?;
     // FN80b-2: the expert tier's geometry (`--fn-experts`), from the split marker of the header
-    super::xtp2::check(f, 2)?;
-    super::shx114::check(f, 2)?;
+    super::xtp2::check(f, tp)?;
+    super::shx114::check(f, tp)?;
     f.mtp_x()?;
     let xg = match xg_at {
         Some(g) => g,
-        None => super::xtp2::XGeom::of(f, pack)?,
+        None => super::xtp2::XGeom::of_tp(f, pack, tp)?,
     };
     let decls = Decls::load(prebuilt)?;
     let rules = boot_rules(f)?;
     let pctx = pools_ctx(f, prompts);
-    ensure!(
-        pctx <= ROPE_POS_MAX,
-        "the pools' context {pctx} past the checkpoint's {ROPE_POS_MAX} positions"
-    );
+    check_pools_ctx(pctx)?;
     // FN42b: the arena at a chunk cap -- the boot's widest (FN38), and under the borrow also the
     // narrow rung's (every pass of <= MAX_ROWS rows: decode, the drafter, a narrow chunk)
     let size = |cap: u32| -> anyhow::Result<plan::DryRun> {
@@ -5928,7 +6975,7 @@ pub fn plan_boot_at(
         // FN61f: under `w8` / `w8-head` the prefill chunk runs on the W8 records -> size the
         // arena from THAT train (its activation quants), not the bf16 one
         let (t8, head8) = (f.trunk8_prefill(), f.trunk8_head());
-        let mut dr = plan::dry_run_cap_x(&decls, &rules, 2, m_max, f.fn_dump, t8, head8, xg.tp2)?;
+        let mut dr = plan::dry_run_cap_x(&decls, &rules, tp, m_max, f.fn_dump, t8, head8, xg.tp2)?;
         if f.fn_qsa == saber_kernels::fn19::QsaMode::Sparse
             && pctx > saber_kernels::fn19::DENSE_MAX_POS + 1
         {
@@ -5938,7 +6985,7 @@ pub fn plan_boot_at(
             let s = plan::dry_run_prefill_at_x(
                 &decls,
                 &rules,
-                2,
+                tp,
                 wide,
                 pctx - wide,
                 t8,
@@ -5997,7 +7044,7 @@ pub fn plan_boot_at(
             region: super::exec::GlueRegion { zero: 0, ones: 0 },
         }
     } else {
-        let mut c = glue_census(&decls, &rules, f, prompts, xg.tp2)?;
+        let mut c = glue_census_tp(&decls, &rules, f, prompts, xg.tp2, tp)?;
         // FN120e: the gate control -- a forced zero part (the census still runs and is printed)
         if let Some(z) = f.fn_glue_region_mib {
             c.region.zero = z << 20;
@@ -6015,28 +7062,56 @@ pub fn plan_boot_at(
         "--fn-arena-borrow on runs in the worker form without the poison arms (they write the \
          whole arena, the lent tail included)"
     );
-    let pj = std::fs::read_to_string(pack.join("plan.json"))?;
+    let is_fitq = saber_mem::fitq::is_fitq_source(pack) || saber_mem::exl3::is_exl3_source(pack);
+    let pj = if is_fitq {
+        String::new()
+    } else {
+        std::fs::read_to_string(pack.join("plan.json"))?
+    };
+    let boot_g = super::pack_geom(pack)?;
+    // TP=1 native FITQ packs every routed expert into a compact {t4,t6} VRAM slab (~18.05 GiB vs
+    // ~30.8 GiB worst-case padded). Bill the compact effective stride so the ledger plans a
+    // complete VRAM-resident tier (0 RAM L2 slots) and leaves ~7+ GiB for KV + D-Flash 2.
+    let plan_stride = if tp == 1 && saber_mem::fitq::is_fitq_source(pack) {
+        if let Some((fp, _)) = saber_mem::fitq::resolve_fitq_target(pack) {
+            let fq = saber_mem::fitq::FitqFile::open(&fp)?;
+            let (_, compact_bytes) = fq.compact_tqdmix_plan_tp(
+                boot_g.layers,
+                boot_g.experts,
+                boot_g.hidden,
+                boot_g.moe_inter,
+                1,
+            )?;
+            compact_bytes.div_ceil(xg.records.max(1))
+        } else {
+            xg.stride
+        }
+    } else {
+        xg.stride
+    };
     // FN19: the ledger's KV class is the pools' (8 slots x the pools' context) whenever that is
     // more than the budget's default 131,072 tokens: a longer context is paid in expert slots
+    // QW4-WP1: the runtime classes at the pack's geometry (Flash-Next's = the old consts)
     let rt = RuntimeParams {
         prefill_arena: dr.sizes.total(),
         kv_tokens: RuntimeParams::default()
             .kv_tokens
             .max(u64::from(super::worker::MAX_SEQS) * u64::from(pctx)),
+        geom: ledger_geom(&boot_g)?,
         ..RuntimeParams::default()
     };
     let exact = f.ledger_exact();
     let mut budgets = Vec::new();
     // FN99: the embedding half's bytes a rank moved to pinned RAM (`--fn-embed-placement ram`)
     let mut embed_ram = 0u64;
-    for r in 0..2u32 {
+    for r in 0..tp {
         let mut classes = if exact {
-            exact_runtime(f, prompts, r, dr.sizes.total(), glue.region)?
+            exact_runtime_tp(f, prompts, r, tp, dr.sizes.total(), glue.region)?
         } else {
             let mut c = rt.classes();
             c.push(saber_mem::flashnext_budget::Class {
                 name: "fn.moe.sync".to_string(),
-                bytes: moe_sync_class(f, r),
+                bytes: moe_sync_class_tp(f, r, tp),
             });
             c.push(saber_mem::flashnext_budget::Class {
                 name: "fn.glue120".to_string(),
@@ -6056,7 +7131,7 @@ pub fn plan_boot_at(
             });
             c.push(saber_mem::flashnext_budget::Class {
                 name: "fn.pick".to_string(),
-                bytes: super::worker::pick_class_bytes(f.device_pick()),
+                bytes: super::worker::pick_class_bytes_tp(f.device_pick(), tp),
             });
             c.push(saber_mem::flashnext_budget::Class {
                 name: "xtier.hsa.words".to_string(),
@@ -6106,9 +7181,13 @@ pub fn plan_boot_at(
                 bytes: w + a,
             });
         }
-        let mut weights = weights_from_plan(&pj, r)
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .0;
+        let mut weights = if is_fitq {
+            fitq_plan_weights(&boot_g, r, tp)
+        } else {
+            weights_from_plan(&pj, r)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .0
+        };
         // FN99: `--fn-embed-placement ram` -- the embedding half leaves the VRAM ledger (its bytes
         // become expert slots) and is billed in the host's pinned law (`fnhost`, below)
         if f.embed_in_ram() {
@@ -6134,7 +7213,7 @@ pub fn plan_boot_at(
         }
         // FN50: the fp8 arm's `mtp.experts` class is the additional file's bytes (the bf16
         // records are not uploaded)
-        if f.mtp_experts() == "fp8" {
+        if !is_fitq && f.mtp_experts() == "fp8" {
             let key = format!("fn.w.rank{r}.mtp.experts");
             let c = weights
                 .iter_mut()
@@ -6151,7 +7230,7 @@ pub fn plan_boot_at(
         // FN110: the slab4 arm's `mtp.experts` class is the MXFP4 file's bytes (the MTP layer's
         // grouped tables are EP's 257 entries; FN134: under `--fn-experts tp2` too -- the MTP
         // layer runs at `Dims::mtp_form`, the EP split + whole shape, whatever the target's form)
-        if f.mtp_experts() == "slab4" {
+        if !is_fitq && f.mtp_experts() == "slab4" {
             let key = format!("fn.w.rank{r}.mtp.experts");
             let c = weights
                 .iter_mut()
@@ -6191,7 +7270,11 @@ pub fn plan_boot_at(
                 "--fn-trunk {} runs in the worker form (the -trunk8 pack's rank halves)",
                 f.fn_trunk
             );
-            let b8 = super::trunk8::rank_bytes(pack, r, f.trunk8_head())?;
+            let b8 = if is_fitq {
+                fitq_trunk8_rank_bytes(&boot_g, f.trunk8_head(), tp)
+            } else {
+                super::trunk8::rank_bytes(pack, r, f.trunk8_head())?
+            };
             println!(
                 "fnbudget rank{r}: trunk8 (FN61c, --fn-trunk {}) {:.3} GiB added",
                 f.fn_trunk,
@@ -6203,8 +7286,13 @@ pub fn plan_boot_at(
             });
             // FN61e: the dropped bf16 records leave their plan classes (gdn / attn.qo / attn.kv)
             if f.trunk8_prefill() {
+                let dropped: Vec<(String, u64)> = if is_fitq {
+                    fitq_trunk8_dropped_bf16(&boot_g, tp)
+                } else {
+                    super::trunk8::dropped_bf16(pack, r)?
+                };
                 let mut tot = 0u64;
-                for (class, b) in super::trunk8::dropped_bf16(pack, r)? {
+                for (class, b) in dropped {
                     let key = format!("fn.w.rank{r}.{class}");
                     let c = weights
                         .iter_mut()
@@ -6251,7 +7339,14 @@ pub fn plan_boot_at(
             }
             // FN61g: `w8-head` never uploads the bf16 head (its class leaves the ledger)
             if f.trunk8_head() {
-                let (class, b) = super::trunk8::head_bf16(pack, r)?;
+                let (class, b) = if is_fitq {
+                    (
+                        "lm_head".to_string(),
+                        u64::from(boot_g.vocab / tp) * u64::from(boot_g.hidden) * 2,
+                    )
+                } else {
+                    super::trunk8::head_bf16(pack, r)?
+                };
                 let key = format!("fn.w.rank{r}.{class}");
                 let c = weights
                     .iter_mut()
@@ -6319,7 +7414,13 @@ pub fn plan_boot_at(
             });
         }
         // MACFN3b: the MACaQ route's boot region (the tsh side record + the token producer's rows)
-        if xg.fmt == saber_mem::xtier::XtierFormat::MacaqI4RowTsh {
+        if matches!(
+            xg.fmt,
+            saber_mem::xtier::XtierFormat::MacaqI4RowTsh
+                | saber_mem::xtier::XtierFormat::TqdT4
+                | saber_mem::xtier::XtierFormat::TqdMix
+                | saber_mem::xtier::XtierFormat::Exl3
+        ) {
             let b = mq3_region_bytes(f);
             println!(
                 "fnbudget rank{r}: fn.macaq.mq3 {:.3} MiB billed (MACFN3b: the layer-shared t of 48 \
@@ -6344,7 +7445,7 @@ pub fn plan_boot_at(
                 .iter_mut()
                 .find(|c| c.name == "fn.w.shared.shared_expert")
                 .context("fn.w.shared.shared_expert: not in the plan's ledger")?;
-            let half = u64::from(LAYERS) * super::xsplit::half_layout().1;
+            let half = u64::from(geo_layers()) * super::xsplit::half_layout().1;
             println!(
                 "fnbudget rank{r}: shared_expert (FN80b-2, the split's half on both ranks) {:.3} GiB (whole {:.3}); xtier.xptr {} B",
                 half as f64 / (1u64 << 30) as f64,
@@ -6379,7 +7480,7 @@ pub fn plan_boot_at(
             (f.fn_budget_mib << 20) + graph_grow,
             weights,
             classes,
-            xg.stride,
+            plan_stride,
             xg.records,
         );
         match b {
@@ -6400,6 +7501,12 @@ pub fn plan_boot_at(
         }
     }
     let mut host = HostBudget::this_box(mem_total()?);
+    if !cfg!(test) {
+        if let Some(avail) = mem_available() {
+            host = host.with_mem_available(avail);
+        }
+    }
+    host.ranks = u64::from(tp);
     // FN51: the Flash-Next plane pins no park staging (the 27B's 4 GiB `serve.pinned`): its own
     // pinned bytes outside the classes are the warm/verify stage (64 slots), the xptr mirrors and
     // the tier's table mirror -- declared at FN_PLANE_PINNED
@@ -6419,26 +7526,39 @@ pub fn plan_boot_at(
         } else {
             crate::ledger_law::box_p2pmem_mib()
         },
-        xg.stride,
+        plan_stride,
     )?;
     for b in &mut budgets {
         // FN43: the staging ring comes out of the ledger's slots (line `xtier.stage_ring`) and
         // is LENT back to the tier while no staged pass runs: the L2 covers every record outside
         // the STATIC slots (a lent slot is inclusive: its record keeps its RAM shadow)
-        let ring = f.xtier.stage_ring_slots(f.stage_ring_ok(), f.max_chunk());
+        // QW4-WP6b: a COMPLETE tier (every record in a static VRAM slot before the ring) has no
+        // RAM record to stage: the default ring stands down (it would take its slots out of the
+        // records and leave the L2 empty -- `RAM L2 exhausted (0 slots)`); `--xtier-stage` still
+        // asks for it by name
+        let complete = b.complement() == 0;
+        let dok = f.stage_ring_ok() && !complete;
+        if complete && f.stage_ring_ok() && f.xtier.stage_on(true) && !f.xtier.xtier_stage {
+            println!(
+                "fnring: STANDS DOWN (QW4-WP6b: a complete tier, {} of {} records in static VRAM \
+                 slots: nothing to stage)",
+                b.slots, b.records
+            );
+        }
+        let ring = f.xtier.stage_ring_slots(dok, f.max_chunk());
         if ring > 0 {
             *b = b
                 .clone()
                 .with_stage_ring(u64::from(ring))
                 .map_err(|e| anyhow::anyhow!("--xtier-stage: {e}"))?;
         }
-        let l2 = host.default_l2_slots(b.complement().saturating_sub(pool_excl), xg.stride);
+        let l2 = host.default_l2_slots(b.complement().saturating_sub(pool_excl), plan_stride);
         laws.push(
             f.xtier
                 .resolve(
                     (b.slots + b.stage_slots) as u32,
                     l2 as u32,
-                    f.stage_ring_ok(),
+                    dok,
                     f.max_chunk(),
                 )
                 .map_err(anyhow::Error::msg)?,
@@ -6446,29 +7566,77 @@ pub fn plan_boot_at(
     }
     // FN45b4: the tier's pinned KV slab counts in the host law; a boot past the pinnable bytes
     // is refused (the expert RAM cache is not shrunk for it) unless `--fn-kv-ram-overcommit`
-    if let Some(g) = f.kv_geom(pctx) {
+    let mut prefix_tree_half_gib: Option<u8> = None;
+    if let Some(g) = f.kv_geom_tp(pctx, tp) {
         // FN45c3: + the prompt cache's pinned staging buffer (declared, refused past it at open)
-        let pc = if f.pcache_gib().is_some() {
+        let pc_stage = if f.pcache_gib().is_some() {
             super::worker::pcache_staging_bound(pctx, f.max_chunk())
         } else {
             0
         };
-        // FN113: + the tree's pinned RAM tier (refused past the pin law like the slab)
-        let pc = pc + f.prefix_tree_ram_bytes();
-        host = host.with_kv_ram(g.ram_alloc_all() + pc);
+        host = host.with_kv_ram(g.ram_alloc_all() + pc_stage);
         let mut l2: Vec<u64> = laws.iter().map(|l| u64::from(l.tier.ram_slots)).collect();
+        // FN113: account for the prefix tree's pinned RAM tier separately from `kv.ram`.
+        // Under `auto`, choose the largest allowed tier (up to 4.5 GiB/rank) that fits host RAM.
+        if f.prefix_tree() {
+            match f.fn_prefix_tree_ram_gib {
+                PrefixTreeRam::HalfGib(h) => {
+                    host = host.with_prefix_tree(PrefixTreeRam::bytes_of_half_gib(h));
+                    prefix_tree_half_gib = Some(h);
+                }
+                PrefixTreeRam::Auto => {
+                    let base = host.pinned(&l2, plan_stride);
+                    let cap = host.effective_pinnable();
+                    let avail_per_rank = cap.saturating_sub(base) / l2.len().max(1) as u64;
+                    if let Some(h) = PrefixTreeRam::best_auto_tier(avail_per_rank) {
+                        let b = PrefixTreeRam::bytes_of_half_gib(h);
+                        host = host.with_prefix_tree(b);
+                        prefix_tree_half_gib = Some(h);
+                        println!(
+                            "fnptree113: auto-sized RAM tier to {} GiB/rank ({:.2} GiB total for \
+                             tp={tp}; {:.2} GiB/rank host headroom)",
+                            PrefixTreeRam::label_half_gib(h),
+                            (b * u64::from(tp)) as f64 / (1u64 << 30) as f64,
+                            avail_per_rank as f64 / (1u64 << 30) as f64
+                        );
+                    } else if f.fn_kv_ram_overcommit {
+                        let h = DEFAULT_FN_PREFIX_TREE_FALLBACK_HALF_GIB;
+                        host = host.with_prefix_tree(PrefixTreeRam::bytes_of_half_gib(h));
+                        prefix_tree_half_gib = Some(h);
+                    } else if base <= cap {
+                        // Fixed classes fit, but < 0.5 GiB/rank remains for the RAM prefix tree.
+                        if f.fn_prefix_tree.as_deref() == Some("on") {
+                            bail!(
+                                "--fn-prefix-tree on: only {:.2} GiB/rank of pinnable host RAM \
+                                 remains for the prefix tree (minimum is 0.5 GiB/rank); pass \
+                                 --fn-prefix-tree off or reduce --fn-max-ctx",
+                                avail_per_rank as f64 / (1u64 << 30) as f64
+                            );
+                        }
+                        println!(
+                            "fnptree113: STANDS DOWN -- only {:.2} GiB/rank of pinnable host RAM \
+                             remains (minimum is 0.5 GiB/rank); prefix tree disabled for this boot",
+                            avail_per_rank as f64 / (1u64 << 30) as f64
+                        );
+                        prefix_tree_half_gib = Some(0);
+                    }
+                    // else: `base > cap` -> leave prefix_tree_per_rank = 0 so the lazy-vision cap
+                    // or standard KV-slab refusal handles the over-budget base below.
+                }
+            }
+        }
         // FN55c: CAP THE LEND first -- with the arena's patches at their default, a lazy region
         // that does not pin is planned smaller (the largest arena whose region keeps every
         // record in VRAM or RAM); only when none does is the L2 capped (below)
         if f.vision_mode(pack) == VisionMode::Lazy
             && f.fn_vision_max_patches.is_none()
             && f.xtier.xtier_ram_slots.is_none()
-            && host.check(&l2, xg.stride).is_err()
+            && host.check(&l2, plan_stride).is_err()
         {
             for p in [12_288u32, 8_192, 4_096] {
                 let mut g = f.clone();
                 g.fn_vision_max_patches = Some(p);
-                let b = plan_boot_at(pack, prebuilt, prompts, &g, xg_at)?;
+                let b = plan_boot_at_tp(pack, prebuilt, prompts, &g, xg_at, tp)?;
                 if !b.l2_capped {
                     println!(
                         "fnhost: FN55c lazy vision at {pctx} tokens: the region at {} patches \
@@ -6498,14 +7666,14 @@ pub fn plan_boot_at(
             .collect();
         if f.vision_mode(pack) == VisionMode::Lazy
             && f.xtier.xtier_ram_slots.is_none()
-            && host.check(&l2, xg.stride).is_err()
-            && host.check(&without, xg.stride).is_ok()
+            && host.check(&l2, plan_stride).is_err()
+            && host.check(&without, plan_stride).is_ok()
         {
             // the boot's pins with no L2 slot (the spares counted), then what is left a rank
             let zeros = vec![0u64; l2.len()];
-            let base = host.pinned(&zeros, xg.stride);
-            let per = host.pinnable().saturating_sub(base) / l2.len().max(1) as u64;
-            let cap = per / xg.stride;
+            let base = host.pinned(&zeros, plan_stride);
+            let per = host.effective_pinnable().saturating_sub(base) / l2.len().max(1) as u64;
+            let cap = per / plan_stride;
             l2_capped = true;
             for (i, l) in laws.iter_mut().enumerate() {
                 let want = u64::from(l.tier.ram_slots);
@@ -6522,12 +7690,12 @@ pub fn plan_boot_at(
                 l2[i] = got;
             }
         }
-        if let Err(e) = host.check(&l2, xg.stride) {
+        if let Err(e) = host.check(&l2, plan_stride) {
             let ceil = host.kv_ceiling(
                 &l2,
-                xg.stride,
+                plan_stride,
                 g.token_bytes_all(),
-                super::kvwire::page_bytes(f.kv_dtype()),
+                super::kvwire::page_bytes_nkv(f.kv_dtype(), g.nkv),
                 2048,
             );
             if f.fn_kv_ram_overcommit {
@@ -6536,14 +7704,31 @@ pub fn plan_boot_at(
                 // LR-K: the arm's own refusal, the largest slab that pins named (beside the same
                 // L2; a bigger slab's paged index also moves expert slots into the L2, so the
                 // named value is an upper bound -- step down by a few k if it is refused too)
-                let base = host.clone().with_kv_ram(pc).pinned(&l2, xg.stride);
-                let left = host.pinnable().saturating_sub(base) / l2.len().max(1) as u64;
+                let base = host.clone().with_kv_ram(pc_stage).pinned(&l2, plan_stride);
+                let left = host.effective_pinnable().saturating_sub(base) / l2.len().max(1) as u64;
                 let max = g.admit_slab_tokens_in(left);
                 bail!(
                     "--fn-kv-admit-slab-tokens {t}: {e}; the largest admission slab this host pins \
                      beside the expert RAM cache and the prefix tree is ~{max} tokens a rank (the \
                      default is {})",
                     super::kvwire::admit_slab_tokens(pctx)
+                );
+            } else if matches!(f.fn_prefix_tree_ram_gib, PrefixTreeRam::HalfGib(_))
+                && host.clone().with_prefix_tree(0).check(&l2, plan_stride).is_ok()
+            {
+                let without_pt = host.clone().with_prefix_tree(0).pinned(&l2, plan_stride);
+                let avail_per_rank =
+                    host.effective_pinnable().saturating_sub(without_pt) / l2.len().max(1) as u64;
+                let hint = match PrefixTreeRam::largest_fitting_tier(avail_per_rank) {
+                    Some(max_h) => format!(
+                        "the largest safe value on this host is {} GiB/rank (or use `auto`)",
+                        PrefixTreeRam::label_half_gib(max_h)
+                    ),
+                    None => "less than 0.5 GiB/rank remains; pass --fn-prefix-tree off or reduce --fn-max-ctx".to_string(),
+                };
+                bail!(
+                    "--fn-prefix-tree-ram-gib {}: {e}; {hint}",
+                    f.fn_prefix_tree_ram_gib
                 );
             } else {
                 bail!(
@@ -6582,7 +7767,7 @@ pub fn plan_boot_at(
         }
         let l2: Vec<u64> = laws.iter().map(|l| u64::from(l.tier.ram_slots)).collect();
         if why.is_none() {
-            if let Err(e) = host.check(&l2, xg.stride) {
+            if let Err(e) = host.check(&l2, plan_stride) {
                 if f.fn_kv_ram_overcommit {
                     println!("fnembed99: KV RAM OVERCOMMIT (gate arm): {e}");
                 } else {
@@ -6604,7 +7789,7 @@ pub fn plan_boot_at(
             );
             let mut g = f.clone();
             g.fn_embed_placement = Some("vram".to_string());
-            return plan_boot_at(pack, prebuilt, prompts, &g, xg_at);
+            return plan_boot_at_tp(pack, prebuilt, prompts, &g, xg_at, tp);
         }
         println!(
             "fnembed99: placement ram ({}) -- {:.3} GiB a rank pinned ({} B), {} static slots a \
@@ -6618,7 +7803,7 @@ pub fn plan_boot_at(
             embed_ram,
             budgets.first().map_or(0, |b| b.slots),
             laws.first().map_or(0, |l| l.tier.ram_slots),
-            host.pinned(&l2, xg.stride) as f64 / (1u64 << 30) as f64,
+            host.pinned(&l2, plan_stride) as f64 / (1u64 << 30) as f64,
             host.pinnable() as f64 / (1u64 << 30) as f64
         );
     }
@@ -6642,6 +7827,7 @@ pub fn plan_boot_at(
         );
     }
     Ok(Boot {
+        tp,
         decls,
         rules,
         dr,
@@ -6654,6 +7840,7 @@ pub fn plan_boot_at(
         pool_excl,
         xg,
         glue,
+        prefix_tree_half_gib,
     })
 }
 
@@ -6675,6 +7862,7 @@ fn engine_tp2(
 ) -> anyhow::Result<()> {
     let t_boot = Instant::now();
     let Boot {
+        tp: _,
         decls,
         rules,
         dr,
@@ -6687,6 +7875,7 @@ fn engine_tp2(
         pool_excl: _,
         xg: _,
         glue: _,
+        prefix_tree_half_gib: _,
     } = boot;
     for (r, h) in hips.iter().enumerate() {
         h.set_device(r as i32)?;
@@ -6696,7 +7885,16 @@ fn engine_tp2(
     hips[0].enable_peer_access(1)?;
     hips[1].enable_peer_access(0)?;
     let prof_path = f.profile_path(pack);
+    // QW4-WP6b: a COMPLETE tier (every record in a static VRAM slot) has nothing to warm: the
+    // IMPLICIT pack profile stands down when the pack has none (a named flag still refuses)
+    let prof_implicit = f.xtier.xtier_profile.is_none() && f.fn_profile.is_none();
     let prof = if f.xtier.no_xtier_profile {
+        None
+    } else if prof_implicit && !prof_path.is_file() && budgets.iter().all(|b| b.complement() == 0) {
+        println!(
+            "fnprofile ranks: STANDS DOWN (QW4-WP6b: no {} in the pack and a complete tier: no warm start)",
+            prof_path.display()
+        );
         None
     } else {
         Some(
@@ -6711,10 +7909,29 @@ fn engine_tp2(
     };
     // ---- weights (pack records, sha256-checked), per rank
     let recs = PackRecs::open(pack, ckpt)?;
+    // FITQ-I4 (`--fn-ple-fmt int8row`): the FITQ int8row embedding with the int8row PLE table
+    if ple_source_kind(f)? == PleSourceKind::FitqInt8Row {
+        let n = recs.embed_int8row_to_ram(&pack.join("ple/ple_index.json"))?;
+        println!("fitqi4: int8row embedding in host RAM -- {n} B");
+    }
     let lc = LoadCounters::new();
-    let ps0 = PluginSet::load_named(hips[0], prebuilt, &PLUGINS, &lc)?;
-    let ps1 = PluginSet::load_named(hips[1], prebuilt, &PLUGINS, &lc)?;
-    let tables = [ps0.functions(hips[0])?, ps1.functions(hips[1])?];
+    let ps0 = PluginSet::load_named(
+        hips[0],
+        prebuilt,
+        &super::kern::plugins_fmt(f.experts_fmt())?,
+        &lc,
+    )?;
+    let ps1 = PluginSet::load_named(
+        hips[1],
+        prebuilt,
+        &super::kern::plugins_fmt(f.experts_fmt())?,
+        &lc,
+    )?;
+    let al = super::kern::plugin_aliases(f.experts_fmt());
+    let tables = [
+        ps0.functions_as(hips[0], al)?,
+        ps1.functions_as(hips[1], al)?,
+    ];
     // FN51: the table covers the pools' context (the worker form's law)
     let cs = rope_table(rope_pos(pools_ctx(f, prompts)));
     let mut devs: Vec<RankDev<'_>> = (0..2)
@@ -6742,6 +7959,11 @@ fn engine_tp2(
         mix: mixer_ar_push(f),
         calls_mix: 0,
         mix_stood_down: 0,
+        sdma_seq: 0,
+        sdma_slot_active: [(0, 0, false); 2],
+        sdma_dirty: false,
+        calls_sdma: 0,
+        sp_unshard_seq: 0,
     };
     let t_w = Instant::now();
     let mut owned = [Owned::new(), Owned::new()];
@@ -6751,7 +7973,7 @@ fn engine_tp2(
     let mut shared: Vec<[u64; 6]> = Vec::new();
     for r in 0..2 {
         let src = Src::Pack(&recs, r as u32);
-        for l in 0..LAYERS {
+        for l in 0..geo_layers() {
             lws[r].push(model::dense_layer(
                 &src,
                 &mut owned[r],
@@ -6765,7 +7987,7 @@ fn engine_tp2(
         fms[r] = model::final_mixer(&src, &mut owned[r], hips[r], &devs[r].stream, false)?;
         heads[r] = model::head(&src, &mut owned[r], hips[r], &devs[r].stream)?;
         if r == 0 {
-            for l in 0..LAYERS {
+            for l in 0..geo_layers() {
                 shared.push(model::shared_expert(
                     &recs,
                     &mut owned[0],
@@ -6836,8 +8058,8 @@ fn engine_tp2(
         let mut tier = ExpertTier::new(&h, tp.clone(), prof.as_ref(), vb, rb)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         tier.set_fast_plan(f.xtier.plan_fast());
-        let xptr = hips[r].malloc(u64::from(LAYERS) * 2 * XBYTES)?;
-        let xhost = hips[r].host_malloc(u64::from(LAYERS) * 2 * XBYTES)?;
+        let xptr = hips[r].malloc(u64::from(geo_layers()) * 2 * XBYTES)?;
+        let xhost = hips[r].host_malloc(u64::from(geo_layers()) * 2 * XBYTES)?;
         let alias = fn30b_alias(
             f.fn_diag_alias_ram,
             &q,
@@ -6910,18 +8132,25 @@ fn engine_tp2(
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let idx = PleIndex::from_json(
         &std::fs::read_to_string(pack.join("ple/ple_index.json"))?,
-        PleSourceKind::CkptBf16,
+        ple_source_kind(f)?,
         PleGate::Default,
         super::paths::ple_root(pack, ckpt).as_deref(),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut ple = PleTier::new(
-        idx,
-        OpenMode::Direct,
-        f.xtier.ple_qd_prefill,
-        ((f.xtier.ple_cache_mib << 20) / 320) as u32,
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let cache_rows = if f.fn_ple_resident {
+        0
+    } else {
+        ple_cache_rows(f, &idx)
+    };
+    let mut ple = PleTier::new(idx, OpenMode::Direct, f.xtier.ple_qd_prefill, cache_rows)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if f.fn_ple_resident {
+        let (b, t) = ple.make_resident().map_err(|e| anyhow::anyhow!("{e}"))?;
+        println!(
+            "fnpleres: PLE table resident {:.2} GB in {t:.1} s",
+            b as f64 / 1e9
+        );
+    }
     println!("{}", ple.boot_line());
     // ---- per-rank buffers: sequence state, embed rows, PLE rows (double-buffered), route-id log
     let max_ctx = prompts
@@ -6940,16 +8169,16 @@ fn engine_tp2(
         })
         .collect::<anyhow::Result<_>>()?;
     let emb: Vec<DevicePtr> = (0..2)
-        .map(|r| hips[r].malloc(u64::from(max_ctx) * H * 2))
+        .map(|r| hips[r].malloc(u64::from(max_ctx) * geo_h() * 2))
         .collect::<Result<_, _>>()?;
     let rowsd: Vec<DevicePtr> = (0..2)
-        .map(|r| hips[r].malloc(u64::from(max_ctx) * H * 2))
+        .map(|r| hips[r].malloc(u64::from(max_ctx) * geo_h() * 2))
         .collect::<Result<_, _>>()?;
     let mut staged = [
-        hips[0].host_malloc(u64::from(max_ctx) * 5120)?,
-        hips[0].host_malloc(u64::from(max_ctx) * 5120)?,
+        hips[0].host_malloc(u64::from(max_ctx) * geo_ple_token_bytes())?,
+        hips[0].host_malloc(u64::from(max_ctx) * geo_ple_token_bytes())?,
     ];
-    let idlog = hips[0].malloc(u64::from(LAYERS * f.max_chunk()) * 40)?;
+    let idlog = hips[0].malloc(u64::from(geo_layers() * f.max_chunk()) * 40)?;
     let ev: Vec<(Event, Event)> = (0..2)
         .map(|r| {
             Ok((
@@ -6988,6 +8217,8 @@ fn engine_tp2(
         e.glue_v1 = f.fn_glue_control;
         e.kv8 = f.kv_dtype() == saber_mem::kv_tier::KvDtype::Fp8;
         e.kv8_mtp = e.kv8;
+        e.kv_i8 = f.kv_dtype() == saber_mem::kv_tier::KvDtype::Int8;
+        e.kv_i8_mtp = e.kv_i8;
         ensure!(
             !kv_desc_on(f),
             "--fn-kv-dtype fp8's scale law (FN68b) runs in the worker form; the one-process \
@@ -7059,7 +8290,11 @@ fn engine_tp2(
                         let ids = ph.ids(PleContext::start(cfg.eos_token_id), &p.ids);
                         let g0 = Instant::now();
                         let c = ple
-                            .gather(&ids, &mut staged[slot].as_mut_slice()[..ids.len() * 320])
+                            .gather(
+                                &ids,
+                                &mut staged[slot].as_mut_slice()
+                                    [..ids.len() * geo_ple_row_bytes() as usize],
+                            )
                             .map_err(|e| anyhow::anyhow!("{e}"))?;
                         (
                             (c.distinct, c.cache_hits, c.nvme_reads, c.read_s),
@@ -7073,7 +8308,8 @@ fn engine_tp2(
                     hips[r].memcpy_h2d_blocking(&emb[r], &e, &devs[r].stream)?;
                     hips[r].memcpy_h2d_blocking(
                         &rowsd[r],
-                        &staged[slot].as_slice()[..(m_all as usize) * 5120],
+                        &staged[slot].as_slice()
+                            [..(m_all as usize) * geo_ple_token_bytes() as usize],
                         &devs[r].stream,
                     )?;
                     seqs[r].zero(hips[r], &devs[r].stream)?;
@@ -7116,24 +8352,26 @@ fn engine_tp2(
                     let complete = tiers.iter().all(|t| t.tier.complete());
                     if complete {
                         for (r, t) in tiers.iter_mut().enumerate() {
-                            for l in 0..LAYERS {
+                            for l in 0..geo_layers() {
                                 let (gu, dn, fetch) = t.tables(l, r as u32);
                                 ensure!(fetch == 0, "a complete tier has a Fetch placement");
                                 t.put(l, &gu, &dn);
                             }
-                            t.upload(hips[r], &devs[r].stream, 0, LAYERS)?;
+                            t.upload(hips[r], &devs[r].stream, 0, geo_layers())?;
                         }
                     }
                     for r in 0..2 {
                         hips[r].record_event(&ev[r].0, &devs[r].stream)?;
                     }
                     let mut ins: Vec<LayerIn> = (0..2)
-                        .map(|r| LayerIn::Embed(emb[r].addr().as_u64() + u64::from(a) * H * 2))
+                        .map(|r| {
+                            LayerIn::Embed(emb[r].addr().as_u64() + u64::from(a) * geo_h() * 2)
+                        })
                         .collect();
                     let rows: Vec<u64> = (0..2)
-                        .map(|r| rowsd[r].addr().as_u64() + u64::from(a) * H * 2)
+                        .map(|r| rowsd[r].addr().as_u64() + u64::from(a) * geo_h() * 2)
                         .collect();
-                    for l in 0..LAYERS {
+                    for l in 0..geo_layers() {
                         for r in 0..2 {
                             tiers[r]
                                 .mover
@@ -7195,7 +8433,7 @@ fn engine_tp2(
                             for r in 0..2 {
                                 rsd[r] = ems[r]
                                     .arena
-                                    .take(u64::from(m) * W * 2, super::kern::Seed::None)?;
+                                    .take(u64::from(m) * geo_w() * 2, super::kern::Seed::None)?;
                                 ems[r].materialize(&outs[r].pend, u64::from(m), rsd[r])?;
                             }
                         }
@@ -7209,10 +8447,12 @@ fn engine_tp2(
                             let base = devs[0].base();
                             hips[0].run_batch(&[Job::MemcpyD2d {
                                 dst: &idlog,
-                                dst_offset: u64::from(l) * u64::from(f.max_chunk()) * 40,
+                                dst_offset: u64::from(l)
+                                    * u64::from(f.max_chunk())
+                                    * super::exec::rid_w(),
                                 src: &devs[0].arena,
                                 src_offset: outs[0].ids - base,
-                                bytes: u64::from(m) * 40,
+                                bytes: u64::from(m) * super::exec::rid_w(),
                                 stream: &devs[0].stream,
                             }])?;
                         }
@@ -7224,37 +8464,38 @@ fn engine_tp2(
                                 d2h_in(&devs[r], &devs[r].arena, x, n as usize)
                             };
                             let r0 = (
-                                g(0, rsd[0], mm * W * 2)?,
-                                g(0, outs[0].att, mm * H * 2)?,
-                                g(0, outs[0].pend.mo, mm * H * 2)?,
-                                g(0, outs[0].ids, mm * 40)?,
+                                g(0, rsd[0], mm * geo_w() * 2)?,
+                                g(0, outs[0].att, mm * geo_h() * 2)?,
+                                g(0, outs[0].pend.mo, mm * geo_h() * 2)?,
+                                g(0, outs[0].ids, mm * cap_ids_w() as u64)?,
                             );
                             let r1 = (
-                                g(1, rsd[1], mm * W * 2)?,
-                                g(1, outs[1].att, mm * H * 2)?,
-                                g(1, outs[1].pend.mo, mm * H * 2)?,
-                                g(1, outs[1].ids, mm * 40)?,
+                                g(1, rsd[1], mm * geo_w() * 2)?,
+                                g(1, outs[1].att, mm * geo_h() * 2)?,
+                                g(1, outs[1].pend.mo, mm * geo_h() * 2)?,
+                                g(1, outs[1].ids, mm * cap_ids_w() as u64)?,
                             );
                             ensure!(
                                 r0 == r1,
                                 "L{l} {}: the ranks' resid/attn/mlp/ids bytes differ",
                                 p.id
                             );
-                            Cap::put(&mut c.resid, c.t, li, a0, W as usize * 2, &r0.0);
-                            Cap::put(&mut c.att, c.t, li, a0, H as usize * 2, &r0.1);
-                            Cap::put(&mut c.mlp, c.t, li, a0, H as usize * 2, &r0.2);
-                            Cap::put(&mut c.ids, c.t, li, a0, 40, &r0.3);
+                            Cap::put(&mut c.resid, c.t, li, a0, geo_w() as usize * 2, &r0.0);
+                            Cap::put(&mut c.att, c.t, li, a0, geo_h() as usize * 2, &r0.1);
+                            Cap::put(&mut c.mlp, c.t, li, a0, geo_h() as usize * 2, &r0.2);
+                            Cap::put(&mut c.ids, c.t, li, a0, cap_ids_w(), &r0.3);
                             Cap::put(
                                 &mut c.rlog,
                                 c.t,
                                 li,
                                 a0,
-                                1024,
-                                &g(0, outs[0].logits, mm * 1024)?,
+                                cap_rlog_w(),
+                                &g(0, outs[0].logits, mm * cap_rlog_w() as u64)?,
                             );
                             if let Some(po) = outs[0].ple {
-                                let b = g(0, po, mm * W * 2)?;
-                                c.ple[a0 * W as usize * 2..a0 * W as usize * 2 + b.len()]
+                                let b = g(0, po, mm * geo_w() * 2)?;
+                                c.ple[a0 * geo_w() as usize * 2
+                                    ..a0 * geo_w() as usize * 2 + b.len()]
                                     .copy_from_slice(&b);
                             }
                         }
@@ -7295,7 +8536,8 @@ fn engine_tp2(
                         let c = ple
                             .gather(
                                 &ids,
-                                &mut staged[(k + 1) % 2].as_mut_slice()[..ids.len() * 320],
+                                &mut staged[(k + 1) % 2].as_mut_slice()
+                                    [..ids.len() * geo_ple_row_bytes() as usize],
                             )
                             .map_err(|e| anyhow::anyhow!("{e}"))?;
                         let ms = g0.elapsed().as_secs_f64() * 1e3;
@@ -7328,9 +8570,9 @@ fn engine_tp2(
                                 &devs[0],
                                 &devs[0].arena,
                                 v[0].0,
-                                (u64::from(m) * H * 2) as usize,
+                                (u64::from(m) * geo_h() * 2) as usize,
                             )?;
-                            let o = a as usize * H as usize * 2;
+                            let o = a as usize * geo_h() as usize * 2;
                             c.fin[o..o + fb.len()].copy_from_slice(&fb);
                         }
                     }
@@ -7346,11 +8588,12 @@ fn engine_tp2(
                             &devs[0],
                             &idlog,
                             idlog.addr().as_u64(),
-                            (LAYERS * f.max_chunk() * 40) as usize,
+                            (u64::from(geo_layers() * f.max_chunk()) * super::exec::rid_w())
+                                as usize,
                         )?;
-                        for l in 0..LAYERS as usize {
-                            let at = l * f.max_chunk() as usize * 40;
-                            let b = &log[at..at + m as usize * 40];
+                        for l in 0..geo_layers() as usize {
+                            let at = l * f.max_chunk() as usize * super::exec::rid_w() as usize;
+                            let b = &log[at..at + m as usize * super::exec::rid_w() as usize];
                             let routed: Vec<u32> = b
                                 .chunks_exact(4)
                                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -7519,6 +8762,34 @@ fn engine_tp2(
 mod tests {
     use super::*;
 
+    /// QW4-WP6c: the pools' context law reads the BOOT geometry's `max_position_embeddings`: in a
+    /// Flash-Next process (the boot geometry unset = Flash-Next's) 262,144 boots and 262,145 is
+    /// refused by name exactly as before; Qwen4-35B-A3B's bound is 1,048,576 (control: the old
+    /// constant is under it, so a 1M Qwen4 boot was refused before the fix).
+    #[test]
+    fn qw4wp6c_the_pools_context_bound_is_the_geometrys() {
+        assert!(super::super::boot_geom().is_flashnext());
+        assert!(check_pools_ctx(ROPE_POS_MAX).is_ok());
+        let e = check_pools_ctx(ROPE_POS_MAX + 1).unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "the pools' context 262145 past the checkpoint's 262144 positions"
+        );
+        assert_eq!(
+            rope_pos_max(&saber_model::qwen4_exp::QwGeom::flashnext()),
+            ROPE_POS_MAX
+        );
+        let cfg = saber_model::qwen4_exp::Qwen4ExpConfig::from_config_json(include_str!(
+            "../../../saber-model/tests/data/qwen4_moe.config.json"
+        ))
+        .unwrap();
+        let q4 = saber_model::qwen4_exp::QwGeom::from_config(&cfg);
+        assert_eq!(rope_pos_max(&q4), 1_048_576);
+        assert!(ROPE_POS_MAX < rope_pos_max(&q4), "control");
+        // the rope table at 1M: 128 B a position (64 rotary dims, cos + sin, bf16)
+        assert_eq!(rope_pos(1_048_576), 1_048_576);
+    }
+
     /// FN80d: the forced-miss count is over the rank's OWN expert range -- EP's half, all 512
     /// under `--fn-experts tp2` (the dims the emitters carry); the pre-FN80d range (`256 * rank`)
     /// is the control that undercounts tp2.
@@ -7575,7 +8846,7 @@ mod tests {
         );
         assert!(host_wait_fn(Some("poll")).is_err());
         assert_eq!(DEFAULT_FN_PICK, "device");
-        assert_eq!(DEFAULT_FN_PIN, "off");
+        assert_eq!(DEFAULT_FN_PIN, "auto");
         assert_eq!(DEFAULT_FN_HOST_LEVERS, "pick");
         assert_eq!(
             crate::engine::DEFAULT_HOST_WAIT_27B,
@@ -8189,7 +9460,7 @@ mod tests {
             FAR_DIAG0 + 3 <= r.max_blocks,
             "inside the 512-word allocations"
         );
-        assert_eq!(FAR_SLICES * 128, super::super::exec::H);
+        assert_eq!(FAR_SLICES * 128, super::super::exec::geo_h());
         for mb in [16u64 << 20, 32 << 20, 64 << 20] {
             assert!(far_scratch_off(mb) >= ll_scratch_off(mb) + LL_TAIL_OFF + (8 << 10));
             assert!(far_scratch_off(mb) + FAR_PAYLOAD <= mb, "inside the slot");
@@ -8306,13 +9577,13 @@ mod tests {
             MIX_CTR0 + MIX_WGS,
             &[(MIX_DIAG0, MIX_DIAG0 + 4)]
         ));
-        assert_eq!(MIX_WGS * 64, super::super::exec::H);
+        assert_eq!(MIX_WGS * 64, super::super::exec::geo_h());
         for mb in [16u64 << 20, 32 << 20, 64 << 20] {
             let w = mix_scratch_off(mb);
             let win = [
                 (
                     hcrr_scratch_off(mb),
-                    hcrr_scratch_off(mb) + HCRR_MAX_ROWS * super::super::exec::H * 2,
+                    hcrr_scratch_off(mb) + HCRR_MAX_ROWS * super::super::exec::geo_h() * 2,
                 ),
                 (rp_scratch_off(mb), rp_scratch_off(mb) + (320 << 10)),
                 (ll_scratch_off(mb), ll_scratch_off(mb) + (420 << 10)),
@@ -8329,7 +9600,29 @@ mod tests {
             assert!(w + MIX_PAYLOAD <= mb, "mb {mb}: inside the slot");
             // control: FN137's window is not clear of itself
             assert!(!clear(far_scratch_off(mb), far_scratch_off(mb) + 1, &win));
+            // Multi-rot_in (`tqd_rot`): H512 P2P window + 32 flags/seq clear of every channel
+            let h512_w = super::super::dev::h512_scratch_off(mb);
+            let mut win2 = win.to_vec();
+            win2.push((w, w + MIX_PAYLOAD));
+            assert!(
+                clear(h512_w, h512_w + super::super::dev::H512_CHUNK_BYTES, &win2),
+                "mb {mb}: H512 window overlaps another channel"
+            );
+            assert!(
+                h512_w + super::super::dev::H512_CHUNK_BYTES <= mb,
+                "mb {mb}: H512 window past slot end"
+            );
         }
+        assert!(clear(
+            super::super::dev::H512_FLAG0,
+            super::super::dev::H512_FLAG0 + super::super::dev::H512_BLOCKS,
+            &flags
+        ));
+        assert!(clear(
+            super::super::dev::H512_FLAG0,
+            super::super::dev::H512_FLAG0 + super::super::dev::H512_BLOCKS,
+            &seqs
+        ));
         let man = saber_kernels::manifest::Manifest::load(
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../prebuilt/gfx1201/flashnext_t8far.manifest.toml"),
@@ -8386,6 +9679,20 @@ mod tests {
         );
         assert_eq!(down131(&fnx(&["--fn-hc-down", "all"])).unwrap(), d131::ALL);
         assert!(down131(&fnx(&["--fn-hc-down", "t1"])).is_err());
+    }
+
+    /// FN179: `--fn-prefill-hc-down none` (the shipped dq down) is the default until a served
+    /// hold flips it; `lean` = the lean down.
+    #[test]
+    fn fn179_prefill_hc_down_none_is_the_default_and_lean_the_arm() {
+        use saber_kernels::flashnext::down179 as d179;
+        assert_eq!(down179(&fnx(&[])).unwrap(), d179::LEAN);
+        assert_eq!(
+            down179(&fnx(&["--fn-prefill-hc-down", "lean"])).unwrap(),
+            d179::LEAN
+        );
+        assert_eq!(down179(&fnx(&["--fn-prefill-hc-down", "none"])).unwrap(), 0);
+        assert!(down179(&fnx(&["--fn-prefill-hc-down", "split"])).is_err());
     }
 
     /// FN141: `--fn-k141 all` is the default (flipped by the served hold h1); `none` = the shipped
@@ -8486,9 +9793,9 @@ mod tests {
             tiles111::T1 | tiles111::T3
         );
         assert!(tiles111(&fnx(&["--fn-tiles", "t9"])).is_err());
-        // FN122b: `--fn-prefill-tiles hc` is the default, `default` = the shipped cells (control)
+        // FN122b / QW4-W1: `--fn-prefill-tiles hc,dq,dqb,qsa` (= `ALL`) is the default, `default` = the shipped cells (control)
         use saber_kernels::flashnext::prefill122 as p122;
-        assert_eq!(prefill122(&fnx(&[])).unwrap(), p122::HC | p122::DQ);
+        assert_eq!(prefill122(&fnx(&[])).unwrap(), p122::ALL);
         assert_eq!(p122::dq_min_rows(p122::HC | p122::DQ), 1024);
         assert_eq!(p122::dq_min_rows(p122::ALL), 513);
         assert_eq!(
@@ -8649,8 +9956,11 @@ mod tests {
         println!("fn120e {}", c.line());
         let (max_ctx, pool_w) = super::super::worker::pools_geometry(&f, &[]).unwrap();
         assert_eq!(max_ctx, 262_144, "the served context");
-        // b 1/2/4/8 x w 1..=pool_w x (short at the first band + sparse at the 5 bands)
-        assert_eq!(c.forms.len(), 4 * pool_w as usize * 6);
+        // BUCKETS x w 1..=pool_w x (short at the first band + sparse at the 5 bands)
+        assert_eq!(
+            c.forms.len(),
+            super::super::worker::BUCKETS.len() * pool_w as usize * 6
+        );
         for x in &c.forms {
             assert!(
                 x.zero <= c.region.zero && x.ones <= c.region.ones,
@@ -8664,9 +9974,13 @@ mod tests {
         assert!(c.region.zero < wz + 2 * super::super::exec::GLUE_MARGIN_BYTES);
         assert!(c.region.ones >= wo + super::super::exec::GLUE_MARGIN_BYTES);
         assert_eq!(c.region.zero % (2 << 20), 0);
-        // the widest form is the deepest band's sparse b8
+        // the widest form is the deepest band's sparse MAX_SEQS
         let w = &c.forms[c.widest_zero];
-        assert!(!w.short && w.band == 262_144 && w.b == 8, "{}", w.name());
+        assert!(
+            !w.short && w.band == 262_144 && w.b == super::super::worker::MAX_SEQS,
+            "{}",
+            w.name()
+        );
         // NEGATIVE CONTROL: FN120b's fixed 6 MiB zero part does not hold the served forms --
         // replayed in the fixed STRICT region, each such form refuses with the engine's message
         // (the 10-14 crash's text: `arena region over-committed: 6295968 B of 6291456 B`)
@@ -8725,7 +10039,7 @@ mod tests {
         ])
         .resolved();
         let cs = glue_census(&decls, &boot_rules(&s).unwrap(), &s, &[], false).unwrap();
-        assert_eq!(cs.forms.len(), 4 * 2);
+        assert_eq!(cs.forms.len(), super::super::worker::BUCKETS.len() * 2);
         assert!(cs.region.zero < c.region.zero);
     }
 
@@ -8787,6 +10101,84 @@ mod tests {
     /// refusal), with the SAME launches as the run that fits, its spilled seeds in the arena's
     /// per-layer seeded part (which the fitting run never touches): `off`'s law for the rest of
     /// the run.
+    #[test]
+    fn i8tb3_the_rotated_int8_arm_is_opt_in_and_keeps_the_producer_families() {
+        use saber_kernels::flashnext::fuse86 as f86;
+        let d = fnx(&["--fn-serve", "8099", "--fn-trunk", "w8-hc8-head"]).resolved();
+        let rd = boot_rules(&d).unwrap();
+        assert!(!d.i8r() && !rd.hc.i8r);
+        let f = fnx(&["--fn-serve", "8099", "--fn-trunk", "w8i-hc8-head"]).resolved();
+        let r = boot_rules(&f).unwrap();
+        assert!(
+            f.i8r() && r.hc.i8r && f.trunk8() && f.trunk8_prefill() && f.trunk8_head() && f.hc8()
+        );
+        assert_eq!(r.hc.fuse86 & (f86::F2 | f86::F4), 0);
+        assert_eq!(
+            r.hc.fuse86 & (f86::F1 | f86::F5 | f86::F7),
+            rd.hc.fuse86 & (f86::F1 | f86::F5 | f86::F7),
+            "B3: the producer families as the default"
+        );
+        assert_eq!(
+            r.hc.fuse86 | (f86::F2 | f86::F4),
+            rd.hc.fuse86 | (f86::F2 | f86::F4),
+            "the other families as the default"
+        );
+    }
+
+    /// I8-TRUNK-B6: `--fn-i8r-rot had128` selects the block twins only under the i8r arm; the
+    /// arm's default rotation stays had_2048 and the fuse families do not move.
+    #[test]
+    fn i8tb6_the_block_rotation_is_a_sub_arm_of_the_i8r_arm() {
+        let a = fnx(&["--fn-serve", "8099", "--fn-trunk", "w8i-hc8-head"]).resolved();
+        let ra = boot_rules(&a).unwrap();
+        assert!(ra.hc.i8r && !ra.hc.i8r_b128 && a.fn_i8r_rot == "had2048");
+        let b = fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-trunk",
+            "w8i-hc8-head",
+            "--fn-i8r-rot",
+            "had128",
+        ])
+        .resolved();
+        let rb = boot_rules(&b).unwrap();
+        assert!(rb.hc.i8r && rb.hc.i8r_b128);
+        assert!(
+            rb.hc.i8r_s128,
+            "I8-TRUNK-B7: the in-staging in-projection is the had128 arm's default"
+        );
+        assert!(!ra.hc.i8r_s128, "I8-TRUNK-B7: inert under had2048");
+        assert_eq!(rb.hc.fuse86, ra.hc.fuse86);
+        let d = fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-trunk",
+            "w8-hc8-head",
+            "--fn-i8r-rot",
+            "had128",
+        ])
+        .resolved();
+        let rd = boot_rules(&d).unwrap();
+        assert!(!rd.hc.i8r && !rd.hc.i8r_b128, "had128 alone is inert");
+        assert!(!rd.hc.i8r_s128);
+        let e = fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-trunk",
+            "w8i-hc8-head",
+            "--fn-i8r-rot",
+            "had128",
+            "--fn-i8r-inproj",
+            "b6",
+        ])
+        .resolved();
+        let re = boot_rules(&e).unwrap();
+        assert!(
+            re.hc.i8r_b128 && !re.hc.i8r_s128,
+            "I8-TRUNK-B7: `b6` = the control"
+        );
+    }
+
     #[test]
     fn fn120e_the_crash_form_spills_through_the_emitter_with_the_same_launches() {
         let prebuilt = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../prebuilt/gfx1201");
@@ -8861,6 +10253,10 @@ mod tests {
         assert!(!fnx(&[]).macaq_prefill_wc());
         assert!(!fnx(&["--fn-macaq-prefill", "legacy"]).macaq_prefill_wc());
         assert!(fnx(&["--fn-macaq-prefill", "wc"]).macaq_prefill_wc());
+        // FN-MQFLAT: `go` = the GLOBAL twins, an arm (not the default, not wc)
+        assert!(!fnx(&[]).macaq_prefill_go());
+        assert!(fnx(&["--fn-macaq-prefill", "go"]).macaq_prefill_go());
+        assert!(!fnx(&["--fn-macaq-prefill", "go"]).macaq_prefill_wc());
     }
 
     #[test]
@@ -8922,6 +10318,81 @@ mod tests {
     /// int4 shared expert and the fused back half by their own defaults) on a tp2 boot of a pack that
     /// carries the MACaQ tier on both ranks, `mxfp4` on an MXFP4 pack or under `--fn-experts ep`; an
     /// explicit format is never re-read; the 27B default is unchanged.
+    /// TQD-B: `--fn-experts-fmt auto` on a pack carrying the tag-4 tier on both ranks (and no MACaQ
+    /// routed tier: pack v2) resolves `tqd4` under tp2 -- the MACaQ shared expert, (TQD-D) the
+    /// fused train with the tqd4 fused back half (token rows inside), no refusal; `--fn-moe-train
+    /// legacy` = the seven-launch control; a MACaQ pack resolves exactly as before (MACaQ wins where
+    /// both tiers exist); EP never resolves tqd4; the token-producer-outside form (`--fn-macaq-back
+    /// fused`) is refused by name.
+    #[test]
+    fn tqdb_the_experts_format_resolves_tqd4_by_the_pack() {
+        use super::super::exec::MoeTrain;
+        use super::super::xtp2::macaq_refusals;
+        use saber_mem::xtier::XtierFormat;
+        let tq = saber_test_scratch::ScratchDir::new("tqdb-tq");
+        let both = saber_test_scratch::ScratchDir::new("tqdb-both");
+        for r in 0..2 {
+            for (d, files) in [
+                (&tq, &["experts.tqd4.xtier"][..]),
+                (&both, &["experts.tqd4.xtier", "experts.macaq.xtier"][..]),
+            ] {
+                std::fs::create_dir_all(d.path().join(format!("rank{r}"))).unwrap();
+                for f in files {
+                    std::fs::write(d.path().join(format!("rank{r}/{f}")), b"").unwrap();
+                }
+            }
+        }
+        let tp2 = fnx(&["--fn-experts", "tp2"]);
+        assert_eq!(tp2.fn_moe_train, MoeTrain::Fused, "the default train");
+        let a = tp2.with_experts_fmt_of(tq.path());
+        assert_eq!(a.fn_experts_fmt, "tqd4");
+        assert_eq!(a.experts_fmt(), XtierFormat::TqdT4);
+        assert!(a.macaq_shared());
+        assert_eq!(a.macaq_back(), Some(true));
+        assert_eq!(a.fn_moe_train, MoeTrain::Fused);
+        assert!(
+            macaq_refusals(&a, 2).is_empty(),
+            "{:?}",
+            macaq_refusals(&a, 2)
+        );
+        assert!(!macaq_refusals(&a, 1).is_empty());
+        // MACaQ resolves exactly as before, also beside a tqd4 tier
+        let b = tp2.with_experts_fmt_of(both.path());
+        assert_eq!(b.fn_experts_fmt, "macaq");
+        assert_eq!(
+            (b.fn_moe_train, b.macaq_back()),
+            (MoeTrain::Fused, Some(true))
+        );
+        assert!(macaq_refusals(&b, 2).is_empty());
+        // EP never resolves tqd4
+        assert_eq!(
+            fnx(&[]).with_experts_fmt_of(tq.path()).fn_experts_fmt,
+            "mxfp4"
+        );
+        // the control: the seven-launch tqd4 route, no refusal
+        let c = fnx(&["--fn-experts", "tp2", "--fn-moe-train", "legacy"])
+            .with_experts_fmt_of(tq.path());
+        assert_eq!((c.fn_moe_train, c.macaq_back()), (MoeTrain::Legacy, None));
+        assert!(
+            macaq_refusals(&c, 2).is_empty(),
+            "{:?}",
+            macaq_refusals(&c, 2)
+        );
+        // the token producer outside the back half has no tqd4 form: refused by name
+        let f = fnx(&["--fn-experts", "tp2", "--fn-macaq-back", "fused"])
+            .with_experts_fmt_of(tq.path());
+        assert!(macaq_refusals(&f, 2)
+            .iter()
+            .any(|v| v.contains("token rows inside")));
+        let x = fnx(&["--fn-experts", "tp2", "--fn-experts-fmt", "tqd4"])
+            .with_experts_fmt_of(both.path());
+        assert_eq!(
+            (x.experts_fmt(), x.fn_moe_train, x.macaq_back()),
+            (XtierFormat::TqdT4, MoeTrain::Fused, Some(true))
+        );
+        assert!(fnx(&["--fn-experts-fmt", "tqd4"]).refuse_on_27b().is_err());
+    }
+
     #[test]
     fn macfn8_the_experts_format_default_follows_the_pack() {
         use saber_mem::xtier::XtierFormat;
@@ -9137,6 +10608,7 @@ mod tests {
                 None,
                 KvDtype::Fp8,
             )
+            .with_max_seqs(super::super::worker::MAX_SEQS, None, None)
             .hot_bytes;
         assert!(lent > 0);
         assert_eq!(t.hot_bytes / 2 * 13, base - lent);
@@ -9530,6 +11002,94 @@ mod tests {
             .is_err());
     }
 
+    #[test]
+    fn fn113_prefix_tree_ram_gib_is_hardened_and_auto_sized() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct P {
+            #[command(flatten)]
+            f: FnFlags,
+        }
+        let try_fnx = |args: &[&str]| {
+            P::try_parse_from(std::iter::once("saber").chain(args.iter().copied())).map(|p| p.f)
+        };
+
+        // Default is `auto`
+        let d = fnx(&["--fn-serve", "8099"]);
+        assert_eq!(d.fn_prefix_tree_ram_gib, PrefixTreeRam::Auto);
+        d.kv_tier_check(2).unwrap();
+
+        // Every allowed tier parses and produces exact 2 MiB-aligned bytes in 0.5..=8 GiB.
+        for (s, half) in [
+            ("0.5", 1u8),
+            ("1", 2),
+            ("1.0", 2),
+            ("1.5", 3),
+            ("2", 4),
+            ("2.0", 4),
+            ("2.5", 5),
+            ("3", 6),
+            ("4", 8),
+            ("4.5", 9),
+            ("6", 12),
+            ("8", 16),
+            ("8.0", 16),
+        ] {
+            let f = try_fnx(&["--fn-serve", "8099", "--fn-prefix-tree-ram-gib", s])
+                .unwrap_or_else(|e| panic!("expected {s} to parse: {e}"));
+            assert_eq!(f.fn_prefix_tree_ram_gib, PrefixTreeRam::HalfGib(half));
+            assert_eq!(f.prefix_tree_ram_bytes(), u64::from(half) << 29);
+            assert_eq!(f.prefix_tree_ram_bytes() % super::super::worker::TREE_PAGE, 0);
+            // Validates even when `--fn-prefix-tree` is omitted (previously bypassed!)
+            f.kv_tier_check(2).unwrap();
+        }
+
+        // `0` gives an actionable error pointing to `--fn-prefix-tree off`
+        for z in ["0", "0.0"] {
+            let e = try_fnx(&["--fn-serve", "8099", "--fn-prefix-tree-ram-gib", z])
+                .err()
+                .expect("0 must be rejected")
+                .to_string();
+            assert!(e.contains("--fn-prefix-tree off"), "{e}");
+        }
+
+        // Out-of-range, non-tier, negative, and non-finite values are rejected at parse time
+        for bad in [
+            "-1", "0.01", "0.0625", "0.25", "0.75", "3.5", "5", "7", "8.5", "16", "64", "NaN",
+            "inf", "-inf", "abc",
+        ] {
+            assert!(
+                try_fnx(&["--fn-serve", "8099", "--fn-prefix-tree-ram-gib", bad]).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+
+        // Explicit value with `--fn-prefix-tree off` (or without `--fn-serve`) is refused
+        assert!(
+            fnx(&["--fn-serve", "8099", "--fn-prefix-tree", "off", "--fn-prefix-tree-ram-gib", "2"])
+                .kv_tier_check(2)
+                .is_err()
+        );
+        assert!(fnx(&["--fn-prefix-tree-ram-gib", "2"])
+            .kv_tier_check(2)
+            .is_err());
+
+        // Auto tier selection respects 4.5 GiB/rank cap and steps down cleanly on smaller hosts
+        const GIB: u64 = 1 << 30;
+        assert_eq!(PrefixTreeRam::best_auto_tier(20 * GIB), Some(9)); // capped at 4.5 GiB
+        assert_eq!(PrefixTreeRam::best_auto_tier(9 * (GIB / 2)), Some(9)); // exact 4.5 GiB
+        assert_eq!(PrefixTreeRam::best_auto_tier(4 * GIB + 100), Some(8)); // 4.0 GiB
+        assert_eq!(PrefixTreeRam::best_auto_tier(3200 << 20), Some(6)); // 3.0 GiB
+        assert_eq!(PrefixTreeRam::best_auto_tier(1200 << 20), Some(2)); // 1.0 GiB
+        assert_eq!(PrefixTreeRam::best_auto_tier(600 << 20), Some(1)); // 0.5 GiB
+        assert_eq!(PrefixTreeRam::best_auto_tier(400 << 20), None); // below floor -> stand down
+
+        // Explicit max hint goes up to 8 GiB/rank
+        assert_eq!(PrefixTreeRam::largest_fitting_tier(10 * GIB), Some(16));
+        assert_eq!(PrefixTreeRam::largest_fitting_tier(7 * GIB), Some(12));
+        assert_eq!(PrefixTreeRam::largest_fitting_tier(400 << 20), None);
+    }
+
     /// FN125: `--fn-image-cache` -- absent = the default (`on` since hold h1); `off` = FN55b's
     /// bypass, the control; `on` defers the tower only on a boot with a cache; the 27B refuses the
     /// flag.
@@ -9872,7 +11432,7 @@ mod tests {
         ])
         .resolved();
         let first = harness_tokens(&auto, &prompts);
-        let w = super::super::exec::WMAX;
+        let w = crate::flashnext::exec::wmax();
         assert_eq!(first, 35 + 128 * w + ADMIT_EXTRA);
         let ctx = pools_ctx(&auto, &prompts);
         assert_eq!(ctx, 262_144);
@@ -9892,7 +11452,8 @@ mod tests {
                 0x10_0000_0000 + u64::from(plan.hot_slots) * BB,
             )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let mut table = KvPageTable::new(&plan, 9, addr).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut table = KvPageTable::new(&plan, g.max_seqs + 1, addr)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             plan_step(&mut tier, &mut table, &g, &[(0, 0, 35), (1, 0, 35)], true)?;
             let (mut a, mut b) = (35u32, 35u32);
             for _ in 0..128 {
@@ -9932,8 +11493,13 @@ mod tests {
         assert!(d.kv_admit(ctx));
         let gd = d.kv_geom(ctx).unwrap();
         assert!(gd.admit && gd.lazy);
+        let slots = u64::from(gd.max_seqs) + 1;
         assert_eq!(admit_slab_tokens(262_144), 273_104);
-        assert_eq!(gd.active_tokens(), 272_528, "the live slab's budget a rank");
+        assert_eq!(
+            gd.active_tokens(),
+            admit_slab_tokens(262_144) - slots * u64::from(ADMIT_EXTRA),
+            "the live slab's budget a rank"
+        );
         // the default value spelled out == absent, byte for byte
         let dv = admit_slab_tokens(ctx).to_string();
         let ge = with(&["--fn-kv-admit-slab-tokens", dv.as_str()])
@@ -9950,7 +11516,7 @@ mod tests {
             f.kv_tier_check(2).unwrap();
             let g = f.kv_geom(ctx).unwrap();
             assert!(g.admit && g.lazy && g.mtp.is_some());
-            assert_eq!(g.active_tokens(), t - 9 * u64::from(ADMIT_EXTRA));
+            assert_eq!(g.active_tokens(), t - (u64::from(g.max_seqs) + 1) * u64::from(ADMIT_EXTRA));
             assert_eq!(
                 g.ram_alloc_all() - gd.ram_alloc_all(),
                 (t - 273_104) * g.token_bytes_all()
@@ -10441,7 +12007,7 @@ mod tests {
         );
         assert_eq!(
             emb,
-            124_160 * H * 2,
+            124_160 * geo_h() * 2,
             "the embedding half is 124,160 x 2,560 bf16"
         );
         let l2 =
@@ -10944,12 +12510,237 @@ mod tests {
         let h = fnx(&["--fn-out", "/tmp/x"]).resolved();
         assert_eq!(h.fn_mtp, FnMtp::Off);
         assert_eq!(fnx(&["--fn-mtp", "auto"]).resolved().fn_mtp, FnMtp::Auto);
+        // QW4-DFP: `--fn-spec` defaults to mtp (inert); dflash2 resolves --fn-mtp to 0, refuses an
+        // explicit depth, needs its pack, and is refused on a 27B pack like every non-default flag
+        let df2 = super::super::df2spec::SPEC_DFLASH2;
+        assert_eq!(fnx(&[]).fn_spec, super::super::df2spec::DEFAULT_FN_SPEC);
+        assert!(super::super::df2spec::check_flags(&fnx(&[])).is_ok());
+        let d = fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-spec",
+            df2,
+            "--fn-draft-pack",
+            "/p",
+        ]);
+        assert_eq!(d.resolved().fn_mtp, FnMtp::Off);
+        assert!(super::super::df2spec::check_flags(&d).is_ok());
+        for bad in [
+            &["--fn-spec", df2][..],
+            &[
+                "--fn-spec",
+                df2,
+                "--fn-draft-pack",
+                "/p",
+                "--fn-mtp",
+                "auto",
+            ][..],
+            &["--fn-spec", df2, "--fn-draft-pack", "/p", "--fn-mtp", "3"][..],
+            &["--fn-draft-pack", "/p"][..],
+            &["--fn-spec", "eagle"][..],
+        ] {
+            assert!(
+                super::super::df2spec::check_flags(&fnx(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(fnx(&["--fn-spec", df2, "--fn-draft-pack", "/p"])
+            .refuse_on_27b()
+            .is_err());
+        assert!(fnx(&["--fn-spec", "mtp"]).refuse_on_27b().is_ok());
         // ... and a 27B boot is unchanged: no `--fn-*` flag (or the old default `0`) passes, any
         // MTP arm is refused
         assert!(fnx(&[]).refuse_on_27b().is_ok());
         assert!(fnx(&["--fn-mtp", "0"]).refuse_on_27b().is_ok());
         assert!(fnx(&["--fn-mtp", "auto"]).refuse_on_27b().is_err());
         assert!(fnx(&["--fn-mtp", "3"]).refuse_on_27b().is_err());
+    }
+
+    #[test]
+    fn fn183_the_live_row_tail_rides_the_conf_stop_and_keeps_auto_s_snapshot_bytes() {
+        use super::super::exec::Dims;
+        use super::super::worker::{pools_geometry, pools_rows, Pools};
+        // absent: off at the default boot (nothing moves), on under the conf stop
+        let d = fnx(&["--fn-serve", "8099"]).resolved();
+        assert!(!d.pools_tail().unwrap());
+        let a = fnx(&["--fn-serve", "8099", "--fn-conf-stop", "on"]).resolved();
+        assert!(a.pools_tail().unwrap());
+        let u = fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-conf-stop",
+            "on",
+            "--fn-pools-tail",
+            "off",
+        ])
+        .resolved();
+        assert!(!u.pools_tail().unwrap());
+        // the stride stays the law's (5), the rows are AUTO_TABLE's (4)
+        let (cd, wd) = pools_geometry(&d, &[]).unwrap();
+        let (ca, wa) = pools_geometry(&a, &[]).unwrap();
+        assert_eq!((wd, wa), (4, 5));
+        assert_eq!(
+            (pools_rows(&d, wd).unwrap(), pools_rows(&a, wa).unwrap()),
+            (4, 4)
+        );
+        assert_eq!(pools_rows(&u, wa).unwrap(), 5);
+        // the ledger: the tail's pools = AUTO's snapshot rows at the stride's conv window; the
+        // uniform control holds one snapshot row a GDN layer a sequence slot more
+        let plan = |f: &FnFlags, ctx: u32, rows: u32, conv: u32| {
+            let kv = f.kv_geom(ctx);
+            Pools::plan_bytes(
+                &Dims::new(2, 0),
+                ctx,
+                f.fn_gdn_state_f32,
+                rows,
+                rows < conv,
+                u64::from(3 + conv - 1),
+                kv.is_some(),
+                kv.map_or(0, |g| g.ix_pages()),
+                f.kv_dtype(),
+                f.kv_mtp_dtype(),
+                f.pools_layout(),
+                f.loop_passes(),
+            )
+        };
+        let (pd, pa, pu) = (plan(&d, cd, 4, 4), plan(&a, ca, 4, 5), plan(&u, ca, 5, 5));
+        // exact: the regions' bytes (9 sequence slots) under each geometry
+        let dm = Dims::new(2, 0);
+        let hb = dm.hv * 128 * 128 * if d.fn_gdn_state_f32 { 4 } else { 2 };
+        let g = |conv: u64, rows: u32| {
+            super::super::seqpool::SeqGeom::new(dm.conv * conv * 2, hb, rows)
+        };
+        let n = u64::from(super::super::worker::MAX_SEQS) + 1;
+        let cs = super::super::seqpool::conv_slot(dm.conv, 7, hb, 4, true);
+        assert!(
+            cs > 7,
+            "the tail pads the conv slot off conv_l 7's rounding: {cs}"
+        );
+        assert!(
+            g(cs, 4).bytes(n) < g(7, 4).bytes(n),
+            "the padded slot is the smaller region"
+        );
+        assert_eq!(
+            pu - pa,
+            g(7, 5).bytes(n) - g(cs, 4).bytes(n),
+            "the control's extra row"
+        );
+        assert_eq!(
+            pa - pd,
+            g(cs, 4).bytes(n) - g(6, 4).bytes(n),
+            "the tail vs AUTO: conv only"
+        );
+        assert!(
+            pu - pa > 8 * (pa - pd) || pa == pd,
+            "the snapshot row dominates: {} vs {}",
+            pu - pa,
+            pa - pd
+        );
+        // the glue forms: b1 1..=5, every other bucket AUTO's 1..=4
+        let fa = glue_forms(&a, 4096, wa);
+        for b in [1u32, 2, 4, 8] {
+            let wm = fa.iter().filter(|x| x.0 == b).map(|x| x.1).max().unwrap();
+            assert_eq!(wm, if b == 1 { 5 } else { 4 }, "b{b}");
+        }
+        // refused: without the MTP verify step, under the layer layout, on a 27B pack
+        assert!(fnx(&["--fn-mtp", "0", "--fn-pools-tail", "on"])
+            .resolved()
+            .pools_tail()
+            .is_err());
+        assert!(fnx(&[
+            "--fn-serve",
+            "8099",
+            "--fn-pools-tail",
+            "on",
+            "--fn-pools-layout",
+            "layer"
+        ])
+        .resolved()
+        .pools_tail()
+        .is_err());
+        assert!(fnx(&["--fn-pools-tail", "x"]).pools_tail().is_err());
+        assert!(fnx(&["--fn-pools-tail", "on"]).refuse_on_27b().is_err());
+    }
+
+    #[test]
+    fn fn182_the_conf_stop_is_an_arm_at_b1_only_and_off_by_default() {
+        // absent = off: AUTO_TABLE, no extra b1 forms
+        let d = fnx(&["--fn-serve", "8099"]).resolved();
+        assert!(!d.conf_stop().unwrap().on);
+        let law = d.mtp_law().unwrap().unwrap();
+        assert!(!law.conf_stop);
+        assert_eq!(law.widths_at(1), vec![4]);
+        // on: the b1 cap at 4 drafts, b1 widths 2..=5 pre-captured, every other bucket AUTO's
+        let a = fnx(&["--fn-serve", "8099", "--fn-conf-stop", "on"]).resolved();
+        let la = a.mtp_law().unwrap().unwrap();
+        assert!(la.conf_stop && !la.adaptive);
+        assert_eq!(la.widths_at(1), vec![2, 3, 4, 5]);
+        assert_eq!(
+            [2, 4, 8].map(|b| la.widths_at(b)),
+            [vec![3], vec![3], vec![3]]
+        );
+        assert_eq!(la.kmax(), 4);
+        assert!(la.to_string().contains("confidence stop at b1"));
+        let t = fnx(&[
+            "--fn-serve",
+            "1",
+            "--fn-conf-stop",
+            "on",
+            "--fn-conf-stop-theta",
+            "0.3",
+        ])
+        .resolved();
+        assert!((t.conf_stop().unwrap().theta - 0.3).abs() < 1e-12);
+        // an explicit table is the user's (its b1 width is the cap)
+        let x = fnx(&[
+            "--fn-serve",
+            "1",
+            "--fn-conf-stop",
+            "on",
+            "--fn-mtp-table",
+            "1:4,8:3",
+        ])
+        .resolved();
+        assert_eq!(x.mtp_law().unwrap().unwrap().widths_at(1), vec![2, 3, 4]);
+        // refused: beside the adaptive depth / the EMA cap / the conf log, at a b1 cap < 2, a
+        // fixed k, theta without the arm
+        for bad in [
+            &[
+                "--fn-serve",
+                "1",
+                "--fn-conf-stop",
+                "on",
+                "--fn-mtp-depth",
+                "adaptive",
+            ][..],
+            &[
+                "--fn-serve",
+                "1",
+                "--fn-conf-stop",
+                "on",
+                "--fn-mtp-dynamic",
+            ][..],
+            &[
+                "--fn-serve",
+                "1",
+                "--fn-conf-stop",
+                "on",
+                "--fn-mtp-conf-log",
+                "/tmp/x",
+            ][..],
+            &[
+                "--fn-serve",
+                "1",
+                "--fn-conf-stop",
+                "on",
+                "--fn-mtp-table",
+                "1:2,8:3",
+            ][..],
+            &["--fn-mtp", "3", "--fn-conf-stop", "on"][..],
+            &["--fn-serve", "1", "--fn-conf-stop-theta", "0.3"][..],
+        ] {
+            assert!(fnx(bad).resolved().mtp_law().is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -11016,6 +12807,95 @@ mod tests {
         ] {
             assert!(fnx(&[a]).refuse_on_27b().is_err(), "{a} on a 27B pack");
         }
+    }
+
+    #[test]
+    fn fn181_the_prefill_chunk_pipeline_is_the_default_and_off_the_control() {
+        // FN181: no flag = the pipeline (FN178's arm, flipped); `--fn-pf-pipe off` = the control;
+        // the control is a Flash-Next flag away from its default, so a 27B pack refuses it
+        assert_eq!(DEFAULT_FN_PF_PIPE, "on");
+        assert!(pf_pipe_on(&fnx(&["--fn-serve", "8099"])));
+        assert!(pf_pipe_on(&fnx(&["--fn-pf-pipe", "on"])));
+        assert!(!pf_pipe_on(&fnx(&["--fn-pf-pipe", "off"])));
+        assert!(fnx(&[]).refuse_on_27b().is_ok());
+        assert!(fnx(&["--fn-pf-pipe", "off"]).refuse_on_27b().is_err());
+    }
+
+    /// FN-STACK2: `--fn-pick-reg off` (FN57's body) is the default and the control; `on` needs the
+    /// device pick; a 27B pack refuses the flag at any value.
+    #[test]
+    fn fnstack2_pick_reg_off_is_the_default_and_on_needs_the_device_pick() {
+        assert_eq!(DEFAULT_FN_PICK_REG, "off");
+        assert!(!fnx(&[]).pick_reg().unwrap());
+        assert!(!fnx(&["--fn-pick-reg", "off"]).pick_reg().unwrap());
+        assert!(fnx(&["--fn-pick-reg", "on"]).pick_reg().unwrap());
+        assert!(fnx(&["--fn-pick", "host", "--fn-pick-reg", "on"])
+            .pick_reg()
+            .is_err());
+        assert!(!fnx(&["--fn-pick", "host", "--fn-pick-reg", "off"])
+            .pick_reg()
+            .unwrap());
+        assert!(fnx(&["--fn-pick-reg", "on"]).refuse_on_27b().is_err());
+        assert!(fnx(&["--fn-pick-reg", "off"]).refuse_on_27b().is_err());
+        assert!(fnx(&[]).refuse_on_27b().is_ok());
+        #[derive(clap::Parser)]
+        struct C {
+            #[command(flatten)]
+            f: FnFlags,
+        }
+        assert!(<C as clap::Parser>::try_parse_from(["saber", "--fn-pick-reg", "x"]).is_err());
+    }
+
+    #[test]
+    fn fn188_the_async_drafter_rows_are_the_default_off_the_control_and_refused_where_they_do_not_apply(
+    ) {
+        // FN188: absent = the async rows (the served default, MTP auto); `off` = the control
+        assert_eq!(DEFAULT_FN_PF_MTP_ASYNC, "on");
+        let d = fnx(&["--fn-serve", "8099"]).resolved();
+        assert!(d.fn_pf_mtp_async.is_none());
+        assert!(pf_mtp_async(&d).unwrap());
+        // the default stands down without the drafter (SPEC 0 serve, the harness's SPEC 0 default)
+        assert!(!pf_mtp_async(&fnx(&["--fn-serve", "8099", "--fn-mtp", "0"]).resolved()).unwrap());
+        assert!(!pf_mtp_async(&fnx(&[]).resolved()).unwrap());
+        assert!(!pf_mtp_async(
+            &fnx(&["--fn-serve", "8099", "--fn-pf-mtp-async", "off"]).resolved()
+        )
+        .unwrap());
+        assert!(
+            pf_mtp_async(&fnx(&["--fn-serve", "8099", "--fn-pf-mtp-async", "on"]).resolved())
+                .unwrap()
+        );
+        // refused without the drafter (SPEC 0) and on a 27B pack (given at all)
+        assert!(pf_mtp_async(
+            &fnx(&[
+                "--fn-serve",
+                "8099",
+                "--fn-mtp",
+                "0",
+                "--fn-pf-mtp-async",
+                "on"
+            ])
+            .resolved()
+        )
+        .is_err());
+        // a 27B pack: a bare boot boots, an explicit `on` is refused (FN188's form; `off` is the
+        // 27B's own behaviour and passes)
+        assert!(fnx(&[]).refuse_on_27b().is_ok());
+        assert!(fnx(&["--fn-pf-mtp-async", "on"]).refuse_on_27b().is_err());
+        assert!(fnx(&["--fn-pf-mtp-async", "off"]).refuse_on_27b().is_ok());
+        // a value outside on | off is a parse error
+        #[derive(clap::Parser)]
+        struct C {
+            #[command(flatten)]
+            f: FnFlags,
+        }
+        assert!(<C as clap::Parser>::try_parse_from(["saber", "--fn-pf-mtp-async", "x"]).is_err());
+        // the ring law: piece j uses slot j % 4 and waits for piece j - 4 (none before)
+        use super::super::worker::pf187_slot;
+        assert_eq!(pf187_slot(0), (0, None));
+        assert_eq!(pf187_slot(3), (3, None));
+        assert_eq!(pf187_slot(4), (0, Some(0)));
+        assert_eq!(pf187_slot(17), (1, Some(13)));
     }
 
     #[test]

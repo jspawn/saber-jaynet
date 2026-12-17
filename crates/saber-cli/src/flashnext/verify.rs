@@ -30,7 +30,7 @@ use anyhow::{ensure, Context};
 use saber_mem::ple_tier::PleTier;
 use saber_model::qwen4_exp::ple_hash::PleHash;
 
-use super::super::exec::{Emitter, W};
+use super::super::exec::{geo_w, Emitter};
 use super::super::run::{FnFlags, FnMtp};
 use super::super::store::PackRecs;
 use super::{
@@ -57,6 +57,9 @@ pub struct MtpLaw {
     /// FN92 `--fn-mtp-depth adaptive`: bucket 1's width is the depth law's (ceiling = the verify
     /// cap), every other bucket the table's.
     pub adaptive: bool,
+    /// FN182 `--fn-conf-stop on`: bucket 1's width follows the drafts the round's confidence stop
+    /// kept (ceiling = the table's b1 width), every other bucket the table's.
+    pub conf_stop: bool,
 }
 
 impl MtpLaw {
@@ -66,6 +69,8 @@ impl MtpLaw {
     /// A table the parser refuses, a width past the verify cap (5 rows) or a table on a fixed k.
     pub fn from_flags(f: &FnFlags) -> anyhow::Result<Option<MtpLaw>> {
         let text = match f.fn_mtp {
+            // QW4-DFP-B2: `--fn-mtp-table` is the DFlash2 width table on a dflash2 boot
+            FnMtp::Off if super::super::df2spec::on(f) => return Ok(None),
             FnMtp::Off => {
                 ensure!(
                     f.fn_mtp_table.is_none(),
@@ -80,10 +85,13 @@ impl MtpLaw {
                 );
                 format!("1:{}", k + 1)
             }
-            FnMtp::Auto => f
-                .fn_mtp_table
-                .clone()
-                .unwrap_or_else(|| AUTO_TABLE.to_owned()),
+            FnMtp::Auto => f.fn_mtp_table.clone().unwrap_or_else(|| {
+                if f.conf_stop().is_ok_and(|c| c.on) {
+                    super::super::cstop::CONF_STOP_TABLE.to_owned()
+                } else {
+                    AUTO_TABLE.to_owned()
+                }
+            }),
         };
         let mut law = Self::parse(&text, f.fn_mtp_dynamic, f.fn_mtp == FnMtp::Auto)?;
         match f.fn_mtp_depth.as_str() {
@@ -101,13 +109,39 @@ impl MtpLaw {
             }
             x => anyhow::bail!("--fn-mtp-depth table | adaptive, not {x}"),
         }
+        let cs = f.conf_stop()?;
+        if cs.on {
+            ensure!(
+                f.fn_mtp == FnMtp::Auto,
+                "--fn-conf-stop on needs --fn-mtp auto"
+            );
+            ensure!(
+                !law.adaptive && !f.fn_mtp_dynamic,
+                "--fn-conf-stop on is a width law of its own: not with --fn-mtp-depth adaptive or \
+                 --fn-mtp-dynamic"
+            );
+            ensure!(
+                f.fn_mtp_conf_log.is_none() && !f.fn_mtp_chain_check,
+                "--fn-conf-stop on drives the issue-ahead round: not with the conf log or the \
+                 chain check (both run the round un-ahead)"
+            );
+            let c = law.table_width(1).saturating_sub(1);
+            ensure!(
+                (2..=super::super::cstop::MAX_PASSES).contains(&c),
+                "--fn-conf-stop on: the b1 table width {} (drafts 2..={} needed)",
+                c + 1,
+                super::super::cstop::MAX_PASSES
+            );
+            law.conf_stop = true;
+        }
         Ok(Some(law))
     }
 
+    /// QW4-DFP-A4b: the MTP drafter's own cap (`exec::WMAX` = MTP-4), not the boot's widest verify.
     /// FN92: the adaptive depth law's ceiling at bucket 1 (drafts), `None` when the arm is off.
     #[must_use]
     pub fn adaptive_ceil(&self) -> Option<u32> {
-        self.adaptive.then_some(super::super::exec::WMAX - 1)
+        self.adaptive.then_some(crate::flashnext::exec::WMAX - 1)
     }
 
     /// The widths a bucket's steps can run (the boot pre-captures each): the table's, or at
@@ -116,8 +150,46 @@ impl MtpLaw {
     pub fn widths_at(&self, bucket: u32) -> Vec<u32> {
         match self.adaptive_ceil() {
             Some(c) if bucket == 1 => (2..=c + 1).collect(),
+            _ if self.conf_stop && bucket == 1 => (2..=self.table_width(1)).collect(),
             _ => vec![self.table_width(bucket)],
         }
+    }
+
+    /// QW4-DFP-B1: the served DFlash2 width law (`--fn-spec dflash2`): the table (default
+    /// [`super::super::df2spec::DF2_TABLE`]) capped by the boot's widest
+    /// verify (`exec::wmax()`, Qwen4 8 = chain7), never the MTP layer's cap.
+    ///
+    /// # Errors
+    /// A table the parser refuses, a width past `exec::wmax()`, a table that never drafts.
+    pub fn df2(f: &FnFlags) -> anyhow::Result<MtpLaw> {
+        ensure!(
+            super::super::df2spec::drafter(f),
+            "QW4-DFP: the DFlash2 law needs --fn-spec dflash2 | auto-df2"
+        );
+        // QW4-DFP-B2: `--fn-mtp-table` overrides the DFlash2 table (the width sweep); B3: under
+        // `auto-df2` it is the MTP side's table, the DF2 side keeps its own
+        let text = f
+            .fn_mtp_table
+            .clone()
+            .filter(|_| !super::super::df2spec::auto(f))
+            .unwrap_or_else(|| super::super::df2spec::DF2_TABLE.to_owned());
+        let table = saber_sched::WidthByBatch::parse(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let cap = crate::flashnext::exec::wmax();
+        ensure!(
+            table.rows().iter().all(|r| r.1 <= cap),
+            "QW4-DFP: a DFlash2 width past the verify cap ({cap} rows): {text}"
+        );
+        ensure!(
+            table.rows().iter().any(|r| r.1 >= 2),
+            "QW4-DFP: a DFlash2 table that never drafts: {text}"
+        );
+        Ok(MtpLaw {
+            table,
+            dynamic: false,
+            auto: false,
+            adaptive: false,
+            conf_stop: false,
+        })
     }
 
     /// A law from its table text.
@@ -127,9 +199,12 @@ impl MtpLaw {
     pub fn parse(text: &str, dynamic: bool, auto: bool) -> anyhow::Result<MtpLaw> {
         let table = saber_sched::WidthByBatch::parse(text).map_err(|e| anyhow::anyhow!("{e}"))?;
         ensure!(
-            table.rows().iter().all(|r| r.1 <= super::super::exec::WMAX),
+            table
+                .rows()
+                .iter()
+                .all(|r| r.1 <= crate::flashnext::exec::WMAX),
             "an MTP width past the verify cap ({} rows): {text}",
-            super::super::exec::WMAX
+            crate::flashnext::exec::WMAX
         );
         ensure!(
             table.rows().iter().any(|r| r.1 >= 2),
@@ -140,6 +215,7 @@ impl MtpLaw {
             dynamic,
             auto,
             adaptive: false,
+            conf_stop: false,
         })
     }
 
@@ -180,6 +256,9 @@ impl std::fmt::Display for MtpLaw {
         )?;
         if let Some(c) = self.adaptive_ceil() {
             write!(f, " + the FN92 adaptive depth at b1 (1..={c})")?;
+        }
+        if self.conf_stop {
+            write!(f, " + the FN182 confidence stop at b1")?;
         }
         Ok(())
     }
@@ -283,6 +362,73 @@ pub fn dense_decide(
     {
         walk.tokens[j] = t;
         walk.lps[j] = lp;
+    }
+}
+
+/// QW4-W4: walk one slot's b1 tree verify rows (greedy `temp=0` and lossless sampled `temp>0` via
+/// `TreePlan::drawn_verdict`). Returns `(Walk, path_rows)` where `Walk.dense` is the undecided
+/// verify row index (if any) and `path_rows` are the accepted verify rows (`[0, ...]`).
+#[must_use]
+pub fn walk_tree_slot(
+    sampler: &std::sync::Arc<saber_serve::sampler::Sampler>,
+    rows: &[RowOut],
+    plan: &saber_engine::spec_tree::TreePlan,
+    s: &saber_sched::SlotSampling,
+) -> (Walk, Vec<usize>) {
+    let (params, pen, _) = super::super::serve::row_req(s);
+    let mut lps: Vec<Option<saber_serve::engine::SampledLogprobs>> = Vec::new();
+    let mut decide = |row: usize, depth: usize, path: &[i64]| -> Option<(i64, bool)> {
+        let row_out = rows.get(row)?;
+        let p32: Vec<u32> = path.iter().map(|&x| x as u32).collect();
+        let sj = sampling_at(s, depth, &p32);
+        let (tok, lp) = super::super::serve::sample(sampler, row_out, None, &params, &pen, &sj)?;
+        lps.push(lp);
+        Some((i64::from(tok), false))
+    };
+    let argmax = |row: usize| -> i64 { rows.get(row).map_or(0, |o| i64::from(o.top[0].0)) };
+    let dw = plan.drawn_verdict(&mut decide, &argmax);
+    let dense = dw.undecided_row();
+    let tokens: Vec<u32> = dw.verdict.committed.iter().map(|&t| t as u32).collect();
+    lps.resize(tokens.len(), None);
+    (
+        Walk {
+            tokens,
+            lps,
+            dense,
+        },
+        dw.verdict.path_rows,
+    )
+}
+
+/// QW4-W4: decide an undecided tree walk's last row from its DENSE logits.
+pub fn dense_decide_tree(
+    sampler: &saber_serve::sampler::Sampler,
+    walk: &mut Walk,
+    path_rows: &[usize],
+    row: &RowOut,
+    dense: Vec<f32>,
+    plan: &saber_engine::spec_tree::TreePlan,
+    s: &saber_sched::SlotSampling,
+) {
+    if walk.dense.take().is_none() {
+        return;
+    }
+    let depth = path_rows.len().saturating_sub(1);
+    let p32: Vec<u32> = path_rows[1..]
+        .iter()
+        .map(|&r| plan.tokens()[r] as u32)
+        .collect();
+    let sj = sampling_at(s, depth, &p32);
+    let (params, pen, _) = super::super::serve::row_req(s);
+    if let Some((t, lp)) =
+        super::super::serve::sample(sampler, row, Some(dense), &params, &pen, &sj)
+    {
+        if let Some(last) = walk.tokens.last_mut() {
+            *last = t;
+        }
+        if let Some(last_lp) = walk.lps.last_mut() {
+            *last_lp = lp;
+        }
     }
 }
 
@@ -464,19 +610,22 @@ pub(super) fn decode_mtp(
             } else {
                 0
             };
-            let theirs = rk
-                .peer
-                .exchange()
-                .xchg_bytes("fn.depth", &mine.to_le_bytes())?;
-            let d = if rk.rank == 0 {
-                mine
+            let d = if let Some(peer) = rk.peer.as_ref() {
+                let theirs = peer
+                    .exchange()
+                    .xchg_bytes("fn.depth", &mine.to_le_bytes())?;
+                if rk.rank == 0 {
+                    mine
+                } else {
+                    u32::from_le_bytes(
+                        theirs
+                            .get(..4)
+                            .and_then(|b| b.try_into().ok())
+                            .context("FN92: the leader's depth frame")?,
+                    )
+                }
             } else {
-                u32::from_le_bytes(
-                    theirs
-                        .get(..4)
-                        .and_then(|b| b.try_into().ok())
-                        .context("FN92: the leader's depth frame")?,
-                )
+                mine
             };
             c.follow(d as usize);
         }
@@ -543,7 +692,160 @@ pub(super) fn decode_mtp(
     }
     // FN56: a tier end deferred past the last step lands before the run's counters are read
     super::tier_flush(rk)?;
-    let _ = W;
+    let _ = geo_w();
+    Ok(res)
+}
+
+/// QW4-DFP-A3: rank 0's drafter round at (`anchor`, `pos`) -> the first `k` drafts (chain`k`),
+/// exchanged over the pair (rank 1 verifies rank 0's drafts). The host wall / device ms of the
+/// round + the exchange.
+fn df2_drafts(
+    rk: &mut Rank<'_, '_>,
+    recs: &PackRecs,
+    anchor: u32,
+    pos: u32,
+    k: usize,
+) -> anyhow::Result<(Vec<u32>, f64, f64)> {
+    let t = Instant::now();
+    let (mine, dev) = match rk.df2.as_mut() {
+        Some(d) => {
+            let v = d.draft_b(recs, &[(0, anchor, u64::from(pos))], k, &[])?;
+            (v.into_iter().next().unwrap_or_default(), d.round_dev_ms)
+        }
+        None => (vec![0u32; k], 0.0),
+    };
+    let Some(peer) = rk.peer.as_ref() else {
+        return Ok((mine, t.elapsed().as_secs_f64() * 1e3, dev));
+    };
+    let b: Vec<u8> = mine.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let theirs = peer.exchange().xchg_bytes("qw4dfp.drafts", &b)?;
+    let d = if rk.rank == 0 {
+        mine
+    } else {
+        ensure!(theirs.len() == 4 * k, "QW4-DFP: the leader's drafts frame");
+        theirs
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    Ok((d, t.elapsed().as_secs_f64() * 1e3, dev))
+}
+
+/// QW4-DFP-A3: the DFlash2 loop at b1 (greedy): verify anchor + 4 drafts (w5 = chain4) through the
+/// MTP verify step's path (width-1 class, GDN snapshots / rollback, PLE history) + the host walk,
+/// then the accepted rows' taps into the drafter's context and the next round. The MTP layer is off.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_df2(
+    rk: &mut Rank<'_, '_>,
+    em: &mut Emitter<'_>,
+    ple: &mut PleTier,
+    ph: &PleHash,
+    recs: &PackRecs,
+    lives: &mut [Live],
+    n: u32,
+    f: &FnFlags,
+    gr: &mut Graphs,
+    dp: &mut usize,
+    group: &[&Prompt],
+) -> anyhow::Result<Decoded> {
+    let b = lives.len();
+    ensure!(
+        b == 1,
+        "QW4-DFP-A3: the DFlash2 loop runs b1 only (--fn-conc 1)"
+    );
+    let bucket = bucket_for(b);
+    let w = super::super::df2spec::A3_W;
+    let wu = w as usize;
+    let want = n.saturating_sub(1) as usize;
+    let mut res = Decoded {
+        acc: Vec::new(),
+        widths: Vec::new(),
+        mtp: vec![Vec::new(); b],
+        mtp_ms: Vec::new(),
+        ids: vec![Vec::new(); b],
+        tops: vec![Vec::new(); b],
+        probes: vec![Vec::new(); b],
+        shas: vec![Vec::new(); b],
+        steps: Vec::new(),
+    };
+    let (d0, h0, v0) = df2_drafts(rk, recs, lives[0].next, lives[0].len, wu - 1)?;
+    let mut drafts = vec![d0];
+    res.mtp_ms.push((h0, v0));
+    while res.ids[0].len() < want {
+        let ti = Instant::now();
+        res.mtp[0].push(drafts[0].clone());
+        let reqs: Vec<RowReq> = (0..bucket as usize * wu)
+            .map(|r| {
+                let (i, t) = (r / wu, r % wu);
+                ref_req(
+                    group.get(i).copied(),
+                    1 + res.ids.get(i).map_or(0, Vec::len) + t,
+                )
+            })
+            .collect();
+        let pos0 = lives[0].len;
+        let (outs, stat) = decode_step(
+            rk, em, ple, ph, recs, lives, bucket, *dp, gr, f, &reqs, w, &drafts,
+        )?;
+        *dp = 1 - *dp;
+        let lv = &mut lives[0];
+        let rows = &outs[..wu];
+        let am: Vec<u32> = rows.iter().map(|o| o.top[0].0).collect();
+        let a = greedy_walk(&drafts[0], &am);
+        for t in 0..=a as usize {
+            if res.ids[0].len() < want {
+                res.ids[0].push(am[t]);
+                res.tops[0].push(rows[t].top[..TOPK].to_vec());
+                res.probes[0].push((rows[t].lse, rows[t].probe.clone()));
+                res.shas[0].push(rows[t].sha.clone());
+            }
+        }
+        let mut c = lv.ctx;
+        for &d in &drafts[0][..a as usize] {
+            let _ = ph.ids_step(&mut c, &[d]);
+        }
+        lv.ctx = c;
+        lv.len += a + 1;
+        lv.next = am[a as usize];
+        lv.ple_at = *dp;
+        lv.naccept = a + 1;
+        lv.drop = w - 1 - a;
+        let (anchor, apos) = (lv.next, lv.len);
+        res.acc.push(vec![a]);
+        res.widths.push(w);
+        res.steps.push(stat);
+        if res.ids[0].len() >= want {
+            break;
+        }
+        // the drafter: compacted graph-captured append chained behind verify, then the next block
+        let ta = Instant::now();
+        if let Some(d) = rk.df2.as_mut() {
+            d.append_b(
+                u64::from(w),
+                &[(0, pos0, 0, u64::from(a) + 1)],
+                Some(&rk.dev.stream),
+                None,
+                true,
+            )?;
+        }
+        let ah = ta.elapsed().as_secs_f64() * 1e3;
+        let (dn, rh, rdev) = df2_drafts(rk, recs, anchor, apos, wu - 1)?;
+        let adev = rk.df2.as_ref().map_or(0.0, |d| d.append_dev_ms);
+        drafts = vec![dn];
+        res.mtp_ms.push((ah + rh, adev + rdev));
+        iter_census(&mut res, ti, (ah + rh, adev + rdev), 0.0);
+        if let Some(s) = res.steps.last_mut() {
+            s.host.insert("df2_append_host", ah);
+            s.host.insert("df2_append_dev", adev);
+            s.host.insert("df2_round_host", rh);
+            s.host.insert("df2_round_dev", rdev);
+        }
+        ensure!(
+            lives.iter().all(|l| l.len + w <= rk.max_ctx),
+            "QW4-DFP: a sequence reached the pools' context"
+        );
+    }
+    super::tier_flush(rk)?;
     Ok(res)
 }
 
@@ -754,7 +1056,7 @@ mod tests {
                 .collect()
         };
         let nb = i64::from(nb);
-        let ring = crate::flashnext::exec::RING as i64;
+        let ring = crate::flashnext::exec::ring() as i64;
         let pwu = pool_w.max(w as u32) as usize;
         let mut t = vec![std::collections::BTreeSet::new(); b];
         for (r, x) in get("slot", b * w, 8).into_iter().enumerate() {
@@ -820,6 +1122,7 @@ mod tests {
                 live,
                 pad: Some(SPARE),
                 idx: None,
+                tail: None,
             };
             let (tb, offs) = ChunkConsts::host_verify_at(&pos, w, &na, &dr, nb, pool_w, law);
             let t = touched(&tb, &offs, b, wu, nb, pool_w);
@@ -881,6 +1184,7 @@ mod tests {
                         live: l2,
                         pad: Some(SPARE),
                         idx: None,
+                        tail: None,
                     },
                 );
                 assert_eq!(o2, offs, "live {l2}: the table layout moved");
@@ -897,6 +1201,7 @@ mod tests {
                 live,
                 pad: None,
                 idx: None,
+                tail: None,
             };
             let (tc, oc) = ChunkConsts::host_verify_at(&pos, w, &na, &dr, nb, pool_w, ctl);
             let tcl = touched(&tc, &oc, b, wu, nb, pool_w);

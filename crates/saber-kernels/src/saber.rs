@@ -584,6 +584,9 @@ pub fn plugin_for(symbol: &str) -> Result<&'static str> {
         Ok("saber_ar_wht_wpar")
     } else if symbol.starts_with("saber_ar_oneshot_") && symbol.ends_with(AR_CHECK_SUFFIX) {
         Ok("saber_ar_wht_chk")
+    } else if symbol.starts_with("sar_dw6_") {
+        // Q27-WAVE2: the one-shot's DMA-wire halves' own object.
+        Ok("saber_ar_dw6s")
     } else if symbol.starts_with("saber_ar_split_2rank_wht") {
         // P27-1d: the split rotated all-reduce's own object.
         Ok("saber_ar_wht_split")
@@ -3414,12 +3417,18 @@ pub fn tree_gdn_advance_like(update: &LaunchDescriptor) -> Result<LaunchDescript
             ))),
         }
     };
-    if !update.kernel.starts_with("p27_gdn_tree_f16s_k128_v128") {
+    // DF16: the 16-row tree update (`p27_tree_gdn16`, TM 16) flushes through its own advance
+    // (the same body at TM 16, the 16-row record's strides from the update's immediates).
+    let (plugin, kernel) = if update.kernel.starts_with("p27_gdn_tree_f16s_k128_v128") {
+        ("p27_tree_gdn", "p27_gdn_tree_advance_f16s_k128_v128")
+    } else if update.kernel.starts_with("p27_gdn_tree16_f16s_k128_v128") {
+        ("p27_tree_gdn16", "p27_gdn_tree16_advance_f16s_k128_v128")
+    } else {
         return Err(Error::Rule(format!(
             "gdn_tree_advance: built for the f16 stored state at k128 v128, not `{}`",
             update.kernel
         )));
-    }
+    };
     let (args, bytes) = KArgs::new(abi::SIG_P27_GDN_TREE_ADVANCE)
         .buf("state")
         .i64(imm("st_slot")?)
@@ -3433,8 +3442,8 @@ pub fn tree_gdn_advance_like(update: &LaunchDescriptor) -> Result<LaunchDescript
         .finish()?;
     Ok(LaunchDescriptor {
         op: "gdn_tree_advance".into(),
-        plugin: "p27_tree_gdn".into(),
-        kernel: "p27_gdn_tree_advance_f16s_k128_v128".into(),
+        plugin: plugin.into(),
+        kernel: kernel.into(),
         grid: [1, update.grid[1], 1],
         block: [256, 1, 1],
         shared_bytes: 0,
@@ -3654,6 +3663,168 @@ pub fn ar_wht_split(
         n_launches: 1,
     };
     Ok((push, reduce))
+}
+
+/// Q27-WAVE2: the buffer names [`ar_dw6_form`]'s descriptors bind beyond the one-shot's `in` /
+/// `out` (the engine's DMA leg binds them per call).
+pub const DW6_SEND: &str = "dw6.send";
+/// The local pack (one a slot parity).
+pub const DW6_PACK: &str = "dw6.pack";
+/// The receive window slot (the peer's send slot as pulled).
+pub const DW6_WIN: &str = "dw6.win";
+/// The send slot's pulled word.
+pub const DW6_PULLED: &str = "dw6.pulled";
+/// The slab's flag word.
+pub const DW6_FLAG: &str = "dw6.flag";
+/// The ack ticket's counter word.
+pub const DW6_CTR: &str = "dw6.ctr";
+/// The ack word.
+pub const DW6_ACK: &str = "dw6.ack";
+
+/// **Q27-WAVE2: the wht6 one-shot split at its flag for the DMA wire** -- what the engine's `q27dw`
+/// leg launches in place of `oneshot`: `encode` (the one-shot's push into this rank's send slot +
+/// the local pack, waiting the slot's pulled word itself), `wb` (one wave's system-scope release),
+/// `decode` (the one-shot's reduce over the pulled window slot, waiting the flag itself, the last
+/// workgroup writing the ack). Byte-equal to the one-shot by construction (the same `push_chunk` /
+/// `reduce_chunk` at the same template arguments and chunk ownership; Q27-WAVE's oracle).
+#[derive(Debug, Clone)]
+pub struct Dw6Form {
+    /// The encode (scalars `ps` patched per call by [`Dw6Form::with_values`]).
+    pub encode: LaunchDescriptor,
+    /// The one-wave release.
+    pub wb: LaunchDescriptor,
+    /// The decode (scalars `fs` / `as` patched per call).
+    pub decode: LaunchDescriptor,
+    /// The wire message's bytes: payload, then the bf16 scales at `scale_off` (both on the 4 KiB
+    /// grid).
+    pub wire_bytes: u64,
+    /// Where the scales start (in the slot and in the pack).
+    pub scale_off: u64,
+    /// The local pack's bytes (payload + f32 scales at `scale_off`).
+    pub pack_bytes: u64,
+}
+
+impl Dw6Form {
+    /// The per-call scalars: the encode's pulled value, the decode's flag and ack values.
+    pub fn with_values(
+        &self,
+        ps: u32,
+        fs: u32,
+        acks: u32,
+    ) -> Result<(LaunchDescriptor, LaunchDescriptor)> {
+        let set = |d: &LaunchDescriptor, name: &str, v: u32| -> Result<LaunchDescriptor> {
+            let mut d = d.clone();
+            let slot = d
+                .args
+                .iter_mut()
+                .find(|a| a.name == name)
+                .ok_or_else(|| Error::Rule(format!("{}: no `{name}`", d.kernel)))?;
+            slot.value = ArgValue::I32 {
+                ival: i64::from(v as i32),
+            };
+            Ok(d)
+        };
+        let enc = set(&self.encode, "ps", ps)?;
+        let dec = set(&set(&self.decode, "fs", fs)?, "as", acks)?;
+        Ok((enc, dec))
+    }
+}
+
+/// Q27-WAVE2: [`Dw6Form`] for `oneshot` (the served wht6 one-shot, `kNoCheck`; the race-check twin,
+/// the wave-parallel body and every other family are refused by name: the halves are derived from
+/// `rot_oneshot<6, kBf16, kPerBlock, kNoCheck>` alone).
+pub fn ar_dw6_form(oneshot: &LaunchDescriptor) -> Result<Dw6Form> {
+    if oneshot.kernel != AR_WPAR_SOURCE {
+        return Err(Error::Rule(format!(
+            "q27dw: `{}` is not the wht6 one-shot `{AR_WPAR_SOURCE}` the DMA halves are derived from",
+            oneshot.kernel
+        )));
+    }
+    let value = |name: &str| -> Result<ArgValue> {
+        oneshot
+            .arg(name)
+            .map(|s| s.value.clone())
+            .ok_or_else(|| Error::Rule(format!("{}: no `{name}` to carry", oneshot.kernel)))
+    };
+    let int = |name: &str| -> Result<u64> {
+        match value(name)? {
+            ArgValue::I32 { ival } | ArgValue::I64 { ival } if ival > 0 => Ok(ival as u64),
+            v => Err(Error::Rule(format!("{}: `{name}` = {v:?}", oneshot.kernel))),
+        }
+    };
+    let n_groups = int("n_groups")?;
+    let n_chunks = int("n_chunks")?;
+    // 6 bits a value, 64 values a group: 48 B of payload a group; bf16 scales on the wire, f32 in
+    // the pack -- each region on the wire's 4 KiB grid
+    let payload = n_groups * 48;
+    let scale_off = payload.next_multiple_of(4096);
+    let wire_bytes = (scale_off + n_groups * 2).next_multiple_of(4096);
+    let pack_bytes = (scale_off + n_groups * 4).next_multiple_of(4096);
+    let mut enc = KArgs::new(abi::SIG_SAR_DW6_ENCODE);
+    enc.values.push(value("in")?);
+    let (enc_args, enc_bytes) = enc
+        .buf(DW6_SEND)
+        .buf(DW6_PACK)
+        .i32(n_groups as i64)
+        .i32(n_chunks as i64)
+        .i64(scale_off as i64)
+        .buf(DW6_PULLED)
+        .i32(0)
+        .finish()?;
+    let mut dec = KArgs::new(abi::SIG_SAR_DW6_DECODE)
+        .buf(DW6_WIN)
+        .buf(DW6_PACK);
+    dec.values.push(value("out")?);
+    let (dec_args, dec_bytes) = dec
+        .i32(n_groups as i64)
+        .i32(n_chunks as i64)
+        .i64(scale_off as i64)
+        .buf(DW6_FLAG)
+        .i32(0)
+        .buf(DW6_CTR)
+        .buf(DW6_ACK)
+        .i32(0)
+        .finish()?;
+    let (wb_args, wb_bytes) = KArgs::new(abi::SIG_SAR_DW6_WB).finish()?;
+    let d = |kernel: &str,
+             grid: [u32; 3],
+             block: [u32; 3],
+             args: Vec<Slot>,
+             bytes: u32|
+     -> Result<LaunchDescriptor> {
+        Ok(LaunchDescriptor {
+            op: "allreduce_wht_dw6".into(),
+            plugin: plugin_for(kernel)?.into(),
+            kernel: kernel.into(),
+            grid,
+            block,
+            shared_bytes: 0,
+            kernarg_bytes: bytes,
+            args,
+            workspaces: Vec::new(),
+            n_launches: 1,
+        })
+    };
+    Ok(Dw6Form {
+        encode: d(
+            "sar_dw6_encode_dw",
+            oneshot.grid,
+            oneshot.block,
+            enc_args,
+            enc_bytes,
+        )?,
+        wb: d("sar_dw6_wb", [1, 1, 1], [32, 1, 1], wb_args, wb_bytes)?,
+        decode: d(
+            "sar_dw6_decode_dw",
+            oneshot.grid,
+            oneshot.block,
+            dec_args,
+            dec_bytes,
+        )?,
+        wire_bytes,
+        scale_off,
+        pack_bytes,
+    })
 }
 
 // ------------------------------------------------------------------------ the row bands

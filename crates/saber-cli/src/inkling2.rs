@@ -160,6 +160,19 @@ pub const INK58_CONTROL: &str = "--ink-p58 none";
 /// `ink60_f16_{nv,mx}_g*`: the block scale folded into the f16 weight at LDS staging (exact), one f32
 /// WMMA accumulation over K instead of a zero-started fp8 WMMA + one FMA a group.
 pub const DEFAULT_INK60: &str = "none";
+/// INK-NUM: `--ink-num` -- the prefill NUMERICS study arms (`hip/ink_num.hip`; `none` = off, THE DEFAULT
+/// and the control): `q<Q>p<V>` = the global + local `ink_fa35_wm128` launches on `ink_num_fa_q<Q>p<V>`
+/// (Q 1 = fp8 e4m3 QK^T, 2 = int8 QK^T, per-row q / per-key k scales; V 1 = fp8 PV, 2 = u8 x int8 PV,
+/// per-key v scales; 0 = the parent's dtype); `i8r` = the W8A8 trunk with ONE activation scale a row
+/// (`ink_num_q8r` + `ink_num_i8r_m2n1_g4x4_b` on the trunk8 record, no requant) wherever INK58's tile runs.
+/// INK-ROTF (2026-11-30, the user's approval on a clean confirmation round; LEDGER INK-ROTF): THE DEFAULT is
+/// `i8r,r256` = INK-ROT's per-row trunk on block-Hadamard-256-rotated rows (`ink_rot_q8r_h256` + the per-row
+/// `_b` GEMM on the `inkrot-h256` overlay, `tools/pack/build_inkrot_overlay.py`; engages at >= 128 rows).
+/// A missing overlay, or one whose records do not bind (sha256) to the served pack, STANDS DOWN to `none`
+/// with one loud `INKROT FALLBACK` boot line (never FATAL). [`INKROT_CONTROL`] = the rollback.
+pub const DEFAULT_INK_NUM: &str = "i8r,r256";
+/// INK-ROTF: the pre-flip prefill numerics (`none`: the per-tensor W8A8 trunk) = the rollback.
+pub const INKROT_CONTROL: &str = "--ink-num none";
 /// INK61: `--ink-p61` -- the byte-equal prefill stack (`hip/ink_p61.hip`; letters, `none` = off, the
 /// control): `a` = the MXFP8 expert GEMMs on INK37's 64-row tile (`ink61_mx8_tm4_n2_g*`), `b` = the
 /// prefill router + the MoE act quant in one launch (`ink61_route_q8_e128_r4`); `all` = every letter.
@@ -209,11 +222,65 @@ pub const DEFAULT_INK_DRAFT_VOCAB: u64 = 32_768;
 pub const DEFAULT_INK_DRAFT_GEMV: &str = "sk";
 /// INK22: INK21's stacked arm C as the serve defaults (INK26: the user's flip; the control =
 /// [`INK22_CONTROL`]).
-pub const DEFAULT_INK_MTP_BATCH: &str = "2:2,4:2,8:2";
+/// INK-NSLOTFLIP: the batched table drafts 7 at every live count (`2:7,4:7,8:7`, the scheduler's
+/// depth-7 reservation) and the heterogeneous round spreads [`DEFAULT_INK_MTP_HET`] = 24 verify
+/// rows by the running-product top-1 probability (INK-NSLOT's arm: byte-equal smoke / conc law
+/// 72 / 72 / needle / logprobs, BetterBench conc-8 +7.9 % disjoint, single tied over 8 pairs,
+/// 0 % KV; the user's call 2026-12-03; LEDGER INK-NSLOT, INK-NSLOTFLIP); [`INKNSLOT_CONTROL`] =
+/// the rollback (INK22's uniform depth-2 table). Under DSpark the het round stands down by name
+/// and the default table goes back to [`INKNSLOT_CONTROL_BATCH`] with it ([`InkFlags::resolved`]).
+pub const DEFAULT_INK_MTP_BATCH: &str = "2:7,4:7,8:7";
+pub const DEFAULT_INK_MTP_HET: u64 = 24;
+/// INK-NSLOTFLIP: the pre-flip batched table (INK22's uniform depth 2) and the rollback by flag.
+pub const INKNSLOT_CONTROL_BATCH: &str = "2:2,4:2,8:2";
+pub const INKNSLOT_CONTROL: &str = "--ink-mtp-batch 2:2,4:2,8:2 --ink-mtp-het 0";
 pub const DEFAULT_INK_DRAFT_MM: &str = "wmma";
 /// INK30: + `r1` (INK28's one-workgroup route, widened to <= 32 rows by INK30; flipped on the
 /// h3-h6 BetterBench pairs; the control = `--ink-fuse all17,cl8`).
-pub const DEFAULT_INK_FUSE: &str = "all17,cl8,r1";
+/// INKP30R: + `p30` (INK30's DPP / permlanex16 twins of ink_xsd, ink_xsdc, ink_combine_push,
+/// ink_msg_z3, ink_msg_out3n; byte-equal, re-gated on main c4050f0d; LEDGER INKP30R);
+/// [`INKP30R_CONTROL`] = the rollback (INK30's default, the shipped parents).
+/// INKL1: + `l1` (the NVFP4 MoE back half in two launches at the decode tile, `ink_l1`: gate_up +
+/// SwiGLU epilogue + ticketed quant, down + combine + push by the last local route; byte-equal,
+/// gated on main 77698324; LEDGER INKL1); [`INKL1_CONTROL`] = the rollback (the four-launch chain).
+/// FN-MQFLAT: + `mq` (`ink_l1mq`: INKL1's back half on GLOBAL weight addressing, A staged first branchless, LDS-only
+/// slab barriers; byte-equal, gated on main 9c5fefba; LEDGER FN-MQFLAT); [`INKMQ_CONTROL`] = the rollback (INKL1's
+/// default, the shipped ink_l1).
+/// INK-S2: + `l2,gv,g2` (the decode visit's MoE scratch outside the zeroed region + the 8-bit trunk GEMVs on gv's
+/// branchless staging and g2's split row-chain walk; byte-equal, gated on main 6ec52941; LEDGER INK-S2);
+/// [`INKS2_CONTROL`] = the rollback (FN-MQFLAT's default).
+/// INK-MSG2: + `mg` (the prefill message gate in one launch, `ink_mg_t16_n768`, above MG_MIN_ROWS = 127 rows;
+/// byte-equal, gated on inkmsg2 281ca156; LEDGER INK-MSG2); [`INKMSG_CONTROL`] = the rollback (INK-S2's default).
+/// DMA-WIRE2: + `dw` (the TP2 prefill reduces of >= 256 rows on the pulled SDMA wire, `saber_hip::DmaWire` +
+/// `ink_dw`; byte-equal to ink_xw55_c16, prefill +2.2..+2.7 % at 16k / 32K, gated on dmawire a2305634; LEDGER
+/// DMA-WIRE2); [`DMAWIRE_CONTROL`] = the rollback (INK-MSG2's default). Stands down by name on one card.
+/// INK-WVFLIP: + `wv` (INK-WAVE2's served cross-chunk wavefront: two grid prefill chunks of the lone admitted
+/// sequence a pair, phase-interleaved on the `dw` wire, the scheduler's 2 x chunk rung only while nothing decodes;
+/// byte-equal served, prefill +4.2..+5.4 % at 4k..32K, update p99 / TTFT / conc-8 tied, single decode -1.30 %
+/// pooled = the user's accepted trade (2026-12-01, "flip it on"), gated on inkwave2 b21e53a9; LEDGER INK-WAVE2,
+/// INK-WVFLIP); [`INKWAVE_CONTROL`] = the rollback (DMA-WIRE2's default). Rides `dw`: stands down by name with it.
+/// INK-FRFLIP: + `fr` (INK-FAR's prefill attention restage: the wm128 launches on `ink_far_db128`; byte-equal 23 / 23
+/// on card 1 and pfc 0 differ, served prefill +3.3 % (16k) / +4.9 % (32K) over 4 pairs, decode untouched, 0 VRAM;
+/// the user's call (2026-12-02, "yes, flip fr so its default"), gated on inkfar; LEDGER INK-FAR, INK-FRFLIP);
+/// [`INKFAR_CONTROL`] = the rollback (INK-WVFLIP's default).
+pub const DEFAULT_INK_FUSE: &str = "all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg,dw,wv,fr";
+pub const INKP30R_CONTROL: &str = "--ink-fuse all17,cl8,r1";
+/// INKL1: the four-launch MoE back half (the control of `l1` = the rollback; INKP30R's default).
+pub const INKL1_CONTROL: &str = "--ink-fuse all17,cl8,r1,p30";
+/// FN-MQFLAT: the FLAT-addressed ink_l1 back half (the control of `mq` = the rollback; INKL1's default).
+pub const INKMQ_CONTROL: &str = "--ink-fuse all17,cl8,r1,p30,l1";
+/// INK-S2: the stack without `l2,gv,g2` (the control of the INK-S2 flip = the rollback; FN-MQFLAT's default).
+pub const INKS2_CONTROL: &str = "--ink-fuse all17,cl8,r1,p30,l1,mq";
+/// INK-MSG2: the stack without `mg` (the control of the INK-MSG2 flip = the rollback; INK-S2's default).
+pub const INKMSG_CONTROL: &str = "--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2";
+/// DMA-WIRE2: the stack without `dw` (the control of the DMA-WIRE2 flip = the rollback; INK-MSG2's default).
+pub const DMAWIRE_CONTROL: &str = "--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg";
+/// INK-WVFLIP: the stack without `wv` (the control of the INK-WVFLIP flip = the rollback; DMA-WIRE2's default):
+/// gives back INK-WAVE2's +4.2..+5.4 % prefill for its -1.30 % single decode and the second arena (+2.07 GiB a card).
+pub const INKWAVE_CONTROL: &str = "--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg,dw";
+/// INK-FRFLIP: the stack without `fr` (the control of the INK-FRFLIP flip = the rollback; INK-WVFLIP's default):
+/// the prefill attention back on `ink_fa35_wm128` (gives back INK-FAR's +3.3 / +4.9 % prefill at 16k / 32K).
+pub const INKFAR_CONTROL: &str = "--ink-fuse all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg,dw,wv";
 pub const DEFAULT_INK_BATCH_PLAIN: &str = "rel,first3";
 pub const DEFAULT_INK_BATCH_APPEND: &str = "graph,pfmm";
 /// INK26: the pre-flip serve defaults as flags (the rollback / the paired control E): INK22's five
@@ -314,7 +381,8 @@ pub struct InkFlags {
     /// INK20: the serve plane's batched speculation (`--ink-serve`): drafts a verify by live
     /// count, `B:K,...` (e.g. `2:2,4:2,8:2`; a live count takes the largest entry <= it, K 0 =
     /// plain decode); every live sequence keeps its own drafter context and the step runs ONE
-    /// multi-sequence verify. INK22: **`2:2,4:2,8:2` IS THE DEFAULT** (stands down by name at
+    /// multi-sequence verify. INK22: `2:2,4:2,8:2` was the default; INK-NSLOTFLIP:
+    /// **`2:7,4:7,8:7` IS THE DEFAULT** (with `--ink-mtp-het 24`; stands down by name at
     /// `--ink-serve-seqs 1`); `off` (or empty) = OFF, the control (drafts only at one live)
     #[arg(long, default_value = DEFAULT_INK_MTP_BATCH)]
     pub ink_mtp_batch: String,
@@ -337,6 +405,18 @@ pub struct InkFlags {
     /// table's K and to 32 multi-verify rows). The walk is unchanged (the MTP law)
     #[arg(long, default_value = "off")]
     pub ink_mtp_bgate: String,
+    /// INK-NSLOT: the HETEROGENEOUS batched round (INK-NSLOTFLIP: 24 = THE DEFAULT; 0 = INK20's
+    /// uniform depth, the control, `INKNSLOT_CONTROL`): `--ink-mtp-het R` drafts every live
+    /// sequence at depth 7 in the one
+    /// batched drafter pass and verifies R rows in all (2..=32; a live count with fewer possible
+    /// rows verifies them all) in ONE multi verify, the rows spread over the sequences by the
+    /// drafts' running-product top-1 probability (the largest first, every sequence >= its
+    /// anchor row). Needs the DFlash2 drafter and a batched table whose K covers 7
+    /// (`--ink-mtp-batch 2:7,4:7,8:7`: the scheduler's reservation). The walk is unchanged.
+    /// Under DSpark it stands down by name (`InkFlags::resolved`); without batched speculation
+    /// (`--ink-mtp-batch off`, one slot) it stands down at the serve boot.
+    #[arg(long, default_value_t = DEFAULT_INK_MTP_HET)]
+    pub ink_mtp_het: u64,
     /// INK23: the serve plane's prompt-prefix cache: N nodes a rank (1..16), each one sequence's
     /// whole cross-token state at a prompt cut (every visit's KV pages + conv states, the
     /// drafter's context); a prompt reloads the longest stored proper prefix and stores its cut
@@ -519,7 +599,8 @@ pub struct InkFlags {
     /// fused form, `ink_xsdc`) + `rt` (the route tail per row, `ink_route_fused_rt`)); `all11` =
     /// the control; `g16` = the 8-bit GEMVs on the 16-wide tile at every N (an arm)
     /// INK22: the default is `all17,cl8` (+ the 2..8-row GEMVs on the column-lane GEMM); `all17`
-    /// = the control
+    /// = the control. INK30: + `r1`; INKP30R: + `p30` (`all17,cl8,r1` = the rollback);
+    /// INKL1: + `l1` (`all17,cl8,r1,p30` = the rollback)
     #[arg(long, default_value = DEFAULT_INK_FUSE)]
     pub ink_fuse: String,
     /// INK15: the prefill GEMMs (M > 8 rows): `pf` = `ink_pf`'s re-tiles (the parents' order, a
@@ -578,6 +659,9 @@ pub struct InkFlags {
     /// INK60: the f16 scale-folded MoE prefill GEMM (`DEFAULT_INK60` = none = the control): f16
     #[arg(long = "ink-p60", default_value = DEFAULT_INK60)]
     pub ink60: String,
+    /// INK-NUM / INK-ROTF: prefill numerics (`DEFAULT_INK_NUM` = i8r,r256; `none` = the rollback): q1p0 | q1p1 | q2p0 | q2p1 | q2p2 | q0p1, i8r | i8c, r128 | r256
+    #[arg(long = "ink-num", default_value = DEFAULT_INK_NUM)]
+    pub ink_num: String,
     /// INK61: the byte-equal prefill stack (`DEFAULT_INK61` = ab; `none` = the control): letters a | b, all
     #[arg(long = "ink-p61", default_value = DEFAULT_INK61)]
     pub ink61: String,
@@ -596,6 +680,12 @@ pub struct InkFlags {
     /// INK60: the reference's top-20 ids a position (`<dir>/<id>.i32`, [rows, 20] i32 little-endian)
     #[arg(long)]
     pub ink_pfk_ref: Option<PathBuf>,
+    /// INK-WAVE (a PRICING probe, never served): `nowait` = the DMA wire's consumers never wait their
+    /// slab (the copy runs beside the compute, its rows unread: garbage numerics, the wavefront's ceiling
+    /// with the copy engine's co-runner tax), `nowire` = `nowait` without the copy (the tax's control);
+    /// `none` = off (the default)
+    #[arg(long, hide = true, default_value = "none")]
+    pub ink_wave_probe: String,
     /// INK54: serve-plane scheduling arms (`DEFAULT_INK54` = none = the control): il<N>
     #[arg(long = "ink-p54", default_value = DEFAULT_INK54)]
     pub ink54: String,
@@ -645,6 +735,10 @@ pub struct InkFlags {
     /// INK14: the 8-bit trunk overlay (`ink14-trunk8/1`; default `<pack>/trunk8`)
     #[arg(long)]
     pub ink_trunk8_dir: Option<PathBuf>,
+    /// INK-ROT: the requantized overlay of `--ink-num i8c` / `r<B>` (`inkrot-overlay/1`; default
+    /// `<pack>/inkrot-<none|h128|h256>`); read only by those arms
+    #[arg(long)]
+    pub ink_rot_dir: Option<PathBuf>,
     /// INK7: the cross-visit arena (MiB)
     #[arg(long, default_value_t = 1_024)]
     pub ink_pass_mib: u64,
@@ -780,6 +874,33 @@ impl InkFlags {
         if f.ink_drafter == "dspark" {
             f.ink_dflash2_path = None;
         }
+        // INK-NSLOTFLIP: the heterogeneous round reads the DFlash2 walk's per-sequence top-1
+        // probabilities (`drafts_multi_conf`); under DSpark it stands down by name and the
+        // default table goes back to INK-NSLOT's control table with it, so `INK51_CONTROL`
+        // rolls the drafter back to its pre-flip batched round (the harness: silent, unused)
+        if f.ink_drafter != "dflash2" && f.ink_mtp_het > 0 {
+            let table = f.ink_mtp_batch == DEFAULT_INK_MTP_BATCH;
+            if f.ink_serve.is_some() {
+                said.push(format!(
+                    "INKNSLOT het: --ink-mtp-het {} STANDS DOWN (drafter {}: only the DFlash2 \
+                     walk reports every sequence's top-1 probabilities){}",
+                    f.ink_mtp_het,
+                    f.ink_drafter,
+                    if table {
+                        format!(
+                            "; --ink-mtp-batch {DEFAULT_INK_MTP_BATCH} -> \
+                             {INKNSLOT_CONTROL_BATCH} with it"
+                        )
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+            f.ink_mtp_het = 0;
+            if table {
+                f.ink_mtp_batch = INKNSLOT_CONTROL_BATCH.into();
+            }
+        }
         let draft = pack_dir.join("draft");
         let has_draft = draft.join("manifest.json").is_file();
         if f.ink_mtp.is_none() && !has_draft {
@@ -854,6 +975,7 @@ impl Default for InkFlags {
             ink_mtp_batch: DEFAULT_INK_MTP_BATCH.into(),
             ink_mtp_gate: "auto".into(),
             ink_mtp_bgate: "off".into(),
+            ink_mtp_het: DEFAULT_INK_MTP_HET,
             ink_prefix_cache: 0,
             ink_prefix_min: 64,
             ink_prefix_cache_verify: false,
@@ -907,11 +1029,13 @@ impl Default for InkFlags {
             ink55: DEFAULT_INK55.into(),
             ink58: DEFAULT_INK58.into(),
             ink60: DEFAULT_INK60.into(),
+            ink_num: DEFAULT_INK_NUM.into(),
             ink61: DEFAULT_INK61.into(),
             ink62: DEFAULT_INK62.into(),
             ink_p62_routes: false,
             ink_pfk: 0,
             ink_pfk_ref: None,
+            ink_wave_probe: "none".into(),
             ink54: DEFAULT_INK54.into(),
             ink43: DEFAULT_INK43.into(),
             ink_p43_trace: false,
@@ -923,6 +1047,7 @@ impl Default for InkFlags {
             ink_chunk: 1_024,
             ink_trunk: None,
             ink_trunk8_dir: None,
+            ink_rot_dir: None,
         }
     }
 }
@@ -963,6 +1088,9 @@ pub struct Pack {
     pub ckpt: PathBuf,
     pub cfg: Inkling2Config,
     pub plan_sha256: String,
+    /// Native `.fitq` backing when opened directly from an Inkling 2 `.fitq` container (zero disk
+    /// repack). `None` for legacy `ink1-pack/1` / `ink6-pack/1` packs.
+    pub fitq: Option<Arc<saber_mem::fitq::FitqFile>>,
 }
 
 /// HF3: the directory a downloaded pack ships its checkpoint subset in (the dense records'
@@ -994,7 +1122,72 @@ pub fn resolve_ckpt(pack: &Path, recorded: &Path) -> anyhow::Result<(PathBuf, &'
 }
 
 /// Read the pack's manifest + its checkpoint's config; re-derive the plan and check its sha256.
+/// When `dir` is a native `.fitq` file or `.fitq` model directory (no `manifest.json`), opens
+/// directly from the `.fitq` container with zero disk repack (supporting both TP=1 and TP=2).
 pub fn open_pack(dir: &Path, tp: u32) -> anyhow::Result<Pack> {
+    if let Some((fp, root)) = saber_mem::fitq::resolve_fitq_target(dir) {
+        ensure!(
+            tp == 1 || tp == 2,
+            "--tp {tp}: native .fitq Inkling 2 supports TP=1 or TP=2"
+        );
+        let fq = Arc::new(
+            saber_mem::fitq::FitqFile::open(&fp)
+                .with_context(|| format!("opening Inkling 2 fitq {}", fp.display()))?,
+        );
+        let cj = root.join("config.json");
+        let cfg = Inkling2Config::from_config_json(
+            &std::fs::read_to_string(&cj).with_context(|| cj.display().to_string())?,
+        )
+        .map_err(|e| anyhow::anyhow!("{}: {e}", cj.display()))?;
+        let layers: Vec<u32> = (0..cfg.num_hidden_layers).collect();
+        let lay = saber_model::inkling2::mxfp8_layout(
+            u64::from(cfg.hidden_size),
+            u64::from(cfg.intermediate_size),
+        );
+        let per = u64::from(cfg.n_routed_experts) / u64::from(tp);
+        let mut expert_kinds = serde_json::Map::new();
+        for &l in &layers {
+            expert_kinds.insert(l.to_string(), json!("mxfp8"));
+        }
+        let manifest = json!({
+            "model": "inkling2_loop",
+            "format": NATIVE_PACK_FORMAT,
+            "tp": tp,
+            "ep": tp,
+            "experts_per_rank": per,
+            "layers": layers,
+            "expert_kinds": expert_kinds,
+            "records": {
+                "mxfp8": {
+                    "stride": lay.stride,
+                    "gate_up_w": [lay.gate_up_w.0, lay.gate_up_w.1],
+                    "gate_up_ws": [lay.gate_up_ws.0, lay.gate_up_ws.1],
+                    "gate_up_wref": [lay.gate_up_wref.0, lay.gate_up_wref.1],
+                    "down_w": [lay.down_w.0, lay.down_w.1],
+                    "down_ws": [lay.down_ws.0, lay.down_ws.1],
+                    "down_wref": [lay.down_wref.0, lay.down_wref.1],
+                }
+            },
+        });
+        let text =
+            PackPlan::new(&cfg, ExpertForm::Native).plan_text(&cfg, &root.display().to_string());
+        let plan_sha256 = hex::encode(Sha256::digest(text.as_bytes()));
+        println!(
+            "inkpaths: native .fitq {} (TP={tp}, {} layers, MXFP8 experts on the fly)",
+            fp.display(),
+            cfg.num_hidden_layers
+        );
+        return Ok(Pack {
+            dir: root.clone(),
+            blobs: root.clone(),
+            view: tp == 1,
+            manifest,
+            ckpt: root,
+            cfg,
+            plan_sha256,
+            fitq: Some(fq),
+        });
+    }
     let mp = dir.join("manifest.json");
     let manifest: Value = serde_json::from_str(
         &std::fs::read_to_string(&mp).with_context(|| mp.display().to_string())?,
@@ -1124,6 +1317,7 @@ pub fn open_pack(dir: &Path, tp: u32) -> anyhow::Result<Pack> {
         ckpt,
         cfg,
         plan_sha256: got,
+        fitq: None,
     })
 }
 
@@ -1265,106 +1459,170 @@ pub fn bill_rank(
         p.cfg.max_context
     );
     let mut classes: Vec<(String, u64, String)> = Vec::new();
-    // experts: this rank's tier, every record VRAM-resident (no expert tier on the step path)
-    let per = p.manifest["experts_per_rank"].as_u64().unwrap_or(0);
-    let t = &p.manifest["tiers"][rank.to_string()];
-    // an INK2 pack: one tier ({file, bytes, records}, the manifest's `record`); an INK6 native pack:
-    // one tier a format ({kind: {file, bytes, records, layers}}, `records[kind]`)
-    let tiers: Vec<(&Value, u64)> = if p.manifest["format"] == NATIVE_PACK_FORMAT {
-        t.as_object()
-            .map(|o| {
-                o.iter()
-                    .map(|(k, v)| (v, p.manifest["records"][k]["stride"].as_u64().unwrap_or(0)))
-                    .collect()
-            })
-            .unwrap_or_default()
+    // Native .fitq billing: derive expert + dense byte bills directly from the model plan & `.fitq`
+    // shapes (no `rank*/dense.json` or `experts*.xtier` files on disk).
+    if p.fitq.is_some() {
+        let per = p.manifest["experts_per_rank"].as_u64().unwrap_or(64);
+        let stride = p.manifest["records"]["mxfp8"]["stride"]
+            .as_u64()
+            .unwrap_or(0);
+        let ex_records = u64::from(p.cfg.num_hidden_layers) * per;
+        let ex_bytes = ex_records * stride;
+        classes.push((
+            "ink.w.experts".into(),
+            ex_bytes,
+            format!(
+                "{ex_records} records ({} layers x {per}) x {stride} B (native .fitq -> MXFP8)",
+                p.cfg.num_hidden_layers
+            ),
+        ));
+        let pp = PackPlan::new(&p.cfg, ExpertForm::Native);
+        let (mut d_rank, mut n_rank) = (0u64, 0usize);
+        let (mut emb, mut rest, mut n_rest) = (0u64, 0u64, 0usize);
+        for dr in &pp.dense {
+            let b = if tp == 1 {
+                let es = if dr.dtype == "F32" { 4 } else { 2 };
+                dr.shape.iter().product::<u64>() * es
+            } else {
+                dr.rank_bytes()
+            };
+            if dr.tensor.ends_with("embed_tokens.weight") {
+                emb += b;
+            } else if matches!(
+                dr.split,
+                saber_model::inkling2::pack_plan::Split::Half { .. }
+            ) && tp == 2
+            {
+                d_rank += b;
+                n_rank += 1;
+            } else {
+                rest += b;
+                n_rest += 1;
+            }
+        }
+        classes.push((
+            "ink.w.dense.split".into(),
+            d_rank,
+            format!("{n_rank} rank records (native .fitq)"),
+        ));
+        classes.push((
+            "ink.w.embed".into(),
+            emb,
+            "embed_tokens, whole on each card".into(),
+        ));
+        classes.push((
+            "ink.w.dense.shared".into(),
+            rest,
+            format!("{n_rest} replicated records (native .fitq)"),
+        ));
+        classes.push((
+            "ink.w.vision".into(),
+            0,
+            "0 records (text-only native .fitq)".into(),
+        ));
     } else {
-        vec![(t, p.manifest["record"]["stride"].as_u64().unwrap_or(0))]
-    };
-    let mut ex_bytes = 0u64;
-    let mut ex_records = 0u64;
-    let mut strides = Vec::new();
-    for (t, stride) in tiers {
-        let tier = p.dir.join(t["file"].as_str().unwrap_or(""));
-        let tier_len = std::fs::metadata(&tier)
-            .with_context(|| format!("rank {rank}'s expert tier {}", tier.display()))?
-            .len();
-        ensure!(
-            Some(tier_len) == t["bytes"].as_u64(),
-            "{}: {tier_len} B, the manifest says {}",
-            tier.display(),
-            t["bytes"]
-        );
-        let records = t["records"].as_u64().unwrap_or(0);
-        ensure!(
-            records * stride <= tier_len && records % per.max(1) == 0,
-            "{}: {records} records x {stride} B do not fit the tier ({tier_len} B)",
-            tier.display()
-        );
-        ex_bytes += records * stride;
-        ex_records += records;
-        strides.push(stride.to_string());
-    }
-    ensure!(
-        ex_records == u64::from(p.cfg.num_hidden_layers) * per,
-        "rank {rank}: {ex_records} expert records, the model has {} layers x {per}",
-        p.cfg.num_hidden_layers
-    );
-    classes.push((
-        "ink.w.experts".into(),
-        ex_bytes,
-        format!(
-            "{ex_records} records ({} layers x {per}) x {} B, VRAM-resident",
-            p.cfg.num_hidden_layers,
-            strides.join(" / ")
-        ),
-    ));
-    // dense: this rank's split records, then the shared ones (embedding + vision named apart)
-    let mine = dense_bytes(p, &p.dir.join(format!("rank{rank}/dense.json")))?;
-    let shared = dense_bytes(p, &p.dir.join("shared/dense.json"))?;
-    let want = |k: &str| p.manifest["dense"][k].as_u64().unwrap_or(u64::MAX);
-    ensure!(
-        mine.len() as u64 == want(&format!("rank{rank}")) && shared.len() as u64 == want("shared"),
-        "dense record counts {} / {} differ from the manifest's {}",
-        mine.len(),
-        shared.len(),
-        p.manifest["dense"]
-    );
-    let sum = |v: &[(String, u64)], pred: &dyn Fn(&str) -> bool| -> (u64, usize) {
-        let s: Vec<_> = v.iter().filter(|(n, _)| pred(n)).collect();
-        (s.iter().map(|x| x.1).sum(), s.len())
-    };
-    let (d_rank, n_rank) = sum(&mine, &|_| true);
-    classes.push((
-        "ink.w.dense.split".into(),
-        d_rank,
-        format!("{n_rank} rank records (q/gate/r/sink/k/v/o halves, lm_head half)"),
-    ));
-    let is_vis =
-        |n: &str| n.starts_with("vision") || n.contains(".vision") || n.contains("adapter");
-    let is_emb = |n: &str| n.ends_with("embed_tokens.weight");
-    let (emb, _) = sum(&shared, &|n| is_emb(n));
-    let (vis, n_vis) = sum(&shared, &|n| is_vis(n));
-    let (rest, n_rest) = sum(&shared, &|n| !is_emb(n) && !is_vis(n));
-    classes.push((
-        "ink.w.embed".into(),
-        emb,
-        "embed_tokens, whole on each card".into(),
-    ));
-    classes.push((
-        "ink.w.dense.shared".into(),
-        rest,
-        format!("{n_rest} replicated records (norms, queries, convs, router, gates)"),
-    ));
-    classes.push((
-        "ink.w.vision".into(),
-        vis,
-        if n_vis == 0 {
-            "0 records: this pack carries no tower (INK7 adds it, ~0.54 GB)".to_string()
+        // experts: this rank's tier, every record VRAM-resident (no expert tier on the step path)
+        let per = p.manifest["experts_per_rank"].as_u64().unwrap_or(0);
+        let t = &p.manifest["tiers"][rank.to_string()];
+        // an INK2 pack: one tier ({file, bytes, records}, the manifest's `record`); an INK6 native pack:
+        // one tier a format ({kind: {file, bytes, records, layers}}, `records[kind]`)
+        let tiers: Vec<(&Value, u64)> = if p.manifest["format"] == NATIVE_PACK_FORMAT {
+            t.as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, v)| (v, p.manifest["records"][k]["stride"].as_u64().unwrap_or(0)))
+                        .collect()
+                })
+                .unwrap_or_default()
         } else {
-            format!("{n_vis} vision tower + adapter records")
-        },
-    ));
+            vec![(t, p.manifest["record"]["stride"].as_u64().unwrap_or(0))]
+        };
+        let mut ex_bytes = 0u64;
+        let mut ex_records = 0u64;
+        let mut strides = Vec::new();
+        for (t, stride) in tiers {
+            let tier = p.dir.join(t["file"].as_str().unwrap_or(""));
+            let tier_len = std::fs::metadata(&tier)
+                .with_context(|| format!("rank {rank}'s expert tier {}", tier.display()))?
+                .len();
+            ensure!(
+                Some(tier_len) == t["bytes"].as_u64(),
+                "{}: {tier_len} B, the manifest says {}",
+                tier.display(),
+                t["bytes"]
+            );
+            let records = t["records"].as_u64().unwrap_or(0);
+            ensure!(
+                records * stride <= tier_len && records % per.max(1) == 0,
+                "{}: {records} records x {stride} B do not fit the tier ({tier_len} B)",
+                tier.display()
+            );
+            ex_bytes += records * stride;
+            ex_records += records;
+            strides.push(stride.to_string());
+        }
+        ensure!(
+            ex_records == u64::from(p.cfg.num_hidden_layers) * per,
+            "rank {rank}: {ex_records} expert records, the model has {} layers x {per}",
+            p.cfg.num_hidden_layers
+        );
+        classes.push((
+            "ink.w.experts".into(),
+            ex_bytes,
+            format!(
+                "{ex_records} records ({} layers x {per}) x {} B, VRAM-resident",
+                p.cfg.num_hidden_layers,
+                strides.join(" / ")
+            ),
+        ));
+        // dense: this rank's split records, then the shared ones (embedding + vision named apart)
+        let mine = dense_bytes(p, &p.dir.join(format!("rank{rank}/dense.json")))?;
+        let shared = dense_bytes(p, &p.dir.join("shared/dense.json"))?;
+        let want = |k: &str| p.manifest["dense"][k].as_u64().unwrap_or(u64::MAX);
+        ensure!(
+            mine.len() as u64 == want(&format!("rank{rank}"))
+                && shared.len() as u64 == want("shared"),
+            "dense record counts {} / {} differ from the manifest's {}",
+            mine.len(),
+            shared.len(),
+            p.manifest["dense"]
+        );
+        let sum = |v: &[(String, u64)], pred: &dyn Fn(&str) -> bool| -> (u64, usize) {
+            let s: Vec<_> = v.iter().filter(|(n, _)| pred(n)).collect();
+            (s.iter().map(|x| x.1).sum(), s.len())
+        };
+        let (d_rank, n_rank) = sum(&mine, &|_| true);
+        classes.push((
+            "ink.w.dense.split".into(),
+            d_rank,
+            format!("{n_rank} rank records (q/gate/r/sink/k/v/o halves, lm_head half)"),
+        ));
+        let is_vis =
+            |n: &str| n.starts_with("vision") || n.contains(".vision") || n.contains("adapter");
+        let is_emb = |n: &str| n.ends_with("embed_tokens.weight");
+        let (emb, _) = sum(&shared, &|n| is_emb(n));
+        let (vis, n_vis) = sum(&shared, &|n| is_vis(n));
+        let (rest, n_rest) = sum(&shared, &|n| !is_emb(n) && !is_vis(n));
+        classes.push((
+            "ink.w.embed".into(),
+            emb,
+            "embed_tokens, whole on each card".into(),
+        ));
+        classes.push((
+            "ink.w.dense.shared".into(),
+            rest,
+            format!("{n_rest} replicated records (norms, queries, convs, router, gates)"),
+        ));
+        classes.push((
+            "ink.w.vision".into(),
+            vis,
+            if n_vis == 0 {
+                "0 records: this pack carries no tower (INK7 adds it, ~0.54 GB)".to_string()
+            } else {
+                format!("{n_vis} vision tower + adapter records")
+            },
+        ));
+    }
     // the runtime classes
     let plan = RankPlan::new(&p.cfg, geom);
     for c in &plan.classes {
@@ -1547,7 +1805,8 @@ pub fn main(
         );
     }
     let p2pmem = crate::ledger_law::box_p2pmem_mib();
-    let pair = if f.ink_one_process {
+    let one_proc = f.ink_one_process || saber_exec::one_proc_requested();
+    let pair = if one_proc {
         ensure!(rank == 0, "--ink-one-process is rank 0's form");
         let (a, b) = ThreadPairExchange::pair();
         let p1 = &p;
@@ -1591,8 +1850,8 @@ pub fn main(
     }
     println!(
         "inkworker: {} form, geometry digest {:016x} on both ranks; dry run done in {:.2} s, no card touched",
-        if f.ink_one_process {
-            "one-process (control)"
+        if one_proc {
+            "one-process (SABER_ONE_PROC / control)"
         } else {
             "worker-process"
         },
@@ -1865,13 +2124,20 @@ mod tests {
             DEFAULT_INK_MTP_GATE.to_string(),
             "w8".to_string(),
         );
-        // no DFlash2 pack: DSpark, said by name
+        // no DFlash2 pack: DSpark, said by name (INK-NSLOTFLIP: the het round with it, the
+        // default table back to INK-NSLOT's control table)
         let (r, said) = serve.resolved(&pack);
         assert_eq!(df2(&r), dspark);
         assert_eq!(r.dflash2().unwrap(), None);
         assert!(
-            said.len() == 1 && said[0].starts_with("INK51 drafter: STANDS DOWN"),
+            said.len() == 2
+                && said[0].starts_with("INK51 drafter: STANDS DOWN")
+                && said[1].starts_with("INKNSLOT het: --ink-mtp-het 24 STANDS DOWN"),
             "{said:?}"
+        );
+        assert_eq!(
+            (r.ink_mtp_het, r.ink_mtp_batch.as_str()),
+            (0, INKNSLOT_CONTROL_BATCH)
         );
         // the sibling pack with the iu8 section: DFlash2 iu8 at prod:0.4:2, depth 7
         let sib = root.join("inkling-2-mini-dflash2");
@@ -1886,6 +2152,11 @@ mod tests {
             "iu8".to_string(),
         );
         assert_eq!(df2(&r), want);
+        // INK-NSLOTFLIP: under DFlash2 the het round and the depth-7 table stand
+        assert_eq!(
+            (r.ink_mtp_het, r.ink_mtp_batch.as_str()),
+            (DEFAULT_INK_MTP_HET, DEFAULT_INK_MTP_BATCH)
+        );
         assert_eq!(
             r.dflash2().unwrap().as_deref(),
             Some(pack.join("../inkling-2-mini-dflash2").as_path())
@@ -1903,6 +2174,31 @@ mod tests {
         };
         let (r, said) = rb.resolved(&pack);
         assert_eq!(df2(&r), dspark);
+        // INK-NSLOTFLIP: INK51_CONTROL rolls the batched round back too (by name); an explicit
+        // non-default table is kept; the harness stands the het round down silently
+        assert!(
+            said.len() == 1 && said[0].contains("2:7,4:7,8:7 -> 2:2,4:2,8:2"),
+            "{said:?}"
+        );
+        assert_eq!(
+            (r.ink_mtp_het, r.ink_mtp_batch.as_str()),
+            (0, INKNSLOT_CONTROL_BATCH)
+        );
+        let rbt = InkFlags {
+            ink_mtp_batch: "2:3,8:2".into(),
+            ..rb.clone()
+        };
+        let (r, said) = rbt.resolved(&pack);
+        assert_eq!((r.ink_mtp_het, r.ink_mtp_batch.as_str()), (0, "2:3,8:2"));
+        assert!(said.len() == 1 && !said[0].contains("->"), "{said:?}");
+        let rbc = InkFlags {
+            ink_mtp_het: 0,
+            ink_mtp_batch: INKNSLOT_CONTROL_BATCH.into(),
+            ..rb.clone()
+        };
+        assert!(rbc.resolved(&pack).1.is_empty());
+        let (r, said) = InkFlags::default().resolved(&pack);
+        assert_eq!(r.ink_mtp_het, 0);
         assert!(said.is_empty(), "{said:?}");
         let w8 = InkFlags {
             ink_draft_layers: "w8".into(),

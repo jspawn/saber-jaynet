@@ -26,6 +26,7 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -76,6 +77,30 @@ pub const SUB_NAMES_MACAQ: [&str; 6] = [
     "down.t",
 ];
 
+/// TQD-B: the six sub-records of a v2 tqd t4 trellis record (tag 4), in record order (docs/QWEN4-35B.md
+/// §8.tqdb). `gate_up.streams` / `down.streams` are the public trellis format's `packed` `streams` part (t4, 16 x 16
+/// tiles row-major, 32 little-endian u32 words a tile) of this rank's rows (gate_up) / columns (down); `*.s_row` its
+/// fp16 row scales (the unit NOT folded); `meta` = 16 B (layer, expert, split index, the t4 unit's f32 bits);
+/// `signs` = the WHOLE expert's sign parts (gate_up out 2I bits, down out H bits, down in I bits, the spec's bit law).
+pub const SUB_NAMES_TQD4: [&str; 6] = [
+    "gate_up.streams",
+    "gate_up.s_row",
+    "meta",
+    "down.streams",
+    "down.s_row",
+    "signs",
+];
+
+/// Sub-record names of an EXL3 v2 routed-expert TP=2 half record (`XtierFormat::Exl3`, tag 6).
+pub const SUB_NAMES_EXL3: [&str; 6] = [
+    "gate_up.trellis",
+    "gate_up.scales",
+    "meta",
+    "down.trellis",
+    "down.scales",
+    "aux",
+];
+
 /// FN144: a tier file's record format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XtierFormat {
@@ -88,6 +113,21 @@ pub enum XtierFormat {
     /// gate_up t form (the layer's t is a resident side record, not in the expert record);
     /// activations per-token int8 after `x * t` + the block-32 Hadamard. v2 tag 3.
     MacaqI4RowTsh,
+    /// TQD-B: tqd t4 trellis codes (4 bpw, 16 x 16 tiles, one fp16 row scale a row, block-Hadamard rotations
+    /// with stored signs: gate_up rot_in = H with the LAYER-SHARED input signs in the side file
+    /// `experts.tqs`, rot_out 128; down rot_in 256 (whole blocks a tp2 rank), rot_out 128); activations
+    /// per-token int8 after the input rotation. v2 tag 4. No engine route yet.
+    TqdT4,
+    /// FITQ-I1: a FITQ file's routed experts imported as tp2 HALF records (`tools/pack/fitq_import.py`;
+    /// FITQ by Morrowmake, Apache-2.0, docs/FITQ-IMPORT.md). [`TqdT4`]'s record with MIXED codes: each
+    /// record's gate_up / down code (t2..t6) and unit are in its 32 B `meta`; the stream sub-records are
+    /// sized at the widest code (t6, 48 words a 16 x 16 tile) so the tier keeps ONE stride; a narrower
+    /// record's streams sit at the sub-record's start and the rest is zero (never read). v2 tag 5. No
+    /// engine route yet (the generic-by-code bodies are FITQ-M §4 step 2): every boot refuses it by name.
+    TqdMix,
+    /// Native EXL3 v2 routed-expert TP=2 half records (`trellis` + `suh`/`svh`, `mul1`/`mcg`/`3inst`,
+    /// K ∈ 2..=8). v2 tag 6.
+    Exl3,
 }
 
 impl XtierFormat {
@@ -98,6 +138,9 @@ impl XtierFormat {
             XtierFormat::Mxfp4E8m0 => 1,
             XtierFormat::Nvfp4E4m3G16 => 2,
             XtierFormat::MacaqI4RowTsh => 3,
+            XtierFormat::TqdT4 => 4,
+            XtierFormat::TqdMix => 5,
+            XtierFormat::Exl3 => 6,
         }
     }
     /// The manifest / log spelling.
@@ -107,6 +150,9 @@ impl XtierFormat {
             XtierFormat::Mxfp4E8m0 => "MXFP4_E8M0",
             XtierFormat::Nvfp4E4m3G16 => "NVFP4_E4M3G16",
             XtierFormat::MacaqI4RowTsh => "MACAQ_I4ROW_TSH",
+            XtierFormat::TqdT4 => "TQD_T4",
+            XtierFormat::TqdMix => "TQD_MIX",
+            XtierFormat::Exl3 => "EXL3",
         }
     }
     /// The format of a v2 tag.
@@ -116,6 +162,9 @@ impl XtierFormat {
             1 => Some(XtierFormat::Mxfp4E8m0),
             2 => Some(XtierFormat::Nvfp4E4m3G16),
             3 => Some(XtierFormat::MacaqI4RowTsh),
+            4 => Some(XtierFormat::TqdT4),
+            5 => Some(XtierFormat::TqdMix),
+            6 => Some(XtierFormat::Exl3),
             _ => None,
         }
     }
@@ -126,6 +175,8 @@ impl XtierFormat {
             XtierFormat::Mxfp4E8m0 => SUB_NAMES,
             XtierFormat::Nvfp4E4m3G16 => SUB_NAMES_NVFP4,
             XtierFormat::MacaqI4RowTsh => SUB_NAMES_MACAQ,
+            XtierFormat::TqdT4 | XtierFormat::TqdMix => SUB_NAMES_TQD4,
+            XtierFormat::Exl3 => SUB_NAMES_EXL3,
         }
     }
     /// `(sub, payload, stride)` of a record of this format.
@@ -135,6 +186,9 @@ impl XtierFormat {
             XtierFormat::Mxfp4E8m0 => record_layout(hidden, inter),
             XtierFormat::Nvfp4E4m3G16 => record_layout_nvfp4(hidden, inter),
             XtierFormat::MacaqI4RowTsh => record_layout_macaq(hidden, inter),
+            XtierFormat::TqdT4 => record_layout_tqd4(hidden, inter),
+            XtierFormat::TqdMix => record_layout_tqdmix(hidden, inter),
+            XtierFormat::Exl3 => record_layout_exl3(hidden, inter),
         }
     }
 }
@@ -320,6 +374,9 @@ impl XtierHeader {
                     XtierFormat::Mxfp4E8m0 => "mxfp4",
                     XtierFormat::Nvfp4E4m3G16 => "nvfp4",
                     XtierFormat::MacaqI4RowTsh => "macaq (no engine route yet: MACFN3)",
+                    XtierFormat::TqdT4 => "tqd4 (no engine route yet: TQD-B)",
+                    XtierFormat::TqdMix => "tqdmix (FITQ-I2: opt-in, --fn-experts-fmt tqdmix)",
+                    XtierFormat::Exl3 => "exl3 (native EXL3 v2, --fn-experts-fmt exl3)",
                 }
             ))
         }
@@ -349,7 +406,7 @@ impl XtierHeader {
             XTIER_VERSION_V2 => {
                 let t = u32_at(b, XTIER_FORMAT_OFF);
                 XtierFormat::from_tag(t)
-                    .ok_or_else(|| bad(format!("v2 format tag {t}, this reader knows 1, 2, 3")))?
+                    .ok_or_else(|| bad(format!("v2 format tag {t}, this reader knows 1..5")))?
             }
             _ => return Err(bad(format!("version {version}, this reader knows 1, 2"))),
         };
@@ -458,6 +515,12 @@ pub struct XtierFile {
     header: XtierHeader,
     table: Vec<[u8; 32]>,
     mode: OpenMode,
+    /// Native FITQ container backing (`XtierFile::open_fitq`): zero-repack TP=2 byte-gather.
+    fitq: Option<Arc<crate::fitq::FitqFile>>,
+    /// Native EXL3 checkpoint backing (`XtierFile::open_exl3`): zero-repack TP=2 byte-gather.
+    exl3: Option<Arc<crate::exl3::Exl3Ckpt>>,
+    /// Full expert intermediate size `I` (before TP=2 halving) when `fitq.is_some()` or `exl3.is_some()`.
+    fitq_inter_full: u32,
 }
 
 impl XtierFile {
@@ -513,7 +576,140 @@ impl XtierFile {
             header,
             table,
             mode,
+            fitq: None,
+            exl3: None,
+            fitq_inter_full: 0,
         })
+    }
+
+    /// Open a native FITQ container directly as a TP=2 `TqdMix` (tag-5) expert tier — zero disk
+    /// repacking. Every `read_record` call byte-gathers rank `rank`'s half directly out of `fitq`.
+    pub fn open_fitq(
+        fitq: Arc<crate::fitq::FitqFile>,
+        rank: u32,
+        layers: u32,
+        experts: u32,
+        hidden: u32,
+        inter_full: u32,
+    ) -> Result<XtierFile, XtierError> {
+        Self::open_fitq_tp(fitq, rank, 2, layers, experts, hidden, inter_full)
+    }
+
+    /// Open a native FITQ container directly as a `tp ∈ {1, 2}` `TqdMix` (tag-5) expert tier.
+    pub fn open_fitq_tp(
+        fitq: Arc<crate::fitq::FitqFile>,
+        rank: u32,
+        tp: u32,
+        layers: u32,
+        experts: u32,
+        hidden: u32,
+        inter_full: u32,
+    ) -> Result<XtierFile, XtierError> {
+        let p = fitq.path().display().to_string();
+        let file = File::open(fitq.path()).map_err(|source| XtierError::Io {
+            path: p.clone(),
+            source,
+        })?;
+        let ih = inter_full / tp;
+        let (sub, payload, stride) = record_layout_tqdmix(u64::from(hidden), u64::from(ih));
+        let records = u64::from(layers) * u64::from(experts);
+        let table_bytes = records * 32;
+        let data_off = dio::align_up(XTIER_HEADER + table_bytes);
+        let header = XtierHeader {
+            rank,
+            layers,
+            first_expert: 0,
+            experts,
+            stride,
+            payload,
+            sub,
+            hidden,
+            inter: ih,
+            table_off: XTIER_HEADER,
+            table_bytes,
+            data_off,
+            file_bytes: data_off + records * stride,
+            table_sha256: [0u8; 32],
+            plan_sha256: [0u8; 32],
+            split_parts: tp,
+            split_index: rank,
+            format: XtierFormat::TqdMix,
+        };
+        Ok(XtierFile {
+            path: p,
+            file,
+            header,
+            table: Vec::new(),
+            mode: OpenMode::Buffered,
+            fitq: Some(fitq),
+            exl3: None,
+            fitq_inter_full: inter_full,
+        })
+    }
+
+    /// Open a native EXL3 v2 checkpoint directly as a TP=2 `Exl3` (tag-6) expert tier — zero disk
+    /// repacking. Every `read_record` call byte-gathers rank `rank`'s half directly out of `exl3`.
+    pub fn open_exl3(
+        exl3: Arc<crate::exl3::Exl3Ckpt>,
+        rank: u32,
+        layers: u32,
+        experts: u32,
+        hidden: u32,
+        inter_full: u32,
+    ) -> Result<XtierFile, XtierError> {
+        let p = exl3.dir().display().to_string();
+        let cfg_p = exl3.dir().join("config.json");
+        let file = File::open(&cfg_p).map_err(|source| XtierError::Io {
+            path: cfg_p.display().to_string(),
+            source,
+        })?;
+        let ih = inter_full / 2;
+        let (sub, payload, stride) = record_layout_exl3(u64::from(hidden), u64::from(ih));
+        let records = u64::from(layers) * u64::from(experts);
+        let table_bytes = records * 32;
+        let data_off = dio::align_up(XTIER_HEADER + table_bytes);
+        let header = XtierHeader {
+            rank,
+            layers,
+            first_expert: 0,
+            experts,
+            stride,
+            payload,
+            sub,
+            hidden,
+            inter: ih,
+            table_off: XTIER_HEADER,
+            table_bytes,
+            data_off,
+            file_bytes: data_off + records * stride,
+            table_sha256: [0u8; 32],
+            plan_sha256: [0u8; 32],
+            split_parts: 2,
+            split_index: rank,
+            format: XtierFormat::Exl3,
+        };
+        Ok(XtierFile {
+            path: p,
+            file,
+            header,
+            table: Vec::new(),
+            mode: OpenMode::Buffered,
+            fitq: None,
+            exl3: Some(exl3),
+            fitq_inter_full: inter_full,
+        })
+    }
+
+    /// Whether this tier reads directly from a native FITQ container (zero-repack mode).
+    #[must_use]
+    pub fn is_fitq(&self) -> bool {
+        self.fitq.is_some()
+    }
+
+    /// Whether this tier reads directly from a native EXL3 checkpoint (zero-repack mode).
+    #[must_use]
+    pub fn is_exl3(&self) -> bool {
+        self.exl3.is_some()
     }
 
     /// The header.
@@ -563,15 +759,92 @@ impl XtierFile {
                 h.stride
             )));
         }
+        if let Some(fq) = &self.fitq {
+            let layer = (i / u64::from(h.experts)) as u32;
+            let expert = (i % u64::from(h.experts)) as u32;
+            return fq
+                .gather_tqdmix_shard_into(
+                    layer,
+                    expert,
+                    h.split_index,
+                    h.split_parts.max(1),
+                    h.hidden,
+                    self.fitq_inter_full,
+                    dst,
+                )
+                .map_err(|e| XtierError::Format {
+                    path: self.path.clone(),
+                    what: e.to_string(),
+                });
+        }
+        if let Some(ex) = &self.exl3 {
+            let layer = (i / u64::from(h.experts)) as u32;
+            let expert = (i % u64::from(h.experts)) as u32;
+            return ex
+                .gather_exl3_into(
+                    layer,
+                    expert,
+                    h.split_index,
+                    h.hidden,
+                    self.fitq_inter_full,
+                    dst,
+                )
+                .map_err(|e| XtierError::Format {
+                    path: self.path.clone(),
+                    what: e.to_string(),
+                });
+        }
         dio::preadv_exact(&self.file, dst, h.record_offset(i)).map_err(|source| XtierError::Io {
             path: self.path.clone(),
             source,
         })
     }
 
-    /// Whether `bytes` (one stride) is record `i` by the table.
+    /// Whether `bytes` (one stride) is record `i` by the table (or meta header for native FITQ).
     #[must_use]
     pub fn verify(&self, i: u64, bytes: &[u8]) -> bool {
+        if self.fitq.is_some() {
+            let h = &self.header;
+            let mo = h.sub[2].0 as usize;
+            if bytes.len() < mo + 16 {
+                return false;
+            }
+            let u32_at = |k: usize| {
+                u32::from_le_bytes([
+                    bytes[mo + 4 * k],
+                    bytes[mo + 4 * k + 1],
+                    bytes[mo + 4 * k + 2],
+                    bytes[mo + 4 * k + 3],
+                ])
+            };
+            let layer = (i / u64::from(h.experts)) as u32;
+            let expert = (i % u64::from(h.experts)) as u32;
+            return u32_at(0) == layer
+                && u32_at(1) == expert
+                && u32_at(2) == h.split_index
+                && (u32_at(3) >> 24) == crate::fitq::TQDMIX_CODES_TAG;
+        }
+        if self.exl3.is_some() {
+            let h = &self.header;
+            let mo = h.sub[2].0 as usize;
+            if bytes.len() < mo + 16 {
+                return false;
+            }
+            let u32_at = |k: usize| {
+                u32::from_le_bytes([
+                    bytes[mo + 4 * k],
+                    bytes[mo + 4 * k + 1],
+                    bytes[mo + 4 * k + 2],
+                    bytes[mo + 4 * k + 3],
+                ])
+            };
+            let layer = (i / u64::from(h.experts)) as u32;
+            let expert = (i % u64::from(h.experts)) as u32;
+            return u32_at(0) == layer
+                && u32_at(1) == expert
+                && (u32_at(2) & 0x7FFF_FFFF) == h.split_index
+                && (u32_at(3) >> 24) == crate::exl3::EXL3_META_TAG;
+        }
         match self.table.get(i as usize) {
             Some(want) => {
                 let got: [u8; 32] = Sha256::digest(bytes).into();
@@ -664,6 +937,78 @@ pub fn record_layout_macaq(hidden: u64, inter: u64) -> ([(u64, u64); 6], u64, u6
         hidden * inter / 2,
         hidden * 4,
         inter * 4,
+    ];
+    let mut sub = [(0u64, 0u64); 6];
+    let mut off = 0u64;
+    for (i, &len) in lens.iter().enumerate() {
+        sub[i] = (off, len);
+        off = (off + len).div_ceil(SUB_ALIGN) * SUB_ALIGN;
+    }
+    let payload = sub[5].0 + sub[5].1;
+    let stride = payload.div_ceil(DIO_ALIGN as u64) * DIO_ALIGN as u64;
+    (sub, payload, stride)
+}
+
+/// TQD-B: `(sub, payload, stride)` of a tag-4 tqd t4 record at (hidden, inter) = the tp2 HALF's dims (`inter` =
+/// the rank's share of the expert's intermediate width): t4 = 4 bits a weight = 128 B a 16 x 16 tile.
+#[must_use]
+pub fn record_layout_tqd4(hidden: u64, inter: u64) -> ([(u64, u64); 6], u64, u64) {
+    let lens = [
+        2 * inter * hidden / 2,
+        2 * inter * 2,
+        16,
+        hidden * inter / 2,
+        hidden * 2,
+        // whole-expert sign parts: gate_up out (2 x 2 x inter bits), down out (hidden), down in (2 x inter)
+        (4 * inter).div_ceil(32) * 4 + hidden.div_ceil(32) * 4 + (2 * inter).div_ceil(32) * 4,
+    ];
+    let mut sub = [(0u64, 0u64); 6];
+    let mut off = 0u64;
+    for (i, &len) in lens.iter().enumerate() {
+        sub[i] = (off, len);
+        off = (off + len).div_ceil(SUB_ALIGN) * SUB_ALIGN;
+    }
+    let payload = sub[5].0 + sub[5].1;
+    let stride = payload.div_ceil(DIO_ALIGN as u64) * DIO_ALIGN as u64;
+    (sub, payload, stride)
+}
+
+/// FITQ-I1: `(sub, payload, stride)` of a tag-5 mixed-code record at (hidden, inter) = the tp2 HALF's dims:
+/// [`record_layout_tqd4`] with the streams at the widest code (t6 = 6 bits a weight = 192 B a 16 x 16 tile)
+/// and a 32 B meta (layer, expert, split index, codes, gate_up / down unit f32 bits, gate_up / down words a
+/// tile). At (2048, 256): 290 pages (1,187,840 B).
+#[must_use]
+pub fn record_layout_tqdmix(hidden: u64, inter: u64) -> ([(u64, u64); 6], u64, u64) {
+    let lens = [
+        2 * inter * hidden * 6 / 8,
+        2 * inter * 2,
+        32,
+        hidden * inter * 6 / 8,
+        hidden * 2,
+        (4 * inter).div_ceil(32) * 4 + hidden.div_ceil(32) * 4 + (2 * inter).div_ceil(32) * 4,
+    ];
+    let mut sub = [(0u64, 0u64); 6];
+    let mut off = 0u64;
+    for (i, &len) in lens.iter().enumerate() {
+        sub[i] = (off, len);
+        off = (off + len).div_ceil(SUB_ALIGN) * SUB_ALIGN;
+    }
+    let payload = sub[5].0 + sub[5].1;
+    let stride = payload.div_ceil(DIO_ALIGN as u64) * DIO_ALIGN as u64;
+    (sub, payload, stride)
+}
+
+/// Fixed-stride layout for [`XtierFormat::Exl3`] (tag 6, sized up to K=6 bpw per projection;
+/// compact VRAM mode packs variable K tightly via [`crate::exl3::Exl3Ckpt::compact_exl3_plan`]).
+#[must_use]
+pub fn record_layout_exl3(hidden: u64, inter: u64) -> ([(u64, u64); 6], u64, u64) {
+    let lens = [
+        2 * inter * hidden * 6 / 8, // gate + up trellis up to 6 bpw
+        hidden * 4,                 // gate.suh [H] + up.suh [H] (f16)
+        32,                         // meta <8I
+        hidden * inter * 6 / 8,     // down trellis up to 6 bpw
+        hidden * 2,                 // down.svh [H] (f16)
+        (inter * 3 + hidden) * 2,   // gate.svh_half + up.svh_half + down.suh_half + down.svh (f16)
     ];
     let mut sub = [(0u64, 0u64); 6];
     let mut off = 0u64;
@@ -801,6 +1146,117 @@ mod tests {
             .require_format(XtierFormat::Nvfp4E4m3G16)
             .unwrap_err()
             .contains("MACAQ_I4ROW_TSH"));
+    }
+
+    /// TQD-B: the tag-4 tqd t4 record at Qwen4's tp2 half (2048, 256) is 194 pages (MACaQ's 195), its header
+    /// round-trips and every other format refuses it by name.
+    #[test]
+    fn tqdb_the_tqd4_record_is_194_pages_at_qwen4s_tp2_half() {
+        let (sub, payload, stride) = record_layout_tqd4(2048, 256);
+        assert_eq!(
+            sub,
+            [
+                (0, 524_288),
+                (524_288, 1_024),
+                (525_312, 16),
+                (525_568, 262_144),
+                (787_712, 4_096),
+                (791_808, 448)
+            ]
+        );
+        assert_eq!((payload, stride), (792_256, 194 * 4096));
+        let (_, _, s_mq) = record_layout_macaq(2048, 256);
+        assert_eq!(s_mq, 195 * 4096);
+        assert_eq!(XtierFormat::from_tag(4), Some(XtierFormat::TqdT4));
+        let records = 40u64 * 256;
+        let data_off = (XTIER_HEADER + records * 32).div_ceil(4096) * 4096;
+        let h = XtierHeader {
+            rank: 1,
+            layers: 40,
+            first_expert: 0,
+            experts: 256,
+            stride,
+            payload,
+            sub,
+            hidden: 2048,
+            inter: 256,
+            table_off: XTIER_HEADER,
+            table_bytes: records * 32,
+            data_off,
+            file_bytes: data_off + records * stride,
+            table_sha256: [3; 32],
+            plan_sha256: [4; 32],
+            split_parts: 2,
+            split_index: 1,
+            format: XtierFormat::TqdT4,
+        };
+        let b = header_block(&h);
+        assert_eq!(u32_at(&b, XTIER_FORMAT_OFF), 4);
+        let back = XtierHeader::parse("t4", &b).unwrap();
+        assert_eq!(back, h);
+        assert_eq!(back.format.sub_names()[0], "gate_up.streams");
+        assert!(back.require_mxfp4().unwrap_err().contains("TQD_T4"));
+        assert!(back
+            .require_format(XtierFormat::MacaqI4RowTsh)
+            .unwrap_err()
+            .contains("TQD_T4"));
+        assert!(back.require_format(XtierFormat::TqdT4).is_ok());
+    }
+
+    /// FITQ-I1: the tag-5 mixed-code record at Qwen4's tp2 half is 290 pages (t6 streams, 32 B meta), equal to
+    /// `tools/pack/fitq_import.py`'s layout; its header round-trips and the t4 bodies refuse it by name.
+    #[test]
+    fn fitqi1_the_tqdmix_record_is_290_pages_and_refused_by_the_t4_bodies() {
+        let (sub, payload, stride) = record_layout_tqdmix(2048, 256);
+        assert_eq!(
+            sub,
+            [
+                (0, 786_432),
+                (786_432, 1_024),
+                (787_456, 32),
+                (787_712, 393_216),
+                (1_180_928, 4_096),
+                (1_185_024, 448)
+            ]
+        );
+        assert_eq!((payload, stride), (1_185_472, 290 * 4096));
+        assert_eq!(XtierFormat::from_tag(5), Some(XtierFormat::TqdMix));
+        assert_eq!(XtierFormat::TqdMix.sub_names(), SUB_NAMES_TQD4);
+        let records = 8u64 * 256;
+        let data_off = (XTIER_HEADER + records * 32).div_ceil(4096) * 4096;
+        let h = XtierHeader {
+            rank: 0,
+            layers: 8,
+            first_expert: 0,
+            experts: 256,
+            stride,
+            payload,
+            sub,
+            hidden: 2048,
+            inter: 256,
+            table_off: XTIER_HEADER,
+            table_bytes: records * 32,
+            data_off,
+            file_bytes: data_off + records * stride,
+            table_sha256: [5; 32],
+            plan_sha256: [6; 32],
+            split_parts: 2,
+            split_index: 0,
+            format: XtierFormat::TqdMix,
+        };
+        let b = header_block(&h);
+        assert_eq!(u32_at(&b, XTIER_FORMAT_OFF), 5);
+        let back = XtierHeader::parse("tm", &b).unwrap();
+        assert_eq!(back, h);
+        assert!(back
+            .require_format(XtierFormat::TqdT4)
+            .unwrap_err()
+            .contains("TQD_MIX"));
+        assert!(back.require_format(XtierFormat::TqdMix).is_ok());
+        // control: tag 7 is unknown and refused by name (tag 6 is XtierFormat::Exl3)
+        let mut bad = b.clone();
+        bad[XTIER_FORMAT_OFF..XTIER_FORMAT_OFF + 4].copy_from_slice(&7u32.to_le_bytes());
+        assert!(XtierHeader::parse("t7", &bad).is_err());
     }
 
     #[test]

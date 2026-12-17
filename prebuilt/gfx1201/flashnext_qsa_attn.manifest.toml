@@ -2,21 +2,21 @@ schema_version = 1
 plugin = "flashnext_qsa_attn"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_qsa_attn.hip"
-source_sha256 = "735dcc7448eda513cfbe6c0389f353553983ed79d3b31f32f88654d7e43e421d"
+source_sha256 = "c0b78ec6310933260152c0e50830511267dc3a25728bae071d21cadf0e085581"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "e62beef1c0ee6a1a3a217d1fa7bc40ba9a6e8f418d2703ab2bc0aa1cc8cdf2e0"
+build_hash = "686483053fafb32c40b27562b5f4597a924aa4392092f5b4edb94b306c7c0e76"
 hsaco = "flashnext_qsa_attn.hsaco"
-hsaco_sha256 = "f76eebe63c71be23f6ece226df086dd9bc440734762db6e9c252d4ceed1c123f"
+hsaco_sha256 = "efe393220dc5d32dd3ce023e839536dcbb2539c3db220ec153b13f4d948560a2"
 
 [[kernel]]
 name = "fn_qsa_attn_decode_h256_gqa12_bf16kv_nw4"
 symbol = "fn_qsa_attn_decode_h256_gqa12_bf16kv_nw4.kd"
 kernarg_segment_size = 176
 kernarg_segment_align = 8
-group_segment_fixed_size = 12288
-private_segment_fixed_size = 12
-vgpr_count = 256
-sgpr_count = 30
+group_segment_fixed_size = 20480
+private_segment_fixed_size = 0
+vgpr_count = 252
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 128
 
@@ -44,9 +44,9 @@ symbol = "fn_qsa_attn_prefill_h256_gqa12_bf16kv.kd"
 kernarg_segment_size = 424
 kernarg_segment_align = 8
 group_segment_fixed_size = 54016
-private_segment_fixed_size = 20
-vgpr_count = 240
-sgpr_count = 31
+private_segment_fixed_size = 0
+vgpr_count = 231
+sgpr_count = 36
 wavefront_size = 32
 max_flat_workgroup_size = 768
 

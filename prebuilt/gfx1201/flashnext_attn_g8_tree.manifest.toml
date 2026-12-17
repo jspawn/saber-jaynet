@@ -1,0 +1,405 @@
+schema_version = 1
+plugin = "flashnext_attn_g8_tree"
+arch = "gfx1201"
+source = "crates/saber-kernels/hip/flashnext_attn_g8_tree.hip"
+source_sha256 = "421008257e31bd062fc752231b1056badde1aba03b3fa04c5d4a96ef762b8189"
+flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
+build_hash = "6acee865a3a90beeb23bf200901f4bad3515c474edcf9eb829e7c3a2dc16eeb5"
+hsaco = "flashnext_attn_g8_tree.hsaco"
+hsaco_sha256 = "c84b42404cf24917db247c368a9bd43bffa4dedeee2a210f0e063877f6048d2a"
+
+[[kernel]]
+name = "qw4_attn_decode_anc10_h256_gqa8_bf16kv_nw5"
+symbol = "qw4_attn_decode_anc10_h256_gqa8_bf16kv_nw5.kd"
+kernarg_segment_size = 160
+kernarg_segment_align = 8
+group_segment_fixed_size = 32768
+private_segment_fixed_size = 0
+vgpr_count = 255
+sgpr_count = 39
+wavefront_size = 32
+max_flat_workgroup_size = 160
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel.arg]]
+offset = 144
+size = 8
+value_kind = "global_buffer"
+name = "cu_q"
+
+[[kernel.arg]]
+offset = 152
+size = 8
+value_kind = "global_buffer"
+name = "anc"
+
+[[kernel]]
+name = "qw4_attn_decode_anc10_h256_gqa8_fp8kv_nw5"
+symbol = "qw4_attn_decode_anc10_h256_gqa8_fp8kv_nw5.kd"
+kernarg_segment_size = 160
+kernarg_segment_align = 8
+group_segment_fixed_size = 32768
+private_segment_fixed_size = 0
+vgpr_count = 233
+sgpr_count = 40
+wavefront_size = 32
+max_flat_workgroup_size = 160
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel.arg]]
+offset = 144
+size = 8
+value_kind = "global_buffer"
+name = "cu_q"
+
+[[kernel.arg]]
+offset = 152
+size = 8
+value_kind = "global_buffer"
+name = "anc"
+
+[[kernel]]
+name = "qw4_attn_decode_anc10_h256_gqa8_i8kv_nw5"
+symbol = "qw4_attn_decode_anc10_h256_gqa8_i8kv_nw5.kd"
+kernarg_segment_size = 160
+kernarg_segment_align = 8
+group_segment_fixed_size = 32768
+private_segment_fixed_size = 0
+vgpr_count = 242
+sgpr_count = 40
+wavefront_size = 32
+max_flat_workgroup_size = 160
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel.arg]]
+offset = 144
+size = 8
+value_kind = "global_buffer"
+name = "cu_q"
+
+[[kernel.arg]]
+offset = 152
+size = 8
+value_kind = "global_buffer"
+name = "anc"
+
+[[kernel]]
+name = "qw4_attn_decode_anc16_h256_gqa8_bf16kv_nw8"
+symbol = "qw4_attn_decode_anc16_h256_gqa8_bf16kv_nw8.kd"
+kernarg_segment_size = 160
+kernarg_segment_align = 8
+group_segment_fixed_size = 45056
+private_segment_fixed_size = 0
+vgpr_count = 220
+sgpr_count = 38
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel.arg]]
+offset = 144
+size = 8
+value_kind = "global_buffer"
+name = "cu_q"
+
+[[kernel.arg]]
+offset = 152
+size = 8
+value_kind = "global_buffer"
+name = "anc"
+
+[[kernel]]
+name = "qw4_attn_decode_anc16_h256_gqa8_fp8kv_nw8"
+symbol = "qw4_attn_decode_anc16_h256_gqa8_fp8kv_nw8.kd"
+kernarg_segment_size = 160
+kernarg_segment_align = 8
+group_segment_fixed_size = 45056
+private_segment_fixed_size = 0
+vgpr_count = 240
+sgpr_count = 38
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel.arg]]
+offset = 144
+size = 8
+value_kind = "global_buffer"
+name = "cu_q"
+
+[[kernel.arg]]
+offset = 152
+size = 8
+value_kind = "global_buffer"
+name = "anc"
+
+[[kernel]]
+name = "qw4_attn_decode_anc16_h256_gqa8_i8kv_nw8"
+symbol = "qw4_attn_decode_anc16_h256_gqa8_i8kv_nw8.kd"
+kernarg_segment_size = 160
+kernarg_segment_align = 8
+group_segment_fixed_size = 45056
+private_segment_fixed_size = 0
+vgpr_count = 250
+sgpr_count = 38
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel.arg]]
+offset = 144
+size = 8
+value_kind = "global_buffer"
+name = "cu_q"
+
+[[kernel.arg]]
+offset = 152
+size = 8
+value_kind = "global_buffer"
+name = "anc"
+
+[[kernel]]
+name = "qw4_qsa_attn_decode_h256_gqa8_bf16kv_nw5"
+symbol = "qw4_qsa_attn_decode_h256_gqa8_bf16kv_nw5.kd"
+kernarg_segment_size = 176
+kernarg_segment_align = 8
+group_segment_fixed_size = 32768
+private_segment_fixed_size = 0
+vgpr_count = 236
+sgpr_count = 33
+wavefront_size = 32
+max_flat_workgroup_size = 160
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel.arg]]
+offset = 144
+size = 32
+value_kind = "by_value"
+name = "qa"
+
+[[kernel]]
+name = "qw4_qsa_attn_decode_h256_gqa8_bf16kv_nw8"
+symbol = "qw4_qsa_attn_decode_h256_gqa8_bf16kv_nw8.kd"
+kernarg_segment_size = 176
+kernarg_segment_align = 8
+group_segment_fixed_size = 45056
+private_segment_fixed_size = 0
+vgpr_count = 222
+sgpr_count = 38
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel.arg]]
+offset = 144
+size = 32
+value_kind = "by_value"
+name = "qa"
+
+[[kernel]]
+name = "qw4_qsa_attn_decode_h256_gqa8_fp8kv_nw5"
+symbol = "qw4_qsa_attn_decode_h256_gqa8_fp8kv_nw5.kd"
+kernarg_segment_size = 176
+kernarg_segment_align = 8
+group_segment_fixed_size = 32768
+private_segment_fixed_size = 0
+vgpr_count = 238
+sgpr_count = 38
+wavefront_size = 32
+max_flat_workgroup_size = 160
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel.arg]]
+offset = 144
+size = 32
+value_kind = "by_value"
+name = "qa"
+
+[[kernel]]
+name = "qw4_qsa_attn_decode_h256_gqa8_fp8kv_nw8"
+symbol = "qw4_qsa_attn_decode_h256_gqa8_fp8kv_nw8.kd"
+kernarg_segment_size = 176
+kernarg_segment_align = 8
+group_segment_fixed_size = 45056
+private_segment_fixed_size = 0
+vgpr_count = 232
+sgpr_count = 38
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel.arg]]
+offset = 144
+size = 32
+value_kind = "by_value"
+name = "qa"
+
+[[kernel]]
+name = "qw4_qsa_attn_decode_h256_gqa8_i8kv_nw5"
+symbol = "qw4_qsa_attn_decode_h256_gqa8_i8kv_nw5.kd"
+kernarg_segment_size = 176
+kernarg_segment_align = 8
+group_segment_fixed_size = 32768
+private_segment_fixed_size = 0
+vgpr_count = 244
+sgpr_count = 38
+wavefront_size = 32
+max_flat_workgroup_size = 160
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel.arg]]
+offset = 144
+size = 32
+value_kind = "by_value"
+name = "qa"
+
+[[kernel]]
+name = "qw4_qsa_attn_decode_h256_gqa8_i8kv_nw8"
+symbol = "qw4_qsa_attn_decode_h256_gqa8_i8kv_nw8.kd"
+kernarg_segment_size = 176
+kernarg_segment_align = 8
+group_segment_fixed_size = 45056
+private_segment_fixed_size = 0
+vgpr_count = 244
+sgpr_count = 38
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "args"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel.arg]]
+offset = 144
+size = 32
+value_kind = "by_value"
+name = "qa"

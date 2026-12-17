@@ -73,3 +73,66 @@ extern "C" __global__ __launch_bounds__(256) void ink_mv_commit(
   const int keep = keeps[b];
   for (int r = 0; r < 3; ++r) dst[(long)r * C + c] = hist[(long)(keep + r) * C + c];
 }
+
+// INK-NSLOT (docs/INKLING2.md INK-NSLOT): the HETEROGENEOUS multi verify -- sequence b holds
+// len[b] chained rows starting at row r0[b] (1..8 rows each, contiguous, in sequence order); a
+// row's index inside its sequence is row_j[t]. The three bodies are the uniform ones' math in the
+// same order with j / r0 read from the tables (a uniform layout gives the same bytes): the history
+// entry b sits at hist + b (3 + Wm) C, Wm = the round's longest sequence (the table's stride).
+// The tables: row_j [MV_ROWS] i32, then r0 [8] i32 (keeps / row_seq as before).
+
+// grid (ceil(C / 256), T)
+extern "C" __global__ __launch_bounds__(256) void ink_mvh_sconv(
+    const float* __restrict__ x, int ld_x, const unsigned short* __restrict__ w,   // [C, 4]
+    const float* __restrict__ st,   // [slots][3][C], oldest first
+    const int* __restrict__ row_seq, const float* __restrict__ resid, int ld_r,
+    float* __restrict__ o, int ld_o, const int* __restrict__ row_j, int C) {
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  if (c >= C) return;
+  const int t = blockIdx.y;
+  const int j = row_j[t], r0 = t - j;
+  const float* sb = st + (long)row_seq[t] * 3 * C;
+  float wt[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) wt[i] = mv_bf(w[(long)c * 4 + i]);
+  float acc = 0.f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int s = j - 3 + i;
+    const float v = s >= 0 ? x[(long)(r0 + s) * ld_x + c] : sb[(long)(3 + s) * C + c];
+    acc = acc + v * wt[i];
+  }
+  float y = (acc + x[(long)t * ld_x + c]) / 2.2360679774997898f;
+  if (resid) y = y + resid[(long)t * ld_r + c];
+  o[(long)t * ld_o + c] = y;
+}
+
+// grid (ceil(C / 256), 3 + Wm, B); rows past a sequence's length are not written
+extern "C" __global__ __launch_bounds__(256) void ink_mvh_hist(const float* __restrict__ st,
+                                                               const int* __restrict__ row_seq,
+                                                               const float* __restrict__ x, int ldx,
+                                                               int C, int Wm,
+                                                               const int* __restrict__ r0s,
+                                                               const int* __restrict__ lens,
+                                                               float* __restrict__ hist) {
+  const int c = blockIdx.x * 256 + threadIdx.x, r = blockIdx.y, b = blockIdx.z;
+  if (c >= C || r >= 3 + lens[b]) return;
+  float* h = hist + (long)b * (3 + Wm) * C;
+  const int r0 = r0s[b];
+  const float* sb = st + (long)row_seq[r0] * 3 * C;
+  h[(long)r * C + c] = r < 3 ? sb[(long)r * C + c] : x[(long)(r0 + r - 3) * ldx + c];
+}
+
+// grid (ceil(maxC / 256), n, B): entry e = (hist, state base, C) as three u64 words
+extern "C" __global__ __launch_bounds__(256) void ink_mvh_commit(
+    const unsigned long long* __restrict__ tab, const int* __restrict__ keeps,
+    const int* __restrict__ row_seq, const int* __restrict__ r0s, int Wm) {
+  const unsigned long long* e = tab + 3 * blockIdx.y;
+  const int C = (int)e[2], b = blockIdx.z;
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  if (c >= C) return;
+  const float* hist = (const float*)e[0] + (long)b * (3 + Wm) * C;
+  float* dst = (float*)e[1] + (long)row_seq[r0s[b]] * 3 * C;
+  const int keep = keeps[b];
+  for (int r = 0; r < 3; ++r) dst[(long)r * C + c] = hist[(long)(keep + r) * C + c];
+}

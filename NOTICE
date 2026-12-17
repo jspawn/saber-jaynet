@@ -4,6 +4,14 @@ Copyright 2026 GGZ14
 This product includes software developed by GGZ14
 (https://github.com/GGZ14/saber-engine).
 
+Third-party attribution:
+
+FITQ (format, converter and reader) by Morrowmake, Apache License 2.0
+(https://github.com/Morrowmake/fitq). Saber reads FITQ containers with its own code: the
+trellis ("tqd") decode kernels and tools/pack/fitq_import.py are written from the FITQ
+FORMAT.md specification text (CC BY 4.0); no FITQ source code is included. An imported tier
+carries the FITQ checkpoint's own LICENSE file as FITQ-LICENSE.
+
 MACaQ
 Copyright (c) 2026 the MACAQ authors
 

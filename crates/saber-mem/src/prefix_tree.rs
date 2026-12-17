@@ -159,8 +159,9 @@ pub struct LawState {
     pub last_cut: u32,
     /// The last ids (enough for the longest pattern).
     tail: Vec<u32>,
-    /// The first ids (the system check).
-    head: Vec<u32>,
+    /// Start position of the current leading system turn (allows consecutive leading system turns
+    /// such as Qwen4's short effort turn followed by the caller's system prompt).
+    sys_start: u32,
     /// The system message's end was seen (or ruled out).
     sys_done: bool,
 }
@@ -183,6 +184,27 @@ impl CutLaw {
                 vec![IM_START, ASSISTANT, NL, THINK, NL],
                 vec![IM_START, ASSISTANT, NL, THINK, NL2, THINK_END, NL2],
             ]
+        };
+        CutLaw {
+            gens,
+            sys_head: vec![IM_START, SYSTEM, NL],
+            msg_end: vec![IM_END, NL],
+            min_gap,
+            sys_min,
+            grid: rule.grid,
+        }
+    }
+
+    /// QW4-DF2-P2: Qwen4-35B-A3B (`qwen4chat`) cut law — tight `<think>` generation prompt
+    /// (`<|im_start|>assistant\n<think>`, shared prefix of both thinking-on and thinking-off
+    /// `<think></think>` turns) + consecutive leading system turns (effort turn + caller system).
+    #[must_use]
+    pub fn qwen4_chat_rule(min_gap: u32, sys_min: u32, rule: CutRule) -> CutLaw {
+        use qwen4::*;
+        let gens = if rule.asst {
+            vec![vec![IM_START, ASSISTANT, NL]]
+        } else {
+            vec![vec![IM_START, ASSISTANT, NL, THINK]]
         };
         CutLaw {
             gens,
@@ -218,25 +240,23 @@ impl CutLaw {
             if st.tail.len() > keep {
                 st.tail.remove(0);
             }
-            if st.head.len() < self.sys_head.len() {
-                st.head.push(t);
-            }
             let q = st.pos;
             if !st.sys_done {
-                if st.head.len() >= self.sys_head.len().min(q as usize)
-                    && st.head[..st.head.len().min(self.sys_head.len())]
-                        != self.sys_head[..st.head.len().min(self.sys_head.len())]
-                {
-                    st.sys_done = true;
-                } else if q as usize > self.sys_head.len()
-                    && Self::ends_with(&st.tail, &self.msg_end)
-                {
-                    st.sys_done = true;
+                let rel = (q - st.sys_start) as usize;
+                if rel <= self.sys_head.len() {
+                    if t != self.sys_head[rel - 1] {
+                        st.sys_done = true;
+                    }
+                } else if Self::ends_with(&st.tail, &self.msg_end) {
                     if self.sys_min > 0 && q >= self.sys_min {
+                        st.sys_done = true;
                         st.last_cut = q;
                         out.push((q, CutKind::Sys));
                         continue;
                     }
+                    // Short leading system turn (e.g. Qwen4's effort turn): keep scanning if the
+                    // immediately following turn is also a system turn.
+                    st.sys_start = q;
                 }
             }
             if q - st.last_cut >= self.min_gap.max(1)
@@ -1035,5 +1055,31 @@ mod tests {
         t.tick();
         t.touch(&k(2));
         assert_eq!(t.victims(), vec![k(2), k(9)]);
+    }
+
+    #[test]
+    fn qw4df2_p2_qwen4_chat_rule_cuts_effort_plus_system_and_tight_think() {
+        use qwen4::*;
+        let law = CutLaw::qwen4_chat_rule(DEFAULT_MIN_GAP, DEFAULT_SYS_MIN, CutRule::default());
+        let mut ids = Vec::new();
+        // Qwen4 effort turn (short leading system turn, < 512 tokens)
+        ids.extend_from_slice(&[IM_START, SYSTEM, NL, 10, 11, 12, IM_END, NL]);
+        // Caller's system turn (>= 512 tokens)
+        ids.extend_from_slice(&[IM_START, SYSTEM, NL]);
+        ids.extend(std::iter::repeat_n(42u32, 600));
+        ids.extend_from_slice(&[IM_END, NL]);
+        let sys_end = ids.len() as u32;
+        // User turn + tight thinking-on generation prompt
+        ids.extend_from_slice(&[IM_START, 846, NL]);
+        ids.extend(std::iter::repeat_n(99u32, 80));
+        ids.extend_from_slice(&[IM_END, NL, IM_START, ASSISTANT, NL, THINK]);
+        let gen_end = ids.len() as u32;
+        let mut st = LawState::default();
+        let cuts = law.feed(&mut st, &ids);
+        assert_eq!(
+            cuts,
+            vec![(sys_end, CutKind::Sys), (gen_end, CutKind::Turn)]
+        );
+        assert!(CutLaw::end_node(&cuts, &st));
     }
 }

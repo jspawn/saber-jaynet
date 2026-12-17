@@ -42,7 +42,7 @@ struct UnionKeys {
   cints kslot;             // [cta][k] page * 16 + slot, ascending key position
   const uint8_t* kbits;    // [cta][k / 8][row] visibility byte, bit e = key 8 b + e
   cints nkeys;             // [cta] listed keys
-  long kstride;            // keys per cta row of kslot (kbits: kstride * 4 bytes per cta)
+  long kstride;            // keys per cta row of kslot (kbits: kstride * kBitRows / 8 bytes per cta; 4 at GQA >= 12)
 };
 static_assert(sizeof(UnionKeys) == 32, "UnionKeys is the 32-byte QSA kernarg");
 
@@ -52,6 +52,8 @@ template <class T, class F> struct pick<false, T, F> { typedef F type; };
 constexpr int kHead = 256;      // head dim
 constexpr int kPage = 16;       // KV slots per page
 constexpr int kSlotElems = 512; // K (256) then V (256) per slot
+constexpr int kKScaleOff = 8192; // inline per-64-dim K f16 scales [16][4] inside an i8kv page
+constexpr int kVScaleOff = 8320; // inline per-64-dim V f16 scales [16][4] inside an i8kv page
 constexpr float kLog2e = 1.44269504089f;
 constexpr float kFloor = -3.0e38f;
 
@@ -114,6 +116,31 @@ __device__ __forceinline__ f16x8 e4m3x8_to_f16(u32x2 raw) {
   u32x2 lo = e4m3x4_to_f16(raw.x);
   u32x2 hi = e4m3x4_to_f16(raw.y);
   u32x4 r = {lo.x, lo.y, hi.x, hi.y};
+  return __builtin_bit_cast(f16x8, r);
+}
+
+// signed int8 byte extraction -> f32
+__device__ __forceinline__ float i8_byte(uint32_t w, int shift) {
+  return (float)((int)(w << (24 - shift)) >> 24);
+}
+
+// 8 signed int8 bytes with one uniform group scale -> one f16x8 operand (K widen)
+__device__ __forceinline__ f16x8 i8x8_to_f16_s(u32x2 raw, float s) {
+  u32x4 r;
+  r.x = rtz_pair(i8_byte(raw.x, 0) * s, i8_byte(raw.x, 8) * s);
+  r.y = rtz_pair(i8_byte(raw.x, 16) * s, i8_byte(raw.x, 24) * s);
+  r.z = rtz_pair(i8_byte(raw.y, 0) * s, i8_byte(raw.y, 8) * s);
+  r.w = rtz_pair(i8_byte(raw.y, 16) * s, i8_byte(raw.y, 24) * s);
+  return __builtin_bit_cast(f16x8, r);
+}
+
+// 8 signed int8 bytes (keys 0..7 of one dim) with per-key scales sv[0..7] -> one f16x8 operand (V widen)
+__device__ __forceinline__ f16x8 i8x8_to_f16_v(u32x2 raw, const float (&sv)[8]) {
+  u32x4 r;
+  r.x = rtz_pair(i8_byte(raw.x, 0) * sv[0], i8_byte(raw.x, 8) * sv[1]);
+  r.y = rtz_pair(i8_byte(raw.x, 16) * sv[2], i8_byte(raw.x, 24) * sv[3]);
+  r.z = rtz_pair(i8_byte(raw.y, 0) * sv[4], i8_byte(raw.y, 8) * sv[5]);
+  r.w = rtz_pair(i8_byte(raw.y, 16) * sv[6], i8_byte(raw.y, 24) * sv[7]);
   return __builtin_bit_cast(f16x8, r);
 }
 

@@ -417,6 +417,89 @@ impl ShmLine {
         self.counts.bytes += mine.len() as u64;
         Ok(theirs)
     }
+
+    /// Variable-length peer exchange (e.g. rank 0 sends a command frame while rank 1 sends `&[]`).
+    ///
+    /// Spins hot for 2 ms so active decode/commit handshakes land in <1 us with zero syscalls, then
+    /// sleeps in 200 us steps to avoid burning CPU while idle. When `idle_wait` is true (follower
+    /// waiting for the next command between requests), the wait has no timeout; when false, it
+    /// enforces `self.timeout`.
+    ///
+    /// # Errors
+    /// [`Self::post`]'s, a timeout (when `!idle_wait`), a protocol mismatch, a payload exceeding
+    /// `self.cap`, or a torn read.
+    pub fn exchange_var(&mut self, mine: &[u8], idle_wait: bool) -> Result<Vec<u8>, String> {
+        let seq = self.seq + 1;
+        self.post(seq, mine)?;
+        let peer = 1 - self.rank;
+        let s = self.slot_off(peer, seq);
+        let mut h = self.word(s).load(Ordering::Acquire);
+        if h != seq {
+            self.counts.late += 1;
+            let t = Instant::now();
+            let mut spins = 0u64;
+            loop {
+                if h > seq || (h != 0 && h + self.slots != seq) {
+                    return Err(format!(
+                        "cmd line rank {}: call {seq}'s slot holds call {h}",
+                        self.rank
+                    ));
+                }
+                let el = t.elapsed();
+                if !idle_wait && el > self.timeout {
+                    return Err(format!(
+                        "cmd line rank {}: the peer never posted call {seq} (slot at {h})",
+                        self.rank
+                    ));
+                }
+                spins += 1;
+                if el >= Duration::from_millis(2) {
+                    std::thread::sleep(Duration::from_micros(200));
+                } else if spins > 4096 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+                h = self.word(s).load(Ordering::Acquire);
+                if h == seq {
+                    break;
+                }
+            }
+        }
+        let n = self.word(s + 8).load(Ordering::Relaxed) as usize;
+        if n > self.cap {
+            return Err(format!(
+                "cmd line rank {}: call {seq} carries {n} B > cap {}",
+                self.rank, self.cap
+            ));
+        }
+        let words = n.div_ceil(8);
+        let mut out = Vec::with_capacity(words * 8);
+        for i in 0..words {
+            out.extend_from_slice(
+                &self
+                    .word(s + HEAD + 8 * i)
+                    .load(Ordering::Relaxed)
+                    .to_le_bytes(),
+            );
+        }
+        out.truncate(n);
+        let tr = self.word(s + HEAD + words * 8).load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        let h2 = self.word(s).load(Ordering::Acquire);
+        if h2 != seq || tr != seq {
+            return Err(format!(
+                "cmd line rank {}: call {seq} torn under the copy (header {h2}, trailer {tr})",
+                self.rank
+            ));
+        }
+        let own = self.outbox(self.rank);
+        self.word(own).store(seq, Ordering::Release);
+        self.seq = seq;
+        self.counts.calls += 1;
+        self.counts.bytes += mine.len() as u64;
+        Ok(out)
+    }
 }
 
 impl Drop for ShmLine {
@@ -555,5 +638,22 @@ mod tests {
         a.post(1, &[1u8; 8]).unwrap();
         let e = a.take_with(1, 8, || {}).unwrap_err();
         assert!(e.contains("never posted call 1"), "{e}");
+    }
+
+    #[test]
+    fn exchange_var_asymmetric_rounds() {
+        let (mut a, mut b) = pair("var", 256);
+        let t = std::thread::spawn(move || {
+            for i in 1u64..=32 {
+                let msg = frame(0, i, (i as usize * 7) % 200);
+                let ack = a.exchange_var(&msg, false).unwrap();
+                assert!(ack.is_empty());
+            }
+        });
+        for i in 1u64..=32 {
+            let got = b.exchange_var(&[], true).unwrap();
+            assert_eq!(got, frame(0, i, (i as usize * 7) % 200));
+        }
+        t.join().unwrap();
     }
 }

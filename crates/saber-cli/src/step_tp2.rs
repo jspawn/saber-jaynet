@@ -63,7 +63,9 @@ use saber_mem::dio::OpenMode;
 use saber_mem::ledger::{Ledger, Pool};
 use saber_mem::pack::PackReader;
 use saber_mem::upload::{HipSink, PinnedRing, Upload, UploadConfig};
-use saber_model::graph::{Geometry, Graph, ModelConfig, Phase};
+#[cfg(test)]
+use saber_model::graph::ModelConfig;
+use saber_model::graph::{Geometry, Graph, Phase};
 
 use crate::layer::{pack_file, to_device};
 use crate::step_capture::{family, index_table, read_prompt_ids, reset_state};
@@ -181,6 +183,9 @@ pub struct StepTp2Args {
     pub port: Option<u16>,
     /// The HIP runtime to load, passed through to the children.
     pub hip_lib: String,
+    /// ST27: the rule levers both ranks plan under: `served` (the launcher's defaults, the
+    /// default) or `bare` (the committed rules alone). See [`rule_levers`].
+    pub levers: String,
 }
 
 /// Every op as its own sub-graph, timed in its real position, with both ranks in lockstep.
@@ -467,6 +472,7 @@ impl StepTp2Args {
             fusion_control,
             head_on_every_row,
             hip_lib,
+            levers,
             // PARENT-ONLY, and not an oversight: the child is told which rank it is and where to
             // meet by THIS function's arguments. Forwarding the parent's own `None`s would leave
             // the child deciding it is a parent and spawning two more of itself.
@@ -507,6 +513,9 @@ impl StepTp2Args {
         flag(&mut a, "--peak-tflops", peak_tflops);
         a.push(OsString::from("--hip-lib"));
         a.push(OsString::from(hip_lib));
+        // ST27: by value, so a child never plans under its parser's default.
+        a.push(OsString::from("--levers"));
+        a.push(OsString::from(levers));
         if *per_op {
             a.push(OsString::from("--per-op"));
         }
@@ -634,14 +643,38 @@ fn rank_main(hip: &HipThread, rank: u32, args: &StepTp2Args) -> anyhow::Result<u
     };
     let peer = Arc::new(RankPeer::new(Arc::new(exchange)));
 
-    let graph = Graph::qwen38_27b_at_width(ModelConfig::qwen38_27b(), 2, args.spec_width)?;
-    let graph = if args.gdn_state_f16 {
-        graph.with_gdn_state_f16()?
+    // ST27: the graph AS THE PACK DRIVES IT (the head kind, the MACaQ producers, the W8 / iu8
+    // GEMMs), through the served engine's own builder: the records this step binds are the ones
+    // the served engine binds, never a second table (the pre-ST27 graph was the plain MXFP4 one,
+    // and the MACaQ packs lacked 914 of its records).
+    let graph = saber_engine::device::pack_target_graph(&saber_engine::device::PackGraph {
+        pack: &args.pack,
+        rank,
+        world: 2,
+        width: args.spec_width,
+        gdn_state_f16: args.gdn_state_f16,
+        macaq_had: None,
+        head: saber_engine::head_share::TargetHead::Exact,
+    })?;
+    // ST27: the served engine's rule levers (`--levers served`, the default) or the bare committed
+    // rules (`--levers bare`, this command's pre-ST27 plans).
+    let levers = rule_levers(&args.levers)?;
+    let mxfp4 = levers.mxfp4().map_err(anyhow::Error::msg)?;
+    let saber = levers.saber().map_err(anyhow::Error::msg)?;
+    // The prefill GDN chunk scan is a PROCESS knob read at plan time: the served default
+    // (`DEFAULT_GDN_SCAN`, the exact-gate body) under `served`, the split body under `bare`.
+    let scan = if args.levers == "served" {
+        saber_kernels::saber::DEFAULT_GDN_SCAN
     } else {
-        graph
+        "split"
     };
-    let mxfp4 = LaunchRules::prod_mxfp4()?;
-    let saber = SaberRules::prod_saber()?;
+    saber_kernels::saber::set_gdn_scan(scan)?;
+    if rank == 0 {
+        println!(
+            "levers    {}: mxfp4 `{}`, ar wpar {}, race check {}, gdn scan {scan}",
+            args.levers, mxfp4.name, saber.ar.wpar, saber.ar.race_check
+        );
+    }
     let head_rules = HeadRules::prod_head()?;
     let ids = read_prompt_ids(&args.prompt_ids, args.prompt_index)?;
     let layers: Vec<u32> = (0..graph.config.num_hidden_layers).collect();
@@ -656,16 +689,14 @@ fn rank_main(hip: &HipThread, rank: u32, args: &StepTp2Args) -> anyhow::Result<u
     let probe = plan_for(
         &graph,
         &layers,
-        // Whichever bucket was asked for: the op SET differs between the phases, the weight
-        // records do not, and this probe exists to learn the records.
-        *args.rows.first().or(args.prefill.first()).unwrap_or(&5),
+        // One sequence's decode step at the graph's width: the op SET differs between the
+        // phases, the weight records do not, and this probe exists to learn the records. (ST27:
+        // never a prefill bucket -- a combined plan puts the head on EVERY row, and the exact
+        // bf16 head's rules refuse a 2,048-row head.)
+        graph.verify_width,
         args.ctx,
         rank,
-        if args.rows.is_empty() {
-            Phase::Prefill
-        } else {
-            Phase::Decode
-        },
+        Phase::Decode,
         &mxfp4,
         &saber,
         true,
@@ -678,13 +709,28 @@ fn rank_main(hip: &HipThread, rank: u32, args: &StepTp2Args) -> anyhow::Result<u
         // A rectangle: a band binds the same weight records (C2).
         None,
     )?;
+    // ST27: the plan's own keys (the combined probe carries the head's, whatever kind the pack's
+    // head is) -- the hand-listed `lm_head.w` / `.ws` / `.wref` triple was the MXFP4 head's and
+    // no served pack carries it.
     let mut want = probe.weight_keys();
     want.insert("model.language_model.embed_tokens.weight".to_string());
     want.insert("model.language_model.norm.weight".to_string());
-    for k in ["lm_head.w", "lm_head.ws", "lm_head.wref"] {
-        want.insert(k.to_string());
-    }
     let reader = PackReader::open(&pack_file(&args.pack, rank))?;
+    let missing = missing_records(&want, (0..reader.records().len()).map(|i| reader.name(i)));
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "rank {rank}: {} record(s) this step binds are not in {}: {}{}",
+            missing.len(),
+            args.pack.display(),
+            missing
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+            if missing.len() > 8 { ", ..." } else { "" }
+        );
+    }
     let mut layout_of: BTreeMap<String, u32> = BTreeMap::new();
     let mut idx: Vec<usize> = Vec::new();
     for (i, rec) in reader.records().iter().enumerate() {
@@ -784,6 +830,119 @@ fn rank_main(hip: &HipThread, rank: u32, args: &StepTp2Args) -> anyhow::Result<u
     }
     drop(sink);
     Ok(failures)
+}
+
+/// ST27: this rank's head row (the chunk's last row, `logits.partial` row 0 in the head arena:
+/// the vocabulary SHARD, bf16) reduced on the host to (max, argmax, log-sum-exp); the two ranks
+/// swap theirs and rank 0 prints the greedy token, its logprob over the whole vocabulary, and the
+/// shard's top 5.
+fn first_token_line(
+    hip: &HipThread,
+    stream: &Stream,
+    peer: &Arc<RankPeer>,
+    rank: u32,
+    head: &BlockExecutor,
+    head_plan: &BlockPlan<'_>,
+    rows: u32,
+) -> anyhow::Result<()> {
+    let b = head_plan
+        .locate("logits.partial")
+        .ok_or_else(|| anyhow::anyhow!("the head plans no `logits.partial`"))?;
+    let head_rows = head_plan.bucket.q_len().max(1) * head_plan.bucket.num_seqs().max(1);
+    let shard = usize::try_from(b.bytes)? / 2 / usize::try_from(head_rows)?;
+    let mut raw = vec![0u8; shard * 2];
+    head.download(hip, b.offset, &mut raw, stream)?;
+    let row: Vec<f32> = raw
+        .chunks_exact(2)
+        .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+        .collect();
+    let (arg, max) =
+        row.iter()
+            .enumerate()
+            .fold((0usize, f32::NEG_INFINITY), |(ai, am), (i, v)| {
+                if *v > am {
+                    (i, *v)
+                } else {
+                    (ai, am)
+                }
+            });
+    let lse = f64::from(max)
+        + row
+            .iter()
+            .map(|v| (f64::from(*v) - f64::from(max)).exp())
+            .sum::<f64>()
+            .ln();
+    let global = u64::from(rank) * shard as u64 + arg as u64;
+    let mut mine = Vec::with_capacity(24);
+    mine.extend_from_slice(&f64::from(max).to_le_bytes());
+    mine.extend_from_slice(&global.to_le_bytes());
+    mine.extend_from_slice(&lse.to_le_bytes());
+    let theirs = peer
+        .exchange()
+        .swap_bytes(&format!("st27.first.p{rows}"), &mine)?;
+    anyhow::ensure!(
+        theirs.len() == 24,
+        "the peer's first-token frame is {} B",
+        theirs.len()
+    );
+    let f = |v: &[u8], i: usize| -> [u8; 8] { v[i * 8..i * 8 + 8].try_into().expect("8 B") };
+    let (pmax, pid, plse) = (
+        f64::from_le_bytes(f(&theirs, 0)),
+        u64::from_le_bytes(f(&theirs, 1)),
+        f64::from_le_bytes(f(&theirs, 2)),
+    );
+    if rank == 0 {
+        let (m, id) = if f64::from(max) >= pmax {
+            (f64::from(max), global)
+        } else {
+            (pmax, pid)
+        };
+        let hi = lse.max(plse);
+        let total = hi + ((lse - hi).exp() + (plse - hi).exp()).ln();
+        let mut top: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+        top.sort_by(|a, b| b.1.total_cmp(&a.1));
+        println!(
+            "firsttok  p{rows}: greedy token {id} logit {m:.4} logprob {:.6} (shard {shard} a rank; \
+             rank 0 top5 {:?})",
+            m - total,
+            top.iter().take(5).map(|(i, v)| (*i, *v)).collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
+/// ST27: `--levers served` (the launcher's defaults, `saber_engine::device::RuleLevers::served`)
+/// or `bare` (every lever off: the committed rules as they load, this command's pre-ST27 plans).
+pub(crate) fn rule_levers(name: &str) -> anyhow::Result<saber_engine::device::RuleLevers> {
+    match name {
+        "served" => saber_engine::device::RuleLevers::served().map_err(anyhow::Error::msg),
+        "bare" => Ok(saber_engine::device::RuleLevers {
+            mid_chunk_gemm: false,
+            mid_chunk_atiled: false,
+            pf_tm2: false,
+            dwn4: false,
+            head_nt: false,
+            conv_rows: false,
+            head_m64: false,
+            decode_pf: false,
+            skinny_gate: false,
+            ar_wpar: false,
+            race_check: false,
+        }),
+        other => anyhow::bail!("--levers {other}: `served` or `bare`"),
+    }
+}
+
+/// ST27: the records `want` names that the pack does not carry, by name (sorted).
+pub(crate) fn missing_records<'a>(
+    want: &std::collections::BTreeSet<String>,
+    have: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let have: std::collections::BTreeSet<&str> = have.collect();
+    want.iter()
+        .filter(|k| !have.contains(k.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// Fill every arena buffer an op that a fusion FOLDED would have written with 0xFF (ws-h37).
@@ -1231,6 +1390,8 @@ pub(crate) fn fusion_options(o: PlanOptions, fusion: &str) -> anyhow::Result<Pla
     Ok(match fusion {
         "both" | "all" => o.with_decode_fusion(),
         "h37" => o.with_h37_fusion(),
+        // Q27-FUS: the served set without row 3 (rows 1-2 + 7), `--decode-fusion nor3`.
+        "nor3" => o.with_h37_fusion().with_rope_append(),
         "nq" => o.with_fusion(),
         "pair" => o.with_gemm_pair(),
         "gemm-ar" => o.with_fusion().with_gemm_ar(),
@@ -1244,7 +1405,7 @@ pub(crate) fn fusion_options(o: PlanOptions, fusion: &str) -> anyhow::Result<Pla
         "gdn-nq" => o.with_gdn_nq(),
         "h42" => o.with_h42_fusion(),
         other => anyhow::bail!(
-            "--fusion {other}: both, all, h37, h40, h42, nq, pair, gemm-ar, gemm-smq, gdn-nq, \
+            "--fusion {other}: both, all, h37, nor3, h40, h42, nq, pair, gemm-ar, gemm-smq, gdn-nq, \
              rope-append or attn-combine"
         ),
     })
@@ -1938,6 +2099,20 @@ fn one_bucket(
             dead.push((usize::try_from(*offset)?, usize::try_from(*bytes)?));
         }
     }
+    // ST27: an iu8 activation edge (`ATiledI8`) is padded to whole 16-row tiles; the
+    // fused producer (the `_nq` int8 twin / row 3 on `macaq_iu8f`) writes the pad rows, the unfused
+    // producer leaves them as the seed. No consumer reads a pad row (every one is row-masked), so
+    // the pad rows' bytes are excluded -- by the fragment permutation, counted, never silent.
+    let pads = iu8_pad_rows(&plan, rows)?;
+    if !pads.is_empty() && rank == 0 {
+        println!(
+            "iu8pad    {} byte range(s), {} B: the pad rows of the ATiledI8 edges at {rows} rows \
+             (16-row tiles), excluded from the gate",
+            pads.len(),
+            pads.iter().map(|(_, l)| l).sum::<usize>()
+        );
+    }
+    dead.extend(pads);
     dead.sort_unstable();
     dead.dedup();
     let mut live = vec![true; eager_arena.len()];
@@ -2087,6 +2262,13 @@ fn one_bucket(
         failures += 1;
     }
     let (eager_arena, eager_states) = snapshot_all(hip, &exec, &head_exec, &owned)?;
+    // ST27: a prefill chunk's FIRST TOKEN, both vocabulary halves combined on the host (greedy, the
+    // full-vocabulary log-softmax): what the served engine's greedy first token is compared with.
+    if phase == Phase::Prefill {
+        if let (Some(h), Some(hp)) = (head_exec.as_ref(), head_plan.as_ref()) {
+            first_token_line(hip, stream, peer, rank, h, hp, rows)?;
+        }
+    }
 
     // ---- capture: the step AND its reduces, one graph per rank ---------------------------------
     reset_state(hip, &mut exec, &owned, &state_ptrs, ctx, stream)?;
@@ -2253,6 +2435,23 @@ fn one_bucket(
     )?;
     tp2::wait_bounded(ctx, stream, "the unfused capture")?;
     peer.rendezvous("post-capture-unfused")?;
+    // Q27-FUS: the FUSED BODY alone (no selections, no head, no argmax) as its own graph: the
+    // unfused graph above is body-only, so `fused body` vs `unfused graph` is the like-for-like
+    // fusion price; `graph replay` vs `unfused graph` also carries the head (on the MACaQ iu8 pack
+    // the exact bf16 head, ~2 ms a step) and was read as the fusion's cost before Q27-FUS.
+    peer.rendezvous("pre-capture-fbody")?;
+    let fbody_g = CapturedBlock::capture_bound(
+        ctx,
+        &mut launcher,
+        &bound,
+        stream,
+        format!("step.tp2.{label}.r{rank}.fbody"),
+        proof,
+        PeerCapture::Lockstep,
+        &capture_counters,
+    )?;
+    tp2::wait_bounded(ctx, stream, "the fused body capture")?;
+    peer.rendezvous("post-capture-fbody")?;
     if rank == 0 {
         println!(
             "captured  {} node(s) for the unfused plan (its budget is {want_unfused}) — {}; the \
@@ -2278,6 +2477,7 @@ fn one_bucket(
     let mut e: Vec<f64> = Vec::with_capacity(args.iters);
     let mut n: Vec<f64> = Vec::with_capacity(args.iters);
     let mut u: Vec<f64> = Vec::with_capacity(args.iters);
+    let mut fb: Vec<f64> = Vec::with_capacity(args.iters);
     for i in 0..(args.warmup + args.iters) {
         peer.rendezvous(&format!("t{i}-g"))?;
         hip.record_event(&start, stream)?;
@@ -2292,6 +2492,13 @@ fn one_bucket(
         hip.record_event(&end, stream)?;
         tp2::wait_bounded(ctx, stream, "a timed unfused replay")?;
         let uv = f64::from(hip.elapsed_ms(&start, &end)?);
+
+        peer.rendezvous(&format!("t{i}-fb"))?;
+        hip.record_event(&start, stream)?;
+        fbody_g.replay(ctx, stream)?;
+        hip.record_event(&end, stream)?;
+        tp2::wait_bounded(ctx, stream, "a timed fused-body replay")?;
+        let fbv = f64::from(hip.elapsed_ms(&start, &end)?);
 
         peer.rendezvous(&format!("t{i}-e"))?;
         hip.record_event(&start, stream)?;
@@ -2322,6 +2529,7 @@ fn one_bucket(
             e.push(ev);
             n.push(nv);
             u.push(uv);
+            fb.push(fbv);
         }
     }
     let med = |v: &mut Vec<f64>| {
@@ -2329,6 +2537,7 @@ fn one_bucket(
         v[v.len() / 2]
     };
     let (gm, em, nm, um) = (med(&mut g), med(&mut e), med(&mut n), med(&mut u));
+    let fbm = med(&mut fb);
     let theirs = f64::from_bits(
         peer.exchange()
             .swap_digest("step-ms", gm.to_bits())
@@ -2605,6 +2814,14 @@ fn one_bucket(
             100.0 * (gm - um) / um
         );
         println!(
+            "          fused body     rank 0 {fbm:>8.3} ms  (no head, = the unfused graph's \
+             scope): the fusion saves {:>6.3} ms, {:+.1}% (Q27-FUS: the like-for-like price); \
+             the head + selections are {:>6.3} ms",
+            um - fbm,
+            100.0 * (um - fbm) / um,
+            gm - fbm
+        );
+        println!(
             "          without the {collectives} reduces {nm:>8.3} ms: the all-reduces are \
              {:>6.3} ms, {:.1}% of the unfused step",
             um - nm,
@@ -2652,6 +2869,46 @@ fn one_bucket(
 /// `ATiledFp8` and the unfused plan declares `RowMajorFp8` at the same offset into row-major
 /// order, so the two arms compare by value. Returns how many buffers it rewrote. A buffer whose
 /// offset or size differs between the plans is refused: the gate's premise is one arena.
+/// ST27: the byte ranges of the PAD rows (`rows..` up to the next 16) of every `ATiledI8` edge in
+/// `plan`, in the A-tiled fragment order (`untile_mid_band_edges`' permutation), and the pad tail
+/// of a per-row f32 scale vector carrying the same tag.
+fn iu8_pad_rows(
+    plan: &saber_exec::layer::BlockPlan<'_>,
+    rows: u32,
+) -> anyhow::Result<Vec<(usize, usize)>> {
+    use saber_model::graph::Layout;
+    let m = rows as usize;
+    let mp = m.div_ceil(16) * 16;
+    let mut out = Vec::new();
+    if mp == m {
+        return Ok(out);
+    }
+    for b in &plan.buffers {
+        if b.layout != Layout::ATiledI8 {
+            continue;
+        }
+        let (off, len) = (usize::try_from(b.offset)?, usize::try_from(b.bytes)?);
+        if len == 4 * mp {
+            out.push((off + 4 * m, 4 * (mp - m)));
+            continue;
+        }
+        if len == 4 * m || len % mp != 0 {
+            continue;
+        }
+        let k = len / mp;
+        if k % 16 != 0 {
+            continue;
+        }
+        for r in m..mp {
+            for g in 0..k / 8 {
+                let t = (((r >> 4) * (k / 16) + (g >> 1)) * 32 + (r & 15) + 16 * (g & 1)) * 8;
+                out.push((off + t, 8));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn untile_mid_band_edges(
     fused: &saber_exec::layer::BlockPlan<'_>,
     unfused: &saber_exec::layer::BlockPlan<'_>,
@@ -2755,6 +3012,7 @@ mod tests {
             fusion_control: "pair-ks".to_owned(),
             head_on_every_row: true,
             hip_lib: "/opt/rocm/lib/libamdhip64.so.7".to_owned(),
+            levers: "bare".to_owned(),
             // Parent-only; the child gets these from `child_argv`'s own arguments.
             rank: None,
             port: None,
@@ -2809,6 +3067,7 @@ mod tests {
             rank_of,
             port,
             hip_lib,
+            levers,
         } = cli.cmd
         else {
             panic!("the child argv named a different subcommand");
@@ -2848,6 +3107,7 @@ mod tests {
         assert_eq!(skinny_gate, args.skinny_gate);
         assert_eq!(no_slot_reuse, args.no_slot_reuse);
         assert_eq!(hip_lib, args.hip_lib);
+        assert_eq!(levers, args.levers);
         // The two the parent owns: the child is TOLD which rank it is and where to meet, and a
         // child that saw no `--rank-of` would decide it was a parent and spawn two more.
         assert_eq!(rank_of, Some(1));
@@ -3012,6 +3272,7 @@ mod tests {
             fusion_control: "gemmar-rows".to_owned(),
             head_on_every_row: false,
             hip_lib: "x".to_owned(),
+            levers: "served".to_owned(),
             rank: None,
             port: None,
         };
@@ -3083,6 +3344,7 @@ mod tests {
                 fusion_control: control.to_owned(),
                 head_on_every_row: false,
                 hip_lib: "x".to_owned(),
+                levers: "served".to_owned(),
                 rank: None,
                 port: None,
             };
@@ -3197,6 +3459,7 @@ mod tests {
             fusion_control: "none".to_owned(),
             head_on_every_row: false,
             hip_lib: "x".to_owned(),
+            levers: "served".to_owned(),
             rank: None,
             port: None,
         };
@@ -3318,5 +3581,281 @@ mod g6_untile_tests {
                 .count(),
             1
         );
+    }
+}
+
+/// ST27: the instrument binds the SERVED pack through the served engine's builders.
+#[cfg(test)]
+mod st27 {
+    use super::*;
+
+    /// The served levers are the launcher's flag laws at no flag, and the arm lists' defaults:
+    /// a flip of any of those moves `RuleLevers::served` with it, or this fails.
+    #[test]
+    fn the_served_levers_are_the_serve_flag_laws_at_their_defaults() {
+        let s = rule_levers("served").expect("served");
+        assert_eq!(s.mid_chunk_gemm, crate::mid_chunk_gemm_law(false, false));
+        assert_eq!(s.mid_chunk_atiled, crate::on_unless_off(false, false));
+        assert_eq!(s.skinny_gate, crate::on_unless_off(false, false));
+        assert_eq!(s.decode_pf, crate::on_unless_off(false, false));
+        assert_eq!(s.head_m64, crate::on_unless_off(false, false));
+        let b1 =
+            saber_engine::device::B1Arms::parse(saber_engine::device::DEFAULT_B1_ARMS).unwrap();
+        assert_eq!((s.head_nt, s.conv_rows), (b1.head_nt, b1.conv_rows));
+        assert!(!s.race_check);
+        // Every lever on today, and the name carries them in the engine's order.
+        let r = s.mxfp4().expect("rules");
+        assert!(
+            r.name.ends_with(
+                "+g5-folded-mt+g6-atiled-mid+cmp27t-pf2+cmp27x-dwn4+cmp27l-head-nt\
+                 +cmp27l-conv-rows+cmp27f-head-m64+cmp27e-decode-pf+g6-skinny"
+            ),
+            "{}",
+            r.name
+        );
+        let bare = rule_levers("bare").expect("bare").mxfp4().expect("rules");
+        assert_eq!(
+            bare.name,
+            saber_kernels::rules::LaunchRules::prod_mxfp4()
+                .unwrap()
+                .name
+        );
+        assert!(rule_levers("other").is_err());
+    }
+
+    /// TOOLS1: the served iu8 pack's b1s8 plan (the ST27 instrument's own `plan_for`) has a non-empty
+    /// layer-GEMM table: every iu8 linear binds its `.wi4` / `.wi8` rows (layout 17 / 18) and their
+    /// `.wi4s` / `.wi8s` per-row scales (layout 19), its bytes are exactly those records, and its
+    /// flops are `2 m n k` (ST27 read 0 shapes: only `gemm_w4a8` was a GEMM). Reads the pack's record
+    /// table only; skipped, by name, on a host without it.
+    #[test]
+    fn tools1_the_served_pack_gemm_table_has_the_iu8_linears() {
+        let pack =
+            std::path::Path::new("/mnt/nvme/saber-packs/qwen38-27b-macaq21-iu8-bc3-nari3a1c");
+        if !pack.join("rank0.pack").exists() {
+            eprintln!("SKIP: {} is not on this host", pack.display());
+            return;
+        }
+        let levers = rule_levers("served").unwrap();
+        let (mxfp4, saber) = (levers.mxfp4().unwrap(), levers.saber().unwrap());
+        let rank = 0u32;
+        let graph = saber_engine::device::pack_target_graph(&saber_engine::device::PackGraph {
+            pack,
+            rank,
+            world: 2,
+            width: 8,
+            gdn_state_f16: true,
+            macaq_had: None,
+            head: saber_engine::head_share::TargetHead::Exact,
+        })
+        .expect("the served graph");
+        let reader = PackReader::open(&crate::layer::pack_file(pack, rank)).expect("pack");
+        let mut record_len = std::collections::BTreeMap::new();
+        let mut layout = std::collections::BTreeMap::new();
+        for (i, r) in reader.records().iter().enumerate() {
+            record_len.insert(reader.name(i).to_owned(), r.length);
+            layout.insert(reader.name(i).to_owned(), r.layout_id);
+        }
+        let layers: Vec<u32> = (0..graph.config.num_hidden_layers).collect();
+        let plan = plan_for(
+            &graph,
+            &layers,
+            8,
+            8192,
+            rank,
+            Phase::Decode,
+            &mxfp4,
+            &saber,
+            true,
+            "both",
+            false,
+            false,
+            None,
+        )
+        .expect("b1s8 body");
+        let idx: Vec<usize> = (0..plan.steps.len()).collect();
+        let us = vec![1.0; idx.len()];
+        let rows = crate::step_capture::gemm_shape_rows(&plan, &idx, &us, &record_len);
+        let n_ops: usize = rows.iter().map(|r| r.count).sum();
+        eprintln!(
+            "TOOLS1 served b1s8: {} gemm shape(s), {n_ops} launches",
+            rows.len()
+        );
+        for r in &rows {
+            eprintln!(
+                "  {} x {} {} n {} bytes {} flops {}",
+                r.n, r.k, r.kernel, r.count, r.bytes, r.flops
+            );
+        }
+        assert!(!rows.is_empty(), "the served pack's gemm table is empty");
+        let m = u64::from(plan.bucket.m());
+        let mut iu8 = 0usize;
+        for s in &plan.steps {
+            let Some((n, k)) = crate::step_capture::gemm_nk(&plan, s) else {
+                continue;
+            };
+            if !matches!(s.route, saber_exec::layer::Route::Kernel { .. }) {
+                continue;
+            }
+            if !matches!(
+                s.op.kernel,
+                saber_model::graph::KernelOp::GemmI4A8 | saber_model::graph::KernelOp::GemmI8A8
+            ) {
+                continue;
+            }
+            iu8 += 1;
+            let keys: std::collections::BTreeSet<&str> = s
+                .bindings
+                .iter()
+                .filter_map(|(_, src)| match src {
+                    saber_exec::Source::Weight { key, .. } => Some(key.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let (rows_l, scale_l): (Vec<&&str>, Vec<&&str>) = keys
+                .iter()
+                .partition(|k| k.ends_with(".wi4") || k.ends_with(".wi8"));
+            assert!(
+                !rows_l.is_empty(),
+                "{}: no .wi4/.wi8 record: {keys:?}",
+                s.name()
+            );
+            for k in &rows_l {
+                let want = if k.ends_with(".wi4") { 17 } else { 18 };
+                assert_eq!(layout[**k], want, "{k}");
+            }
+            // the rows' per-row scales are layout 19; a row-3 fused body also binds its norm's
+            // Hadamard table (`macaq_had32.*_t`), a weight record it reads like any other
+            let scales: Vec<_> = scale_l
+                .iter()
+                .filter(|k| k.ends_with(".wi4s") || k.ends_with(".wi8s"))
+                .collect();
+            assert_eq!(scales.len(), rows_l.len(), "{}: {keys:?}", s.name());
+            for k in &scales {
+                assert_eq!(layout[***k], 19, "{k}");
+            }
+            let bytes = crate::step_capture::weight_bytes(s, &record_len);
+            let sum: u64 = keys.iter().map(|k| record_len[*k]).sum();
+            assert_eq!(bytes, sum, "{}", s.name());
+            // int4 rows: n*k/2 bytes, int8: n*k, both plus scales
+            let nib = if rows_l.iter().all(|k| k.ends_with(".wi4")) {
+                2
+            } else {
+                1
+            };
+            assert!(
+                bytes >= u64::from(n) * u64::from(k) / nib,
+                "{}: {bytes} B",
+                s.name()
+            );
+            let r = rows
+                .iter()
+                .find(|r| r.n == n && r.k == k && r.bytes == bytes)
+                .expect("its table row");
+            assert_eq!(r.flops, 2 * m * u64::from(n) * u64::from(k));
+        }
+        assert!(iu8 > 0, "no iu8 GEMM launch in the served plan");
+        assert_eq!(
+            n_ops, iu8,
+            "every table launch is an iu8 linear on the served pack"
+        );
+    }
+
+    #[test]
+    fn missing_records_are_named() {
+        let want: std::collections::BTreeSet<String> =
+            ["a", "b", "c"].iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(
+            missing_records(&want, ["b", "z"].into_iter()),
+            vec!["a", "c"]
+        );
+        assert!(missing_records(&want, ["a", "b", "c"].into_iter()).is_empty());
+    }
+
+    /// THE SERVED PACK carries every record the step binds, on both ranks, at a decode and a
+    /// prefill bucket (the pre-ST27 instrument wanted 914 records the MACaQ pack does not carry).
+    /// Reads the pack's record table only (no weights); skipped, by name, on a host without it.
+    #[test]
+    fn the_served_pack_carries_every_record_the_step_binds() {
+        let pack =
+            std::path::Path::new("/mnt/nvme/saber-packs/qwen38-27b-macaq21-iu8-bc3-nari3a1c");
+        if !pack.join("rank0.pack").exists() {
+            eprintln!("SKIP: {} is not on this host", pack.display());
+            return;
+        }
+        let levers = rule_levers("served").unwrap();
+        let (mxfp4, saber) = (levers.mxfp4().unwrap(), levers.saber().unwrap());
+        for rank in 0..2u32 {
+            let graph = saber_engine::device::pack_target_graph(&saber_engine::device::PackGraph {
+                pack,
+                rank,
+                world: 2,
+                width: 8,
+                gdn_state_f16: true,
+                macaq_had: None,
+                head: saber_engine::head_share::TargetHead::Exact,
+            })
+            .expect("the served graph");
+            let reader = PackReader::open(&crate::layer::pack_file(pack, rank)).expect("pack");
+            let layers: Vec<u32> = (0..graph.config.num_hidden_layers).collect();
+            // The probe rank_main plans (combined, one sequence at the width), then the prefill
+            // body + its split head: their keys must be a subset of the probe's.
+            let probe = plan_for(
+                &graph,
+                &layers,
+                8,
+                8192,
+                rank,
+                Phase::Decode,
+                &mxfp4,
+                &saber,
+                true,
+                "both",
+                false,
+                true,
+                None,
+            )
+            .expect("probe");
+            let body = plan_for(
+                &graph,
+                &layers,
+                2048,
+                8192,
+                rank,
+                Phase::Prefill,
+                &mxfp4,
+                &saber,
+                true,
+                "both",
+                false,
+                false,
+                None,
+            )
+            .expect("prefill body");
+            let head = plan_head_tp2(&graph, &body, 8192, rank, Phase::Prefill, &mxfp4, &saber)
+                .expect("prefill head");
+            let probe_keys = probe.weight_keys();
+            for k in body.weight_keys().iter().chain(&head.weight_keys()) {
+                assert!(probe_keys.contains(k), "the probe misses {k}");
+            }
+            {
+                let mut want = probe.weight_keys();
+                want.insert("model.language_model.embed_tokens.weight".to_string());
+                want.insert("model.language_model.norm.weight".to_string());
+                let missing =
+                    missing_records(&want, (0..reader.records().len()).map(|i| reader.name(i)));
+                assert!(
+                    missing.is_empty(),
+                    "rank {rank}: {} missing: {:?}",
+                    missing.len(),
+                    &missing[..missing.len().min(8)]
+                );
+                assert!(want.contains("lm_head.w"), "the exact bf16 head is bound");
+                assert!(
+                    want.iter().any(|k| k.ends_with(".wi4")),
+                    "the iu8 W4 GEMMs are bound"
+                );
+            }
+        }
     }
 }

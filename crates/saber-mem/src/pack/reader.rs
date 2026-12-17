@@ -5,10 +5,12 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
 use crate::dio::{self, AlignedBuf, OpenMode};
+use crate::fitq_pack::FitqPackSource;
 
 use super::error::PackError;
 use super::format::{
@@ -20,7 +22,8 @@ use super::format::{
 #[derive(Debug)]
 pub struct PackReader {
     path: PathBuf,
-    file: File,
+    file: Option<File>,
+    fitq: Option<Arc<FitqPackSource>>,
     mode: OpenMode,
     header: PackHeader,
     records: Vec<PackRecord>,
@@ -36,7 +39,14 @@ impl PackReader {
     }
 
     /// Open and validate a pack in the given mode.
+    ///
+    /// If `path` is a native `.fitq` file or a `.fitq` model directory (no `manifest.json`), opens
+    /// a virtual `SBRPACK1` view for rank 0 / TP=2 via [`Self::open_fitq_for`]. For rank-aware
+    /// loading, prefer [`Self::open_for_rank`].
     pub fn open_with(path: &Path, mode: OpenMode) -> Result<Self, PackError> {
+        if crate::fitq::is_fitq_source(path) {
+            return Self::open_fitq_for(path, 0, 2, None);
+        }
         let file = dio::open_read(path, mode).map_err(|e| PackError::io(path, "open", e))?;
         let file_len = file
             .metadata()
@@ -119,7 +129,8 @@ impl PackReader {
 
         let me = PackReader {
             path: path.to_path_buf(),
-            file,
+            file: Some(file),
+            fitq: None,
             mode,
             header,
             records,
@@ -145,6 +156,67 @@ impl PackReader {
             }
         }
         Ok(me)
+    }
+
+    /// Open a native `.fitq` container as a virtual `SBRPACK1` pack for `(rank, tp_size)`.
+    pub fn open_fitq_for(
+        path: &Path,
+        rank: u32,
+        tp_size: u32,
+        target_fallback: Option<&Path>,
+    ) -> Result<Self, PackError> {
+        let src = Arc::new(FitqPackSource::open(path, rank, tp_size, target_fallback)?);
+        let header = src.header().clone();
+        let records = src.records().to_vec();
+        let names = src.names().to_vec();
+        let mut by_name = HashMap::with_capacity(names.len());
+        for (i, n) in names.iter().enumerate() {
+            if by_name.insert(n.clone(), i).is_some() {
+                return Err(PackError::Malformed(format!("duplicate record name {n:?}")));
+            }
+        }
+        Ok(PackReader {
+            path: src.fitq().path().to_path_buf(),
+            file: None,
+            fitq: Some(src),
+            mode: OpenMode::Buffered,
+            header,
+            records,
+            names,
+            by_name,
+            chunks: ChunkBlob::default(),
+        })
+    }
+
+    /// Open either a legacy `SBRPACK1` pack (`path/rank<rank>.pack` or `path`) or a native `.fitq`
+    /// container for `(rank, tp_size)`.
+    pub fn open_for_rank(
+        path: &Path,
+        rank: u32,
+        tp_size: u32,
+        target_fallback: Option<&Path>,
+    ) -> Result<Self, PackError> {
+        if crate::fitq::is_fitq_source(path) {
+            return Self::open_fitq_for(path, rank, tp_size, target_fallback);
+        }
+        let file = if path.is_dir() {
+            path.join(format!("rank{rank}.pack"))
+        } else {
+            path.to_path_buf()
+        };
+        Self::open(&file)
+    }
+
+    /// Whether this reader is backed by a virtual native `.fitq` adapter rather than `SBRPACK1`.
+    #[must_use]
+    pub fn is_fitq(&self) -> bool {
+        self.fitq.is_some()
+    }
+
+    /// Underlying [`FitqPackSource`] when [`Self::is_fitq`] is true.
+    #[must_use]
+    pub fn fitq_source(&self) -> Option<&Arc<FitqPackSource>> {
+        self.fitq.as_ref()
     }
 
     /// Open, validate, and refuse the pack unless its plan hash is `expected`.
@@ -271,7 +343,9 @@ impl PackReader {
     }
 
     pub(crate) fn file(&self) -> &File {
-        &self.file
+        self.file
+            .as_ref()
+            .expect("PackReader::file() called on virtual FitQ PackReader")
     }
 
     /// One record's chunk digests, if the pack carries them for it.
@@ -300,10 +374,27 @@ impl PackReader {
     /// Read one record into a page-aligned buffer. The buffer's visible payload is exactly
     /// `record.length`; its capacity is the padded length that was transferred.
     pub fn read_record(&self, index: usize) -> Result<AlignedBuf, PackError> {
+        if let Some(fq) = &self.fitq {
+            let bytes = fq.materialize_record(index)?;
+            let r = &self.records[index];
+            let mut buf = AlignedBuf::zeroed(r.padded_length() as usize);
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            buf.truncate(bytes.len());
+            return Ok(buf);
+        }
         let r = &self.records[index];
-        let mut buf = read_aligned(&self.file, &self.path, r.data_off, r.padded_length())?;
+        let mut buf = read_aligned(self.file(), &self.path, r.data_off, r.padded_length())?;
         buf.truncate(r.length as usize);
         Ok(buf)
+    }
+
+    /// Read one record's exact payload bytes (works for both `SBRPACK1` and native `.fitq`).
+    pub fn read_record_bytes(&self, index: usize) -> Result<Vec<u8>, PackError> {
+        if let Some(fq) = &self.fitq {
+            return fq.materialize_record(index);
+        }
+        let buf = self.read_record(index)?;
+        Ok(buf[..].to_vec())
     }
 
     /// Read one record and check its content hash.

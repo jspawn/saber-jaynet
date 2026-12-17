@@ -112,13 +112,25 @@ extern "C" __global__ __launch_bounds__(256) void macfn3_tok_hadi8_sh_t256(
     const int *__restrict__ tile_row0, const int *__restrict__ tile_rows, int *__restrict__ meta_sh,
     int *__restrict__ te_sh, int *__restrict__ t0_sh, int *__restrict__ tr_sh, int sh_tiles, int e_shared) {
   if (blockIdx.x == 0) {
+    const int sh_row0 = meta[2];
+    const int T = (int)gridDim.x;
+    if (sh_row0 < 0) __builtin_trap();
     const int base = meta[0] - sh_tiles;
+    const bool direct = base < 0 || tile_expert[base] != e_shared || tile_rows[base] > 64;
+    const int stride = (sh_tiles == (T + 63) / 64) ? 64 : 16;
     for (int j = threadIdx.x; j < sh_tiles; j += 256) {
-      const int tt = base + j;
-      if (tt < 0 || tile_expert[tt] != e_shared || meta[2] < 0) __builtin_trap();
-      te_sh[j] = tile_expert[tt];
-      t0_sh[j] = tile_row0[tt];
-      tr_sh[j] = tile_rows[tt];
+      if (direct) {
+        te_sh[j] = e_shared;
+        t0_sh[j] = sh_row0 + j * stride;
+        const int rem = T - j * stride;
+        tr_sh[j] = rem < stride ? rem : stride;
+      } else {
+        const int tt = base + j;
+        if (tt < 0 || tile_expert[tt] != e_shared) __builtin_trap();
+        te_sh[j] = tile_expert[tt];
+        t0_sh[j] = tile_row0[tt];
+        tr_sh[j] = tile_rows[tt];
+      }
     }
     if (threadIdx.x < 6) meta_sh[threadIdx.x] = threadIdx.x == 0 ? sh_tiles : meta[threadIdx.x];
   }

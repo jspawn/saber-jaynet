@@ -92,6 +92,13 @@ FN_ELASTIC_KV_MAX=${FN_ELASTIC_KV_MAX:-0.5}
 FN_EXPERTS=${FN_EXPERTS:-tp2}
 CNAME=${CNAME:-saber-flashnext-serve}
 SABER=/work/.cache/target-container/release/saber
+# QW4-ISSUE: `SABER_BIN=/path/to/frozen/saber` serves THAT binary (mounted read-only; implies --no-build), as
+# tools/serve_qwen4.sh does -- a hold's frozen copy (CLAUDE.md's frozen-binary law)
+BINMOUNT=()
+if [ -n "${SABER_BIN:-}" ]; then
+  [ -x "$SABER_BIN" ] || { echo "SABER_BIN=$SABER_BIN is not an executable" >&2; exit 1; }
+  BINMOUNT=(-v "$SABER_BIN":/bin-saber:ro); SABER=/bin-saber
+fi
 # --prompt-ids is optional for a served boot; the maintainers' FN3 set is passed when present (identical geometry either way)
 PROMPTS=$SHARED/ws-fn3/ref/run1
 PROMPT_IDS_ARG=""; [ -d "$PROMPTS" ] && PROMPT_IDS_ARG="--prompt-ids $PROMPTS"
@@ -118,7 +125,7 @@ fi
 # (tools/serve_console.sh), which starts THIS preset's engine from ~/.config/saber/config.toml (seeded from
 # this launcher on a first run) and serves the dashboard on 127.0.0.1:8090. The headless path below is unchanged.
 if [ "${SABER_CONSOLE:-0}" = 1 ]; then exec "$REPO/tools/serve_console.sh" --preset flashnext "$@"; fi
-BUILD=1
+BUILD=1; [ -n "${SABER_BIN:-}" ] && BUILD=0
 RECORD=${SABER_RECORD_ROUTES:-0}
 while :; do
   case "${1:-}" in
@@ -160,7 +167,7 @@ if [ "${FN_AGENT_DEFAULTS:-1}" = 1 ]; then
   # BetterBench neutral). Re-derive the number after any change to the expert slots, the L2, the tree or MemTotal.
   # 10-25 LR-N: coupled drafting (sampled rows draft with the target's own seeded noise): single +5.7 %, conc-8 +1.7 %, agent chars/s +10 %,
   # temp-0 bytes and seeded outputs identical on/off (every committed token is still the target's draw). `--spec-couple off` = the control.
-  for d in "--fn-kv-lazy 1024" "--fn-prefix-tree-ram-gib 4.5" "--fn-prefill-yield 1" "--fn-ring-idle" "--fn-kv-admit-slab-tokens 338592" "--spec-couple on"; do
+  for d in "--fn-kv-lazy 1024" "--fn-prefill-yield 1" "--fn-ring-idle" "--fn-kv-admit-slab-tokens 338592" "--spec-couple on"; do
     set -- $d
     case " ${ARGS[*]:-} " in *" --fn-kv-ram-gib "*) case "$1" in --fn-kv-lazy|--fn-kv-admit-slab-tokens) continue ;; esac ;; esac
     case " ${ARGS[*]:-} " in *" $1 "*|*" $1="*) ;; *) ARGS+=("$@") ;; esac
@@ -195,7 +202,7 @@ if [ "$BUILD" = 1 ]; then
     -v "$REPO/.cache/cargo-registry":/opt/rust/cargo/registry -e CARGO_TARGET_DIR=/work/.cache/target-container \
     -w /work --entrypoint bash "$IMG" -c "cargo build --release -p saber-cli 2>&1 | tail -3" | tee "$OUT/build.log"
 fi
-[ -x "$REPO/.cache/target-container/release/saber" ] || { echo "no release binary at .cache/target-container/release/saber" >&2; exit 1; }
+[ -n "${SABER_BIN:-}" ] || [ -x "$REPO/.cache/target-container/release/saber" ] || { echo "no release binary at .cache/target-container/release/saber" >&2; exit 1; }
 
 # FN73: a server that exits is reported with ITS exit code (86 = a rank failed: the log's last
 # line is `saber: FATAL rank R: <reason>`), and this script exits with it -- never a masked 1.
@@ -229,7 +236,7 @@ $CTR run -d --name "$CNAME" --security-opt label=disable --security-opt seccomp=
   "${CTR_GPU[@]}" "${CTR_USER[@]}" --ipc=host --network=host \
   -e HIP_VISIBLE_DEVICES="${HIP_DEVICES:-0,1}" -e GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" -e LD_LIBRARY_PATH=/opt/rocm/lib -e PYTHONDONTWRITEBYTECODE=1 -e SABER_NVME="$NVME" "${P2P[@]}" \
   -v "$SHARED":"$SHARED" -v "$NVME"/models:"$NVME"/models:ro -v "$NVME"/saber-packs:"$NVME"/saber-packs:ro \
-  -v "$NVME"/saber-kv:"$NVME"/saber-kv -v "$REPO":/work:ro -w /work --entrypoint /bin/bash "$IMG" \
+  -v "$NVME"/saber-kv:"$NVME"/saber-kv -v "$REPO":/work:ro ${BINMOUNT[@]+"${BINMOUNT[@]}"} -w /work --entrypoint /bin/bash "$IMG" \
   -c "ulimit -c 0; exec ${SERVE_PREFIX:-} $ENGINE_CMD" >/dev/null || { echo "$CTR run failed" >&2; exit 1; }
 echo "== $(date '+%T') booting $CNAME on :$PORT (the pack loads from NVMe; usually 1-3 min)"
 for i in $(seq 1 900); do

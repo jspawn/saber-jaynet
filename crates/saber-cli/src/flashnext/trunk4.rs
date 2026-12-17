@@ -528,6 +528,17 @@ pub(super) fn ckpt_dir(pack: &Path) -> anyhow::Result<std::path::PathBuf> {
     Ok(super::paths::ckpt_of(pack, None)?.0)
 }
 
+/// QW4-WP3: the pack's geometry for the member builders (the manifest's `dims` block; a
+/// Flash-Next manifest without one is Flash-Next's dims, a `qwen4_moe` one without it refuses).
+pub(super) fn manifest_geom(pack: &Path) -> anyhow::Result<saber_model::qwen4_exp::QwGeom> {
+    let p = pack.join("manifest.json");
+    let v: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&p).with_context(|| p.display().to_string())?,
+    )?;
+    saber_model::qwen4_exp::QwGeom::from_manifest(&v)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

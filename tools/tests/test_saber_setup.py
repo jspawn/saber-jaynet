@@ -57,7 +57,7 @@ class Paths:
 
 class Catalog(unittest.TestCase):
     def test_models_come_from_the_shared_catalog(self):
-        self.assertEqual(sorted(S.MODELS), ["27b", "flashnext", "flashnext-mxfp4"])  # the mock has no launcher
+        self.assertEqual(sorted(S.MODELS), ["27b", "flashnext", "flashnext-mxfp4", "qwen4-fitq"])  # the mock has no launcher
         with open(S.CATALOG) as f:
             cat = json.load(f)
         self.assertEqual(cat["version"], 1)
@@ -66,7 +66,7 @@ class Catalog(unittest.TestCase):
             self.assertIn(k, m)
         self.assertEqual(m["launcher"], "tools/serve_27b.sh")
         self.assertEqual(S.MODELS["flashnext"]["packs"], ["qwen38-flashnext-macaq-tp2-trunk8"])
-        self.assertEqual(S.FN_MODELS, ("flashnext", "flashnext-mxfp4"))
+        self.assertEqual(S.FN_MODELS, ("flashnext", "flashnext-mxfp4", "qwen4-fitq"))
 
     def test_the_mxfp4_rollback_is_a_wizard_entry(self):
         """CAT2: the rollback boots the launcher's FN_EXPERTS_FMT=mxfp4, downloads with fetch_packs.sh

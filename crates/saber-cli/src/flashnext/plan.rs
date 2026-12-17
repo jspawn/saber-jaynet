@@ -16,14 +16,33 @@ use super::exec::{
 use super::kern::{Arena, ArenaSizes, Decls};
 
 /// Layers of the target.
-pub const LAYERS: u32 = 48;
+/// QW4-WP1c: the boot geometry's decoder layers (Flash-Next 48; was the const `LAYERS`).
+#[inline]
+pub fn geo_layers() -> u32 {
+    super::boot_geom().layers
+}
+/// QW4-WP6d: the largest decode batch whose GDN update the executor runs FUSED at `tp` on the
+/// boot geometry (`exec::FUSED_MAX_ITEMS` work items / the rank's value heads: Flash-Next TP=2 1,
+/// Qwen4 TP=2 2) -- the declaration reads the executor's own law, not Flash-Next's b1.
+#[must_use]
+pub fn gdn_fused_rows(tp: u32) -> u32 {
+    const _: () = assert!(
+        super::exec::FUSED_MAX_ITEMS == layer_graph::GDN_FUSED_MAX_ITEMS as u64,
+        "the layer graph's fused-items cap is the executor's"
+    );
+    let hv = Dims::new(tp, 0).hv;
+    layer_graph::gdn_fused_rows(u32::try_from(hv).unwrap_or(u32::MAX))
+}
+
 /// The PLE layer (0-based).
 pub const PLE_LAYER: u32 = 1;
 
-/// The kind of decoder layer `l` (QSA at 3, 7, ..., 47).
+/// The kind of decoder layer `l` (QSA at 3, 7, ..., 47; QW4-WP1c: every
+/// `full_attention_interval`-th layer of the boot geometry).
 #[must_use]
 pub fn kind(l: u32) -> LayerKind {
-    if l % 4 == 3 {
+    let iv = super::boot_geom().full_attention_interval;
+    if l % iv == iv - 1 {
         LayerKind::Qsa
     } else {
         LayerKind::Gdn
@@ -613,11 +632,26 @@ pub fn dry_run_glue(
     head8: bool,
     xtp2: bool,
 ) -> anyhow::Result<(u64, u64)> {
+    dry_run_glue_tp(d, rules, 2, cc, vc, train, t8, head8, xtp2)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dry_run_glue_tp(
+    d: &Decls,
+    rules: &FlashNextRules,
+    tp: u32,
+    cc: ChunkConsts,
+    vc: VerifyClass,
+    train: MoeTrain,
+    t8: bool,
+    head8: bool,
+    xtp2: bool,
+) -> anyhow::Result<(u64, u64)> {
     let big = super::exec::GlueRegion {
         zero: 1 << 40,
         ones: 1 << 40,
     };
-    dry_run_glue_at(d, rules, cc, vc, train, t8, head8, xtp2, big)
+    dry_run_glue_at_tp(d, rules, tp, cc, vc, train, t8, head8, xtp2, big)
 }
 
 /// FN120e: [`dry_run_glue`] in a SERVED (non-strict) region `region`: the whole dry run (its
@@ -665,10 +699,26 @@ pub fn dry_run_glue_at(
     xtp2: bool,
     region: super::exec::GlueRegion,
 ) -> anyhow::Result<(u64, u64)> {
+    dry_run_glue_at_tp(d, rules, 2, cc, vc, train, t8, head8, xtp2, region)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dry_run_glue_at_tp(
+    d: &Decls,
+    rules: &FlashNextRules,
+    tp: u32,
+    cc: ChunkConsts,
+    vc: VerifyClass,
+    train: MoeTrain,
+    t8: bool,
+    head8: bool,
+    xtp2: bool,
+    region: super::exec::GlueRegion,
+) -> anyhow::Result<(u64, u64)> {
     let r = dry_run_cc_glue(
         d,
         rules,
-        2,
+        tp,
         false,
         cc,
         vc,
@@ -723,6 +773,7 @@ fn dry_run_cc_glue(
             e.moe_sync = DRY_MOE_SYNC;
             if t8 && head8 {
                 e.t8_head = Some((1 << 30, 1 << 30));
+                e.t8_head_sg = rules.hc.i8r.then_some(1 << 30);
                 // FN61g: `w8-head` drops the bf16 head (every post reads the W8 head)
                 e.head_bf16_dropped = true;
             }
@@ -748,7 +799,8 @@ fn dry_run_cc_glue(
     }
     if cc.w > 1 {
         for e in &mut ems {
-            e.conv_l = u64::from(3 + super::exec::WMAX - 1);
+            e.conv_l = u64::from(3 + crate::flashnext::exec::wmax() - 1);
+            e.conv_slot = e.conv_l;
         }
     }
     let st = LayerState::default();
@@ -762,7 +814,7 @@ fn dry_run_cc_glue(
     let mut kv_args = Vec::new();
     let mut moe_args = Vec::new();
     let mut seq = Vec::new();
-    for l in 0..LAYERS {
+    for l in 0..geo_layers() {
         let mut lws = vec![fake_layer(l); tp as usize];
         // FN122c: the `dq` family's dequantized matrices take arena bytes only on fp8 mixers --
         // size for them whenever the family is on (a bf16-mixer boot over-sizes by ~13 MiB)
@@ -786,6 +838,8 @@ fn dry_run_cc_glue(
                     wo: 1 << 30,
                     so: 1 << 30,
                     sfx: 0,
+                    sg: 1 << 30,
+                    sgo: 1 << 30,
                 });
             }
         }
@@ -804,8 +858,10 @@ fn dry_run_cc_glue(
         per_layer.push(outs[0].launches);
         if capture {
             for e in &mut ems {
-                e.arena
-                    .take(u64::from(m) * super::exec::W * 2, super::kern::Seed::None)?;
+                e.arena.take(
+                    u64::from(m) * super::exec::geo_w() * 2,
+                    super::kern::Seed::None,
+                )?;
             }
         }
         ins = outs.iter().map(|o| LayerIn::Pending(o.pend)).collect();
@@ -1020,6 +1076,7 @@ pub fn dry_run_mtp_recs(
             e.moe_sync = DRY_MOE_SYNC;
             if head8 {
                 e.t8_head = Some((1 << 30, 1 << 30));
+                e.t8_head_sg = rules.hc.i8r.then_some(1 << 30);
                 e.head_bf16_dropped = true;
             }
             em(&mut e);
@@ -1027,7 +1084,7 @@ pub fn dry_run_mtp_recs(
         })
         .collect();
     let mut lw = fake_layer(3);
-    lw.l = 48;
+    lw.l = geo_layers();
     lw.mtp = true;
     lw.mtp_fp8 = x == crate::flashnext::exec::MtpX::Fp8;
     lw.mtp_x4 = x.slab4();
@@ -1142,10 +1199,18 @@ pub fn verify_census(
     for (op, shape, n) in [
         ("gdn in_proj", "gdn.in_proj.tp2", dm.gn),
         ("qsa proj", "qsa.proj.tp2", dm.qn),
-        ("out_proj (gdn + qsa)", "gdn.out_proj.tp2", super::exec::H),
-        ("ple key_proj", "ple.key_proj", super::exec::W),
-        ("ple value_proj", "ple.value_proj", super::exec::H),
-        ("moe router", "moe.router", 512),
+        (
+            "out_proj (gdn + qsa)",
+            "gdn.out_proj.tp2",
+            super::exec::geo_h(),
+        ),
+        ("ple key_proj", "ple.key_proj", super::exec::geo_w()),
+        ("ple value_proj", "ple.value_proj", super::exec::geo_h()),
+        (
+            "moe router",
+            "moe.router",
+            u64::from(super::boot_geom().experts),
+        ),
         ("head", "head.tp2", super::exec::VOCAB / 2),
     ] {
         out.push(CensusRow {
@@ -1189,8 +1254,9 @@ pub fn verify_census(
         });
     }
     let att = |q: u32| -> anyhow::Result<String> {
-        let r =
-            saber_kernels::fn6::decode_route(q, max_ctx, b).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let r = super::attn_rules()?
+            .decode_route(q, max_ctx, b)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         // the executor runs a declc cell as the decode + combine pair (FN14's which-path counter)
         let sym = if r.form == saber_kernels::fn6::AttnForm::DecodeDeclc {
             format!(
@@ -1254,7 +1320,7 @@ pub fn verify_census(
 /// ([`super::dev::DECODE_EXACT_MAX_ROWS`]) -- every decode form (b8 x w5 = 40 rows at most).
 #[must_use]
 pub fn decode_ar_exact(rows: u32) -> bool {
-    u64::from(rows) * super::exec::H * 2 < 131_072
+    u64::from(rows) * super::exec::geo_h() * 2 < 131_072
         || u64::from(rows) <= super::dev::DECODE_EXACT_MAX_ROWS
 }
 
@@ -1266,6 +1332,46 @@ pub fn decode_ar_exact(rows: u32) -> bool {
 /// pseudo-sequences at SPEC 0's route) and the reduce left out where its payload band moves
 /// (b x w x 5,120 B >= 128 KiB).
 /// Returns `(cells compared, the differing cells as text -- empty when equal)`.
+/// QW4-WP6b: the Flash-Next parent's name of a geometry twin (a `MOE_EXTRAS` / glue twin by its
+/// table, a re-spelled symbol by re-spelling every shape token back at Flash-Next's value); the
+/// name itself on a Flash-Next boot.
+fn qw4_class_parent(name: &str) -> std::borrow::Cow<'_, str> {
+    use saber_model::qwen4_exp::{geom::SHAPE_TOKENS, QwGeom};
+    use std::borrow::Cow;
+    let g = super::boot_geom();
+    if g.is_flashnext() {
+        return Cow::Borrowed(name);
+    }
+    if let Some(x) = saber_kernels::qw4::MOE_EXTRAS
+        .iter()
+        .find(|x| x.symbol == name)
+    {
+        return Cow::Borrowed(x.parent);
+    }
+    if let Some(p) = saber_kernels::qw4::glue_twin_parent(name) {
+        return Cow::Borrowed(p);
+    }
+    let fnx = QwGeom::flashnext();
+    Cow::Owned(
+        name.split('_')
+            .map(|tok| {
+                for (prefix, of) in SHAPE_TOKENS {
+                    if let Some(num) = tok.strip_prefix(prefix) {
+                        if !num.is_empty()
+                            && num.bytes().all(|b| b.is_ascii_digit())
+                            && num.parse::<u64>().ok() == Some(of(g))
+                        {
+                            return format!("{prefix}{}", of(&fnx));
+                        }
+                    }
+                }
+                tok.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("_"),
+    )
+}
+
 pub fn verify_cells(
     d: &Decls,
     rules: &FlashNextRules,
@@ -1280,11 +1386,15 @@ pub fn verify_cells(
     let cells = |dr: &DryRun| -> Cells {
         let mut m = Cells::new();
         for (k, n) in &dr.by_cell {
+            // QW4-WP6b: a geometry twin is read at its Flash-Next parent's name (the class laws
+            // below are written in the parents' names; both sides of the comparison get the
+            // same spelling)
+            let canon = qw4_class_parent(k.0.as_str());
             // FN131: a phase-split decode down is its shipped parent's class (byte-equal by the
             // card-1 oracle; the phase waves are not a class axis)
-            let d131 = saber_kernels::flashnext::down131::parent(k.0.as_str());
-            let k141p = saber_kernels::flashnext::k141::parent(k.0.as_str());
-            let s = match k.0.as_str() {
+            let d131 = saber_kernels::flashnext::down131::parent(&canon);
+            let k141p = saber_kernels::flashnext::k141::parent(&canon);
+            let s = match canon.as_ref() {
                 _ if d131.is_some() => d131.as_ref().map_or("", |x| x.0.as_str()),
                 // FN141: a drained-ring twin is its shipped parent's class (byte-equal by the
                 // card-1 oracle)
@@ -1326,7 +1436,7 @@ pub fn verify_cells(
             let thr = if let Some((_, t)) = &d131 {
                 *t
             } else if s == saber_kernels::moe::ROUTE_SYMBOL
-                || saber_kernels::flashnext::sel128::parent(k.0.as_str()).is_some()
+                || saber_kernels::flashnext::sel128::parent(&canon).is_some()
             {
                 256
             } else {
@@ -1411,6 +1521,7 @@ pub fn declared_qsa_kv_front(rules: &FlashNextRules, l: u32, tp: u32, m: u32, fo
             rows: m,
             qsa_sparse: false,
             moe: MoeTrain::default(),
+            gdn_fused_rows: gdn_fused_rows(tp),
         },
     );
     let end = ops
@@ -1443,6 +1554,7 @@ pub fn declared_form_qsa(
             rows: m,
             qsa_sparse,
             moe,
+            gdn_fused_rows: gdn_fused_rows(tp),
         },
     );
     layer_graph::launches(&ops)
@@ -1460,14 +1572,14 @@ pub fn declared_form_qsa(
 #[must_use]
 pub fn lazy_runs(gated: impl Fn(u32) -> bool, q: u32, ple: Option<u32>) -> Vec<(u32, u32)> {
     let q = q.max(1);
-    let ple = ple.filter(|&p| p > 0 && p < LAYERS);
-    let mut cut = vec![false; LAYERS as usize + 1];
+    let ple = ple.filter(|&p| p > 0 && p < geo_layers());
+    let mut cut = vec![false; geo_layers() as usize + 1];
     cut[0] = true;
-    cut[LAYERS as usize] = true;
+    cut[geo_layers() as usize] = true;
     if let Some(p) = ple {
         cut[p as usize] = true;
     }
-    for l in (0..LAYERS).filter(|&l| gated(l)) {
+    for l in (0..geo_layers()).filter(|&l| gated(l)) {
         let mut c = l / q * q;
         if let Some(p) = ple {
             if p <= l && p > c {
@@ -1476,7 +1588,7 @@ pub fn lazy_runs(gated: impl Fn(u32) -> bool, q: u32, ple: Option<u32>) -> Vec<(
         }
         cut[c as usize] = true;
     }
-    let pts: Vec<u32> = (0..=LAYERS).filter(|&i| cut[i as usize]).collect();
+    let pts: Vec<u32> = (0..=geo_layers()).filter(|&i| cut[i as usize]).collect();
     pts.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
@@ -1484,10 +1596,10 @@ pub fn lazy_runs(gated: impl Fn(u32) -> bool, q: u32, ple: Option<u32>) -> Vec<(
 /// below `LAYERS`, `LAYERS`) and whether each is a FIXED cut (`0`, the PLE layer, `LAYERS`).
 fn lazy_points(q: u32, ple: Option<u32>) -> Vec<(u32, bool)> {
     let q = q.max(1);
-    let ple = ple.filter(|&p| p > 0 && p < LAYERS);
-    (0..=LAYERS)
+    let ple = ple.filter(|&p| p > 0 && p < geo_layers());
+    (0..=geo_layers())
         .filter_map(|i| {
-            let fixed = i == 0 || i == LAYERS || Some(i) == ple;
+            let fixed = i == 0 || i == geo_layers() || Some(i) == ple;
             (fixed || i % q == 0).then_some((i, fixed))
         })
         .collect()
@@ -1525,7 +1637,7 @@ pub fn lazy_cover(q: u32, ple: Option<u32>) -> Vec<Vec<(u32, u32)>> {
     while !left.is_empty() {
         let mut plan = Vec::new();
         let mut i = 0usize;
-        while pts[i].0 < LAYERS {
+        while pts[i].0 < geo_layers() {
             let a = pts[i].0;
             // the candidates: the points after `a` up to the next fixed cut
             let mut cands = Vec::new();
@@ -1567,9 +1679,9 @@ pub fn lazy_cover_set(set: &BTreeSet<(u32, u32)>) -> (Vec<Vec<(u32, u32)>>, usiz
     let runs: Vec<(u32, u32)> = set
         .iter()
         .copied()
-        .filter(|&(a, b)| a < b && b <= LAYERS)
+        .filter(|&(a, b)| a < b && b <= geo_layers())
         .collect();
-    let n = LAYERS as usize;
+    let n = geo_layers() as usize;
     // on a tiling: reachable from 0 by runs of the set AND reaching LAYERS
     let mut from0 = vec![false; n + 1];
     from0[0] = true;
@@ -1615,7 +1727,7 @@ pub fn lazy_cover_set(set: &BTreeSet<(u32, u32)>) -> (Vec<Vec<(u32, u32)>>, usiz
         }
         let mut plan = Vec::new();
         let mut a = 0u32;
-        while a < LAYERS {
+        while a < geo_layers() {
             let b = next[a as usize];
             left.remove(&(a, b));
             plan.push((a, b));
@@ -1636,7 +1748,7 @@ pub type UsedRun = ((u32, u32), u64);
 pub fn lazy_selection_execs<K: Ord>(sel: &BTreeMap<K, BTreeSet<(u32, u32)>>) -> usize {
     sel.values()
         .map(|set| {
-            let body = set.iter().filter(|r| r.1 <= LAYERS).count();
+            let body = set.iter().filter(|r| r.1 <= geo_layers()).count();
             let on = body - lazy_cover_set(set).1;
             if on > 0 {
                 on + 1
@@ -1659,7 +1771,10 @@ pub fn lazy_budget_select<K: Ord + Copy>(
 ) -> BTreeMap<K, BTreeSet<(u32, u32)>> {
     let mut cands: Vec<(u64, bool, K, (u32, u32))> = forms
         .iter()
-        .flat_map(|(k, runs)| runs.iter().map(move |&(r, u)| (u, r.0 < LAYERS, *k, r)))
+        .flat_map(|(k, runs)| {
+            runs.iter()
+                .map(move |&(r, u)| (u, r.0 < geo_layers(), *k, r))
+        })
         .collect();
     cands.sort_by(|x, y| {
         y.0.cmp(&x.0)
@@ -1682,7 +1797,9 @@ pub fn lazy_budget_select<K: Ord + Copy>(
         *v = if on.is_empty() {
             BTreeSet::new()
         } else {
-            on.into_iter().chain([(LAYERS, LAYERS + 1)]).collect()
+            on.into_iter()
+                .chain([(geo_layers(), geo_layers() + 1)])
+                .collect()
         };
     }
     sel.retain(|_, v| !v.is_empty());
@@ -1700,24 +1817,24 @@ mod tests {
     /// is bounded (q 4 + PLE: 91).
     #[test]
     fn fn64_lazy_runs_cover_the_step_and_cut_at_or_before_every_gate() {
-        assert_eq!(lazy_runs(|_| false, 4, None), vec![(0, LAYERS)]);
+        assert_eq!(lazy_runs(|_| false, 4, None), vec![(0, geo_layers())]);
         assert_eq!(
             lazy_runs(|_| false, 4, Some(PLE_LAYER)),
-            vec![(0, 1), (1, LAYERS)]
+            vec![(0, 1), (1, geo_layers())]
         );
-        let per_layer: Vec<(u32, u32)> = (0..LAYERS).map(|l| (l, l + 1)).collect();
+        let per_layer: Vec<(u32, u32)> = (0..geo_layers()).map(|l| (l, l + 1)).collect();
         assert_eq!(lazy_runs(|_| true, 1, Some(PLE_LAYER)), per_layer);
         assert_eq!(
             lazy_runs(|l| l == 6 || l == 13 || l == 15, 4, Some(1)),
-            vec![(0, 1), (1, 4), (4, 12), (12, LAYERS)]
+            vec![(0, 1), (1, 4), (4, 12), (12, geo_layers())]
         );
         assert_eq!(
             lazy_runs(|l| l == 2 || l == 0, 4, Some(1)),
-            vec![(0, 1), (1, LAYERS)]
+            vec![(0, 1), (1, geo_layers())]
         );
         assert_eq!(
             lazy_runs(|l| l == 2 || l == 47, 1, None),
-            vec![(0, 2), (2, 47), (47, LAYERS)]
+            vec![(0, 2), (2, 47), (47, geo_layers())]
         );
         // every gated layer lies in a run that starts at or before it on the grid, every run is
         // non-empty and the runs tile 0..LAYERS; the reachable run set is bounded
@@ -1731,7 +1848,7 @@ mod tests {
             let g = |l: u32| (m >> (l % 64)) & 1 == 1 && (m >> ((l * 7) % 64)) & 1 == 1;
             let r = lazy_runs(g, 4, Some(PLE_LAYER));
             assert_eq!(r.first().unwrap().0, 0);
-            assert_eq!(r.last().unwrap().1, LAYERS);
+            assert_eq!(r.last().unwrap().1, geo_layers());
             for w in r.windows(2) {
                 assert_eq!(w[0].1, w[1].0);
             }
@@ -1741,7 +1858,7 @@ mod tests {
                 seen.insert((a, b));
             }
             assert!(r.iter().any(|&(a, _)| a == PLE_LAYER));
-            for l in (0..LAYERS).filter(|&l| g(l)) {
+            for l in (0..geo_layers()).filter(|&l| g(l)) {
                 let &(a, _) = r.iter().find(|&&(a, b)| a <= l && l < b).unwrap();
                 assert!(l - a < 4, "layer {l} gated in a run from {a}");
             }
@@ -1762,7 +1879,7 @@ mod tests {
             (8, Some(5)),
         ] {
             let reach = lazy_reachable(q, ple);
-            let fixed = |c: u32| c == 0 || c == LAYERS || Some(c) == ple;
+            let fixed = |c: u32| c == 0 || c == geo_layers() || Some(c) == ple;
             for &(a, b) in &reach {
                 let r = lazy_runs(|l| (l == a && !fixed(a)) || (l == b && !fixed(b)), q, ple);
                 assert!(
@@ -1794,20 +1911,20 @@ mod tests {
     /// and a cap at the whole set's execs selects all of it.
     #[test]
     fn fn64d_budget_select_keeps_the_most_used_runs_within_the_cap() {
-        let head = (LAYERS, LAYERS + 1);
+        let head = (geo_layers(), geo_layers() + 1);
         let mut forms: BTreeMap<u32, Vec<UsedRun>> = BTreeMap::new();
         // form 1: the no-gate step (one run) used 100x, a 2-run tiling used 10x
         forms.insert(
             1,
             vec![
                 (head, 110),
-                ((0, LAYERS), 100),
+                ((0, geo_layers()), 100),
                 ((0, 24), 10),
-                ((24, LAYERS), 10),
+                ((24, geo_layers()), 10),
             ],
         );
         // form 2: one run used 50x
-        forms.insert(2, vec![(head, 50), ((0, LAYERS), 50)]);
+        forms.insert(2, vec![(head, 50), ((0, geo_layers()), 50)]);
         let all = lazy_selection_execs(
             &forms
                 .iter()
@@ -1828,9 +1945,9 @@ mod tests {
         }
         let s = lazy_budget_select(&forms, 2);
         assert_eq!(s.len(), 1);
-        assert_eq!(s[&1], [head, (0, LAYERS)].into_iter().collect());
+        assert_eq!(s[&1], [head, (0, geo_layers())].into_iter().collect());
         let s = lazy_budget_select(&forms, 4);
-        assert_eq!(s[&2], [head, (0, LAYERS)].into_iter().collect());
+        assert_eq!(s[&2], [head, (0, geo_layers())].into_iter().collect());
         // cap 5: (0, 24) alone is an orphan (no exec), (24, LAYERS) then completes the tiling: 6
         // execs > 5 -> skipped, so form 1 keeps its one run
         let s = lazy_budget_select(&forms, 5);
@@ -1849,7 +1966,7 @@ mod tests {
             let mut seen = BTreeSet::new();
             for p in &plans {
                 assert_eq!(p.first().map(|r| r.0), Some(0), "{p:?}");
-                assert_eq!(p.last().map(|r| r.1), Some(LAYERS), "{p:?}");
+                assert_eq!(p.last().map(|r| r.1), Some(geo_layers()), "{p:?}");
                 for w in p.windows(2) {
                     assert_eq!(w[0].1, w[1].0, "{p:?}");
                 }
@@ -1875,7 +1992,7 @@ mod tests {
         // an orphan: [20, 24) with no run ending at 20 or starting at 24
         let mut o = set.clone();
         o.insert((20, 24));
-        o.insert((LAYERS, LAYERS + 1));
+        o.insert((geo_layers(), geo_layers() + 1));
         let (seen, orphans, _) = check(&o);
         assert_eq!(seen, set);
         assert_eq!(orphans, 1);
@@ -2038,7 +2155,7 @@ mod tests {
         let d = decls();
         let r = FlashNextRules::prod().unwrap();
         for b in [1u32, 2, 4, 8] {
-            for (w, vc) in (1..=super::super::exec::WMAX)
+            for (w, vc) in (1..=crate::flashnext::exec::wmax())
                 .flat_map(|w| [(w, VerifyClass::Width1), (w, VerifyClass::Wide)])
             {
                 let dr = dry_run_verify_class(&d, &r, b, w, 8192, vc).unwrap();
@@ -2064,6 +2181,69 @@ mod tests {
         }
     }
 
+    /// QW4-WP6d: at QWEN4's geometry every decode form b1..b8 x every verify width 1..=WMAX (both
+    /// verify classes) emits the train its declaration names, layer by layer, and every drafter
+    /// pass over those rows plans -- the served conc-8 FATAL (`L0: launches 11 vs declared 12
+    /// (Decode { batch: 2 })`: Qwen4's 16 value heads a rank run the FUSED GDN update at b2, the
+    /// declaration said b1 only). The boot geometry is process-wide (one model a process), so the
+    /// test re-runs ITSELF in a child process at Qwen4's geometry (the checkpoint's config
+    /// fixture). CONTROL: Flash-Next's fused rows stay 1 (TP=2) in this process.
+    #[test]
+    fn qw4_every_decode_form_emits_its_declared_train() {
+        const CHILD: &str = "SABER_QW4_DECODE_LAW_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            assert_eq!(gdn_fused_rows(2), layer_graph::FLASHNEXT_GDN_FUSED_ROWS);
+            let name = format!(
+                "{}::qw4_every_decode_form_emits_its_declared_train",
+                module_path!().split_once("::").map_or("", |x| x.1)
+            );
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let txt = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && txt.contains("qw4law: every decode form"),
+                "the Qwen4 child failed:\n{txt}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let cfg = saber_model::qwen4_exp::Qwen4ExpConfig::from_config_json(include_str!(
+            "../../../saber-model/tests/data/qwen4_moe.config.json"
+        ))
+        .unwrap();
+        let g = saber_model::qwen4_exp::QwGeom::from_config(&cfg);
+        super::super::set_boot_geom(&g).unwrap();
+        assert_eq!(gdn_fused_rows(2), 2, "Qwen4: 16 value heads a rank");
+        assert_eq!(gdn_fused_rows(1), 1, "Qwen4 TP=1: 32 value heads");
+        let d = decls();
+        let r = super::super::geom_rules().unwrap();
+        let mut forms = 0;
+        for b in 1u32..=8 {
+            for (w, vc) in (1..=crate::flashnext::exec::wmax())
+                .flat_map(|w| [(w, VerifyClass::Width1), (w, VerifyClass::Wide)])
+            {
+                let dr = dry_run_verify_class(&d, &r, b, w, 8192, vc).unwrap();
+                for (l, &got) in dr.per_layer.iter().enumerate() {
+                    let form = Form::Decode {
+                        batch: if vc == VerifyClass::Width1 { b } else { b * w },
+                        attn: saber_kernels::fn6::AttnForm::DecodePair,
+                    };
+                    assert_eq!(
+                        got,
+                        declared_form_qsa(&r, l as u32, 2, b * w, form, true, MoeTrain::default()),
+                        "qwen4 b{b} w{w} {vc} L{l}"
+                    );
+                }
+                dry_run_mtp_w(&d, &r, b * w, true, 8192, w).unwrap();
+                forms += 1;
+            }
+        }
+        println!("qw4law: every decode form ({forms}) emits its declared train");
+    }
+
     /// FN15b: gate D's premise, printed (`cargo test -p saber-cli verify_census -- --nocapture`):
     /// a width-1 verify is SPEC 0 everywhere; in the `Wide` control a wider one moves the classes
     /// it lists (FN15b's table: b1 15 of 18 at every w, b2 / b4 1 -- the carry --, b4 w5 and b8
@@ -2074,7 +2254,7 @@ mod tests {
         let r = FlashNextRules::prod().unwrap();
         for vc in [VerifyClass::Wide, VerifyClass::Width1] {
             for b in [1u32, 2, 4, 8] {
-                for w in 1..=super::super::exec::WMAX {
+                for w in 1..=crate::flashnext::exec::wmax() {
                     let rows = verify_census(&r, b, w, 8192, vc).unwrap();
                     if w == 1 {
                         assert!(
@@ -2126,7 +2306,7 @@ mod tests {
         let d = decls();
         let r = FlashNextRules::prod().unwrap();
         for b in [1u32, 2, 4, 8] {
-            for w in 2..=super::super::exec::WMAX {
+            for w in 2..=crate::flashnext::exec::wmax() {
                 let (n, diff) = verify_cells(&d, &r, b, w, 8192, VerifyClass::Width1).unwrap();
                 assert!(diff.is_empty() && n > 0, "b{b} w{w}: {n} cells, {diff:#?}");
                 let (_, c) = verify_cells(&d, &r, b, w, 8192, VerifyClass::Wide).unwrap();
@@ -2168,6 +2348,32 @@ mod tests {
                 assert!(db.vgpr_count <= 192, "{new}: {} VGPRs", db.vgpr_count);
                 assert_eq!(db.private_segment_fixed_size, 0, "{new}: scratch");
             }
+        }
+    }
+
+    /// FN179: every lean prefill dq down (`down179` x the four modes) is in `flashnext_hc179` with
+    /// its bf16 parent's kernarg layout and threads, <= 120 VGPRs (two 21-wave workgroups a WGP)
+    /// and no scratch -- NEGATIVE CONTROL: the parents stay in `flashnext_hc8p`.
+    #[test]
+    fn fn179_every_lean_down_has_its_parents_layout() {
+        use saber_kernels::flashnext::down179 as d179;
+        let d = decls();
+        let sig = |k: &saber_kernels::manifest::KernelDecl| -> Vec<(u32, u32)> {
+            k.arg.iter().map(|x| (x.offset, x.size)).collect()
+        };
+        for mode in d179::MODES {
+            let ship = format!("fn_hc_down_{mode}_v2_{}", d179::PARENT_CFG);
+            let new = d179::route(&ship, 1).unwrap();
+            let (pa, da) = d.get(&ship).unwrap();
+            let (pb, db) = d.get(&new).unwrap_or_else(|_| panic!("{new}: not built"));
+            assert_eq!((pa, pb), ("flashnext_hc8p", "flashnext_hc179"), "{new}");
+            assert_eq!(sig(da), sig(db), "{new}: kernarg layout");
+            assert!(
+                db.max_flat_workgroup_size >= 32 * d179::WAVES,
+                "{new}: threads"
+            );
+            assert!(db.vgpr_count <= 120, "{new}: {} VGPRs", db.vgpr_count);
+            assert_eq!(db.private_segment_fixed_size, 0, "{new}: scratch");
         }
     }
 
@@ -3032,7 +3238,7 @@ mod tests {
                 .sum()
         };
         for b in [1u32, 2, 4, 8] {
-            for w in 1..=super::super::exec::WMAX {
+            for w in 1..=crate::flashnext::exec::wmax() {
                 let a = dry_run_verify(&d, &on, b, w, 8192).unwrap();
                 let c = dry_run_verify(&d, &off, b, w, 8192).unwrap();
                 assert_eq!(a.per_layer, c.per_layer, "b{b} w{w}");
@@ -3661,7 +3867,7 @@ mod tests {
         };
         let ar = "saber_ar_oneshot_2rank_exact_bf16";
         for b in [1u32, 2, 4, 8] {
-            for w in 1..=super::super::exec::WMAX {
+            for w in 1..=crate::flashnext::exec::wmax() {
                 let a = dry_run_verify(&d, &on, b, w, 8192).unwrap();
                 let c = dry_run_verify(&d, &off, b, w, 8192).unwrap();
                 assert_eq!(n(&c, ar), 96, "b{b} w{w}: the control's reduces");
@@ -3812,7 +4018,7 @@ mod tests {
         let d = decls();
         let r = FlashNextRules::prod().unwrap();
         for b in [1u32, 2, 4, 8] {
-            for w in 1..=super::super::exec::WMAX {
+            for w in 1..=crate::flashnext::exec::wmax() {
                 let f =
                     dry_run_verify_train(&d, &r, b, w, 8192, VerifyClass::Width1, MoeTrain::Fused)
                         .unwrap();
@@ -3902,7 +4108,7 @@ mod tests {
                 let total: u32 = dr.per_layer.iter().sum::<u32>() + dr.post;
                 let graph = layer_graph::step_graph(
                     &r,
-                    &(0..LAYERS).map(kind).collect::<Vec<_>>(),
+                    &(0..geo_layers()).map(kind).collect::<Vec<_>>(),
                     PLE_LAYER,
                     Form::Prefill,
                     if tp == 1 { Tp::One } else { Tp::Two },
@@ -3944,7 +4150,7 @@ mod tests {
             let total: u32 = dr.per_layer.iter().sum::<u32>() + dr.post;
             let graph = layer_graph::step_graph(
                 &r,
-                &(0..LAYERS).map(kind).collect::<Vec<_>>(),
+                &(0..geo_layers()).map(kind).collect::<Vec<_>>(),
                 PLE_LAYER,
                 form,
                 Tp::Two,
@@ -4290,6 +4496,7 @@ mod tests {
             base: 1 << 35,
             rows: 8192,
             tiles: Mq3Region::tiles_for(8192),
+            tqd: None,
         };
         let emit = |m: u64, mq: bool, reg: bool| -> anyhow::Result<(Vec<String>, u32)> {
             let dm = Dims::new(2, 0).experts_tp2();
@@ -4386,7 +4593,7 @@ mod tests {
         }
         // MACFN9: `--fn-macaq-prefill wc` swaps ONLY the tm 4 (prefill) GEMM pair for the cached-W
         // twins -- the same launch count, decode rows untouched
-        let emit_wc = |m: u64, wc: bool| -> Vec<String> {
+        let emit_wc = |m: u64, wc: bool, go: bool| -> Vec<String> {
             let dm = Dims::new(2, 0)
                 .experts_tp2()
                 .experts_macaq()
@@ -4395,12 +4602,34 @@ mod tests {
             e.layer = 3;
             e.mq3 = Some(region);
             e.macaq_prefill_wc = wc;
+            e.macaq_prefill_go = go;
             let rt = e.moe_route(&lw, &mx, m, false).unwrap();
             e.moe_experts(&rt, &mx, m, 1 << 32, 1 << 33, false).unwrap();
             e.recs.iter().map(|x| x.sym.clone()).collect()
         };
         for m in [1u64, 40, 512, 513, 2048, 8192] {
-            let (base, wc) = (emit_wc(m, false), emit_wc(m, true));
+            let (base, wc, go) = (
+                emit_wc(m, false, false),
+                emit_wc(m, true, false),
+                emit_wc(m, false, true),
+            );
+            // FN-MQFLAT: `go` swaps the same pair for the GLOBAL twins, the same launch law
+            assert_eq!(base.len(), go.len(), "m {m}: the launch law (go)");
+            for (g, want) in [
+                (moe::MoeGemm::GateUp, "mqflat_i4_bk128_ks1_tm4_g1_go"),
+                (moe::MoeGemm::Down, "mqflat_i4_bk64_ks1_tm4_g0_go"),
+            ] {
+                assert_eq!(
+                    go.iter().any(|s| s == want),
+                    m > 512,
+                    "m {m}: {want} in {go:?}"
+                );
+                let legacy = moe::macfn5_symbol(moe::ExpertShape::TpHalf, g, 4).unwrap();
+                assert!(!go.contains(&legacy), "m {m}: {legacy} left under go");
+            }
+            if m <= 512 {
+                assert_eq!(base, go, "m {m}: a decode-band block moved (go)");
+            }
             assert_eq!(base.len(), wc.len(), "m {m}: the launch law");
             let pf = m > 512;
             for (g, want) in [
@@ -4523,6 +4752,241 @@ mod tests {
         }
     }
 
+    /// TQD-B: the tqd4 dims (Qwen4's tp2 half, the MACaQ shared expert's route) emit MACFN3b's token
+    /// producer + MACFN5's int4 cells over the shared-only tables for the shared expert, and the tqd4
+    /// token rows, bodies (m16 / m32 / pf by the route's tm), silu and epilogue for the routed tiles
+    /// -- 6 launches over the seven-launch train (`mq3_added`), 5 over MACFN5's route; no `_sx` cell,
+    /// no MXFP4 cell, no shipped silu-quant. Without the tqd4 region the route refuses by name; the
+    /// MTP form undoes it; at Flash-Next's dims the bodies' shapes refuse by name.
+    #[test]
+    fn tqdb_the_tqd4_dims_emit_the_tqd4_route() {
+        use super::super::exec::{MixOutBufs, MoeRoute, Mq3Region, Tqd4Region};
+        use saber_kernels::moe;
+        // the tqd4 object rides a Qwen4 boot's plugin list (`kern::plugins_for`), not Flash-Next's
+        let d = {
+            let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../prebuilt/gfx1201");
+            let mut objs = super::super::kern::PLUGINS.to_vec();
+            objs.push(moe::PLUGIN_TQD4);
+            objs.push(moe::PLUGIN_TQD4_BACK);
+            Decls::load_objects(&p, &objs).expect("manifests")
+        };
+        let r = FlashNextRules::prod().unwrap();
+        let cfg = saber_model::qwen4_exp::Qwen4ExpConfig::from_config_json(include_str!(
+            "../../../saber-model/tests/data/qwen4_moe.config.json"
+        ))
+        .unwrap();
+        let q4 = saber_model::qwen4_exp::QwGeom::from_config(&cfg);
+        let mx = MixOutBufs {
+            hid: 1 << 31,
+            injo: 1 << 31,
+            bi: 1 << 31,
+            q8: 1 << 31,
+            scale: 1 << 31,
+        };
+        let rows = 8192;
+        let region = |tqd: bool| Mq3Region {
+            tsh: 1 << 34,
+            base: 1 << 35,
+            rows,
+            tiles: Mq3Region::tiles_for(rows),
+            tqd: tqd.then(|| Tqd4Region::at(1 << 37, rows)),
+        };
+        let q4d = || {
+            Dims::of(&q4, 2, 0)
+                .unwrap()
+                .experts_tp2()
+                .experts_macaq()
+                .experts_macaq_shared()
+        };
+        // the route at Qwen4's dims by FN4's bounds (the router GEMM's cells are the boot geometry's,
+        // Flash-Next in this process: the route's tables are handed in, not emitted)
+        let route = |m: u64| {
+            let tm = if m > 512 { 4 } else { 1 };
+            let rr = m * 8;
+            let me = 256u64.min(rr);
+            MoeRoute {
+                logits: 1 << 36,
+                sg: 1 << 36,
+                ids: 1 << 36,
+                wts: 1 << 36,
+                pos: 1 << 36,
+                row_tok: 1 << 36,
+                row_route: 1 << 36,
+                te: 1 << 36,
+                t0: 1 << 36,
+                tr: 1 << 36,
+                meta: 1 << 36,
+                pcap: rr + 15 * me + m.div_ceil(16) * 16,
+                tc: me + rr / (16 * tm) + 1 + m.div_ceil(16).div_ceil(tm),
+                tm,
+                gu_ks: 1,
+                dn_ks: 1,
+            }
+        };
+        let emit = |m: u64, dm: Dims, tqd: bool| -> anyhow::Result<(Vec<String>, u32)> {
+            let mut e = Emitter::new(&d, &r, dm, unbounded());
+            e.layer = 3;
+            e.mq3 = Some(region(tqd));
+            e.moe_experts(&route(m), &mx, m, 1 << 32, 1 << 33, false)?;
+            Ok((e.recs.iter().map(|x| x.sym.clone()).collect(), e.mq3_added))
+        };
+        for m in [1u64, 4, 40, 512, 2048] {
+            let (tq, added) = emit(m, q4d().experts_tqd4(), true).unwrap();
+            let (sh, a1) = emit(m, q4d(), false).unwrap();
+            let tm = sh
+                .iter()
+                .find_map(|s| s.strip_prefix("macfn3_i4_bk128_ks1_tm"))
+                .and_then(|s| s[..1].parse::<u32>().ok())
+                .unwrap_or_else(|| panic!("m {m}: no MACaQ gate_up cell in {sh:?}"));
+            assert_eq!((added, a1), (6, 1), "m {m}");
+            assert_eq!(tq.len(), sh.len() + 5, "m {m}: the launch law {tq:?}");
+            // TQD-G (the default `--fn-tqd4-prefill tqdg`): the glue on waves, never TQD-B's
+            assert!(!tq
+                .iter()
+                .any(|s| s == moe::TQD4_EPI_SYMBOL || s == moe::TQD4_SILU_SYMBOL));
+            for want in [
+                moe::MACFN3_TOK_SH_SYMBOL.to_string(),
+                moe::TQD4_TOK_SYMBOL.to_string(),
+                moe::MACFN3_SILU_SYMBOL.to_string(),
+                moe::TQD4_SILU_W8_SYMBOL.to_string(),
+                moe::TQD4_EPI_W8_SYMBOL.to_string(),
+            ]
+            .into_iter()
+            .chain([moe::MoeGemm::GateUp, moe::MoeGemm::Down].map(|g| {
+                // TQD-H: the tm 4 band's gate_up runs the latency-fixed body (the Emitter's default)
+                match moe::tqd4h_pf_symbol(g) {
+                    Some(s) if tm >= 4 => s.to_string(),
+                    _ => moe::tqd4_symbol(g, tm),
+                }
+            })) {
+                assert!(tq.contains(&want), "m {m}: {want} not in {tq:?}");
+            }
+            // the shared expert's MACaQ cells are MACFN5's route's, in its order
+            let cells = |v: &[String]| -> Vec<String> {
+                v.iter()
+                    .filter(|s| s.starts_with("macfn3_i4_"))
+                    .cloned()
+                    .collect()
+            };
+            assert_eq!(cells(&tq), cells(&sh), "m {m}");
+            assert!(
+                !tq.iter().any(|s| s.starts_with("moe_grouped_w4a8_")
+                    || s.ends_with("_sx")
+                    || s == moe::SILU_SYMBOL
+                    || s == moe::MACFN3_TOK_SYMBOL
+                    || s == moe::MACFN3_SILU_MX_SYMBOL),
+                "m {m}: {tq:?}"
+            );
+        }
+        assert_eq!(moe::tqd4_symbol(moe::MoeGemm::GateUp, 1), "tqd4_gu_m16_nw8");
+        assert_eq!(moe::tqd4_symbol(moe::MoeGemm::Down, 2), "tqd4_dn_m32_nw4");
+        assert_eq!(moe::tqd4_symbol(moe::MoeGemm::Down, 4), "tqd4_dn_pf_nw4");
+        // TQD-I (`--fn-tqd4-prefill tqdi`): the tm 4 band's down + epi = ONE folded launch; tm 1 unchanged
+        for m in [40u64, 2048] {
+            let (base, a0) = emit(m, q4d().experts_tqd4(), true).unwrap();
+            let mut e = Emitter::new(&d, &r, q4d().experts_tqd4(), unbounded());
+            e.layer = 3;
+            e.mq3 = Some(region(true));
+            e.tqd4_pf_i = true;
+            e.moe_experts(&route(m), &mx, m, 1 << 32, 1 << 33, false)
+                .unwrap();
+            let fi: Vec<String> = e.recs.iter().map(|x| x.sym.clone()).collect();
+            if m > 512 {
+                assert_eq!(
+                    (e.mq3_added, fi.len()),
+                    (a0 - 1, base.len() - 1),
+                    "m {m}: {fi:?}"
+                );
+                assert!(fi.iter().any(|s| s == moe::TQD4I_DN_EPI_SYMBOL));
+                assert!(fi.iter().any(|s| s == moe::TQD4I_GU_SYMBOL));
+                assert!(!fi.iter().any(|s| s == "tqd4h_gu_pf_g16"));
+                assert!(!fi
+                    .iter()
+                    .any(|s| s == moe::TQD4_EPI_W8_SYMBOL || s == "tqd4_dn_pf_nw4"));
+            } else {
+                assert_eq!(fi, base, "m {m}: tm 1 keeps TQD-H's route");
+            }
+        }
+        let e = emit(4, q4d().experts_tqd4(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("tqd4 route's boot region"), "{e}");
+        assert!(!q4d().experts_tqd4().mtp_form().xtq);
+        let fnd = Dims::new(2, 0)
+            .experts_tp2()
+            .experts_macaq()
+            .experts_macaq_shared()
+            .experts_tqd4();
+        let e = emit(4, fnd, true).unwrap_err().to_string();
+        assert!(e.contains("Qwen4's tp2 half"), "{e}");
+        // TQD-D: the fused train's back half on the tqd4 dims = ONE `tqd4_back` launch (token rows
+        // inside: no MACaQ / tqd4 producer, no glue, no seven-launch cell), `mq3_added` 0; the far
+        // form when the layer took FN137's channel is the `_far` twin; `fused` (the producer
+        // outside) and a missing region refuse by name
+        let lw = LayerW {
+            l: 3,
+            ahc: HcW::default(),
+            mhc: HcW::default(),
+            mixer: MixerW::Gdn {
+                win: 0,
+                conv: 0,
+                alog: 0,
+                dtb: 0,
+                nw: 0,
+                wout: 0,
+            },
+            router: 1 << 30,
+            sg: 1 << 30,
+            ple: None,
+            xgu: 0,
+            xdn: 0,
+            mtp: false,
+            mtp_fp8: false,
+            mtp_x4: false,
+            mtp_xtp2: false,
+            t8: None,
+        };
+        let emit_b = |m: u64, tk: Option<bool>, tqd: bool| -> anyhow::Result<(Vec<String>, u32)> {
+            let mut e = Emitter::new(&d, &r, q4d().experts_tqd4(), unbounded());
+            e.layer = 3;
+            e.mq3 = Some(region(tqd));
+            e.moe_train = super::super::exec::MoeTrain::Fused;
+            e.macaq_back = tk;
+            e.moe_sync = 1 << 36;
+            e.moe_back(&route(m), &lw, &mx, m, 1 << 32, 1 << 33, false)?;
+            Ok((e.recs.iter().map(|x| x.sym.clone()).collect(), e.mq3_added))
+        };
+        for m in [1u64, 2, 4, 8, 9, 33, 64] {
+            let (f, added) = emit_b(m, Some(true), true).unwrap();
+            assert_eq!(f, vec![moe::tqd4_back_symbol(false).to_string()], "m {m}");
+            assert_eq!(added, 0, "m {m}");
+            let e = emit_b(m, Some(false), true).unwrap_err().to_string();
+            assert!(e.contains("token rows inside"), "{e}");
+            let e = emit_b(m, None, true).unwrap_err().to_string();
+            assert!(e.contains("--fn-macaq-back legacy"), "{e}");
+            let e = emit_b(m, Some(true), false).unwrap_err().to_string();
+            assert!(e.contains("tqd4 route's boot region"), "{e}");
+        }
+        assert_eq!(moe::tqd4_back_symbol(true), "tqd4_back_h2_far_tk");
+        // TQD-F / TQD-G: the gate_up width by tokens (the kernel reads it off the grid)
+        assert_eq!(moe::tqd4_back_grid(1, 10), 1 + 2 + 10 * 8 + 10 * 16);
+        assert_eq!(moe::tqd4_back_grid(8, 70), 1 + 16 + 70 * 4 + 70 * 16);
+        assert_eq!(moe::tqd4_back_grid(4, 30), 1 + 8 + 30 * 4 + 30 * 16);
+        assert_eq!(moe::tqd4_back_grid(2, 20), 1 + 4 + 20 * 4 + 20 * 16);
+        for t in 1..=64u32 {
+            let tc = 3 * t + 5;
+            assert_eq!(
+                (moe::tqd4_back_grid(t, tc) - 1 - 2 * t) / tc - 16,
+                moe::tqd4_back_gut(t)
+            );
+        }
+        // the region's layout: disjoint, 256-aligned parts in order, the signs first
+        let g = Tqd4Region::at(1 << 20, 64);
+        let parts = [g.tqs, g.xq, g.xs, g.xa, g.tab, g.dnrows, g.sad];
+        assert!(parts.windows(2).all(|w| w[0] < w[1]) && parts.iter().all(|a| a % 256 == 0));
+        assert!(g.sad + g.pcap_cap * 4 <= (1 << 20) + Tqd4Region::bytes(64));
+    }
+
     #[test]
     fn fn78_decode_forms_reduce_exactly_and_band_is_the_control() {
         const WHT6: &str = "saber_ar_oneshot_2rank_wht6_bf16";
@@ -4530,7 +4994,7 @@ mod tests {
         let r = FlashNextRules::prod().unwrap();
         let wht6 = |x: &DryRun| x.by_symbol.get(WHT6).copied().unwrap_or(0);
         for b in [1u32, 2, 4, 8] {
-            for w in 1..=super::super::exec::WMAX {
+            for w in 1..=crate::flashnext::exec::wmax() {
                 let x = dry_run_verify(&d, &r, b, w, 8192).unwrap();
                 assert_eq!(wht6(&x), 0, "b{b} w{w}: a decode form reduced on wht6");
                 assert!(decode_ar_exact(b * w), "b{b} w{w}");
@@ -4540,7 +5004,7 @@ mod tests {
             wht6(&dry_run(&d, &r, 2, 64).unwrap()) > 0,
             "a 64-row prefill chunk is wht6"
         );
-        let h = super::super::exec::H;
+        let h = super::super::exec::geo_h();
         let mut pair = fake_pair().unwrap();
         assert!(pair.decode_exact, "the default law");
         let mut e = Emitter::new(&d, &r, Dims::new(2, 0), unbounded());
@@ -4574,7 +5038,7 @@ mod tests {
     fn fn140_fn119_embedding_reduces_ride_the_decode_form_exact_law() {
         const EXACT: &str = "saber_ar_oneshot_2rank_exact_bf16";
         const WHT6: &str = "saber_ar_oneshot_2rank_wht6_bf16";
-        let h = super::super::exec::H;
+        let h = super::super::exec::geo_h();
         let d = decls();
         let r = FlashNextRules::prod().unwrap();
         let what = "FN119: the pass-1 embeddings must ride the EXACT reduce";
@@ -4923,6 +5387,55 @@ mod tests {
     /// chunk keeps the control's records; the m16 cell (FN111's t1 off) stands down, counted.
     #[test]
     fn fn164_the_mixer_out_reduce_rides_the_out_projection() {
+        use super::super::dev::{mix_hidden_ok, mix_wgs, MIX_WGS};
+        // QW4-WP6e: the push GEMV's hiddens (the parent's 2,560, the `_h2048` twin), nothing else
+        assert!(mix_hidden_ok(2560) && mix_hidden_ok(2048));
+        assert!(!mix_hidden_ok(3072) && !mix_hidden_ok(4096) && !mix_hidden_ok(2047));
+        assert_eq!(mix_wgs(2560), MIX_WGS);
+        fn164_law(&FlashNextRules::prod().unwrap(), "");
+    }
+
+    /// QW4-WP6e: FN164's law at QWEN4's geometry (H 2,048) -- every fused out / o projection
+    /// launches the `_h2048` twin (`qw4::t8far_symbol`, resolved at the emitter's launch) with the
+    /// control cell's arguments + the channel blob, one launch fewer, every other record the
+    /// control's; the m16 cell stands down as on Flash-Next. Re-runs ITSELF in a child process
+    /// at Qwen4's geometry (the boot geometry is process-wide, WP6d's pattern); this process is
+    /// Flash-Next's control ([`fn164_the_mixer_out_reduce_rides_the_out_projection`]).
+    #[test]
+    fn qw4_fn164_the_mixer_out_reduce_rides_the_h2048_twin() {
+        const CHILD: &str = "SABER_QW4_FN164_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = format!(
+                "{}::qw4_fn164_the_mixer_out_reduce_rides_the_h2048_twin",
+                module_path!().split_once("::").map_or("", |x| x.1)
+            );
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let txt = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && txt.contains("qw4fn164: every parent fused at h2048"),
+                "the Qwen4 child failed:\n{txt}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let cfg = saber_model::qwen4_exp::Qwen4ExpConfig::from_config_json(include_str!(
+            "../../../saber-model/tests/data/qwen4_moe.config.json"
+        ))
+        .unwrap();
+        let g = saber_model::qwen4_exp::QwGeom::from_config(&cfg);
+        super::super::set_boot_geom(&g).unwrap();
+        assert!(super::super::dev::mix_hidden_ok(2048));
+        assert_eq!(super::super::dev::mix_wgs(2048), 32);
+        fn164_law(&super::super::geom_rules().unwrap(), "_h2048");
+        println!("qw4fn164: every parent fused at h2048");
+    }
+
+    /// FN164's law at the boot geometry; `sfx` = the push GEMV's symbol suffix there.
+    fn fn164_law(base: &FlashNextRules, sfx: &str) {
         use super::super::dev::{
             mix_scratch_off, MixPush, AR_MB, MIX_CTR0, MIX_DIAG0, MIX_FLAG0, MIX_PARENTS,
         };
@@ -4937,7 +5450,7 @@ mod tests {
         type Recs = Vec<(String, Vec<u8>)>;
         let mut fused_seen = std::collections::BTreeSet::new();
         for (t1, ring) in [(true, true), (true, false), (false, false)] {
-            let mut r = FlashNextRules::prod().unwrap();
+            let mut r = base.clone();
             r.hc.tiles111 = if t1 { tiles111::ALL } else { 0 };
             r.hc.k141 = if ring { k141::ALL } else { 0 };
             for l in [2u32, 3] {
@@ -4964,7 +5477,8 @@ mod tests {
                                 let mut e = Emitter::new(&d, &r, Dims::new(2, rk), unbounded());
                                 e.moe_sync = DRY_MOE_SYNC;
                                 if w > 1 {
-                                    e.conv_l = u64::from(3 + super::super::exec::WMAX - 1);
+                                    e.conv_l = u64::from(3 + crate::flashnext::exec::wmax() - 1);
+                                    e.conv_slot = e.conv_l;
                                 }
                                 e
                             })
@@ -4983,6 +5497,8 @@ mod tests {
                                 wo: 1 << 30,
                                 so: 1 << 30,
                                 sfx: 0,
+                                sg: 1 << 30,
+                                sgo: 1 << 30,
                             });
                         }
                         let mut pair = fake_pair().unwrap();
@@ -5046,7 +5562,9 @@ mod tests {
                                     panic!("{what}: the out projection + its reduce")
                                 });
                             let (cg, ca) = (&recs[gi], &recs[gi + 1]);
-                            if m <= 16 {
+                            // the control cell by the ring arm is Flash-Next's tile table (FN141's
+                            // ring tile at H 2,560; at Qwen4's 2,048 the dispatch keeps FN111's n64)
+                            if m <= 16 && sfx.is_empty() {
                                 let want = if ring {
                                     k141::T8_SYM
                                 } else {
@@ -5055,7 +5573,11 @@ mod tests {
                                 assert_eq!(cg.0, want, "{what}: the control's cell");
                             }
                             let ag = &got[rk].1[gi];
-                            assert_eq!(ag.0, format!("fn164_far_{}", cg.0), "{what}: the twin");
+                            assert_eq!(
+                                ag.0,
+                                format!("fn164_far_{}{sfx}", cg.0),
+                                "{what}: the twin"
+                            );
                             fused_seen.insert(ag.0.clone());
                             assert_eq!(&ag.1[..cg.1.len()], &cg.1[..], "{what}: the GEMM's args");
                             let b0 = cg.1.len().next_multiple_of(8);
@@ -5091,7 +5613,108 @@ mod tests {
                 }
             }
         }
-        // every parent the decode forms pick has been exercised
-        assert_eq!(fused_seen.len(), MIX_PARENTS.len(), "{fused_seen:?}");
+        // every parent the decode forms pick has been exercised (Flash-Next: all four; another
+        // geometry: the cells its dispatch picks, printed)
+        if sfx.is_empty() {
+            assert_eq!(fused_seen.len(), MIX_PARENTS.len(), "{fused_seen:?}");
+        } else {
+            assert!(!fused_seen.is_empty(), "{fused_seen:?}");
+            println!("fn164 fused at {sfx}: {fused_seen:?}");
+        }
+    }
+
+    #[test]
+    fn gdn_f5_i8r_b128_dispatches_recurrent_nr8b_for_b3_to_b8() {
+        use saber_kernels::flashnext::{k141, tiles111};
+        let d = decls();
+        let mut r = FlashNextRules::for_geom(4, 2048, 256).unwrap();
+        r.hc.i8r = true;
+        r.hc.i8r_b128 = true;
+        r.hc.tiles111 = tiles111::ALL;
+        r.hc.k141 = k141::ALL;
+        let cfg = saber_model::qwen4_exp::Qwen4ExpConfig::from_config_json(include_str!(
+            "../../../saber-model/tests/data/qwen4_moe.config.json"
+        ))
+        .unwrap();
+        let geom = saber_model::qwen4_exp::QwGeom::from_config(&cfg);
+        let dm = Dims::of(&geom, 2, 0).unwrap();
+        for (b, w, expect_rec) in [
+            (1u32, 8u32, false),
+            (2, 8, false),
+            (3, 5, true),
+            (4, 5, true),
+            (6, 5, true),
+            (8, 4, true),
+        ] {
+            let m = b * w;
+            let cc = ChunkConsts {
+                m,
+                b,
+                w,
+                decode: true,
+                nb: 8192u32.div_ceil(16) + 1,
+                max_ctx: 8192,
+                ..ChunkConsts::default()
+            };
+            let mut ems: Vec<Emitter<'_>> = (0..2)
+                .map(|rk| {
+                    let mut e =
+                        Emitter::new(&d, &r, Dims::of(&geom, 2, rk).unwrap(), unbounded());
+                    e.moe_sync = DRY_MOE_SYNC;
+                    e.fuse86 = saber_kernels::flashnext::fuse86::ALL;
+                    e.conv_l = u64::from(3 + w - 1);
+                    e.conv_slot = e.conv_l;
+                    e.route_m = Some((u64::from(m), u64::from(b)));
+                    e
+                })
+                .collect();
+            let mut lws = vec![fake_layer(0); 2];
+            for lw in &mut lws {
+                lw.t8 = Some(super::super::exec::T8W {
+                    w: 1 << 30,
+                    s: 1 << 30,
+                    n: dm.conv + dm.zn,
+                    wo: 1 << 30,
+                    so: 1 << 30,
+                    sfx: 0,
+                    sg: 1 << 30,
+                    sgo: 1 << 30,
+                });
+            }
+            let mut pair = fake_pair().unwrap();
+            let mut ar: Option<&mut dyn Reduce> = Some(&mut pair);
+            let mut hook = Resident(&lws);
+            emit_layer(
+                &mut ems,
+                &lws,
+                &[LayerState::default(); 2],
+                &[LayerIn::Embed(1 << 31), LayerIn::Embed(1 << 31)],
+                &[1 << 31, 1 << 31],
+                &[cc; 2],
+                &mut ar,
+                &mut hook,
+            )
+            .unwrap();
+            let syms: Vec<&str> = ems[0].recs.iter().map(|x| x.sym.as_str()).collect();
+            let want = if expect_rec {
+                super::super::exec::I8R_F5_REC_B128
+            } else if b == 1 {
+                super::super::exec::I8R_F5_NR8_B128_VS4
+            } else if b == 2 {
+                super::super::exec::I8R_F5_NR8_B128_VS2
+            } else {
+                super::super::exec::I8R_F5_NR8_B128
+            };
+            assert!(
+                syms.contains(&want),
+                "b={b} w={w} m={m}: expected {want}, got {syms:?}"
+            );
+            assert!(
+                !syms.contains(&saber_kernels::flashnext::fuse86::F5_RECUR)
+                    && !syms.contains(&saber_kernels::flashnext::fuse86::F5_FUSED)
+                    && !syms.contains(&super::super::exec::I8R_F1_R8_B128),
+                "b={b} w={w} m={m}: must not emit FP8 F5 or unfused F1 under had128, got {syms:?}"
+            );
+        }
     }
 }

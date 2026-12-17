@@ -1,0 +1,2703 @@
+//! Native FITQ weight container reader, trellis decoder, and TP=2 layout gathers.
+//!
+//! FITQ (format, converter, checkpoints) is by Morrowmake, Apache-2.0
+//! (<https://github.com/Morrowmake/fitq>; `FORMAT.md 1.0`). This module is Saber Engine's own
+//! clean-room Rust implementation written from the public format specification (`FORMAT.md 1.0`),
+//! enabling zero-repack off-the-shelf booting of `.fitq` models directly in Saber.
+//!
+//! Supported tensor kinds (`FORMAT.md §5`):
+//! * `packed` — all 7 trellis codes (`t2`, `t2p5`, `t3` monolithic `SyAv`; `t3p5`, `t4`, `t5`, `t6`
+//!   split trellis `Q2`/`Q3`), tile-row-major `[N/16][K/16]` × 256-value rings;
+//! * `plain8` — rotated or unrotated unsigned-byte `q = u - 128` (`u ^ 0x80` as `i8`) + fp16
+//!   `s_row`;
+//! * `int8row` — row-quantized embedding / PLE tables (`u8` + fp16 `scale`);
+//! * `exact` — raw unquantized tensors (`BF16`, `F32`, `F16`, `I64`, `I32`, `U8`, etc.);
+//! * `signs` — packed 1-bit random sign vectors (`±1.0`, bit 1 = `-1.0`).
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::xtier::{record_layout_macaq, record_layout_tqdmix};
+
+/// FITQ container 4-byte magic (`"FITQ"`).
+pub const FITQ_MAGIC: [u8; 4] = *b"FITQ";
+/// FITQ container format version supported by this reader.
+pub const FITQ_VERSION: u32 = 1;
+/// Tag byte written into `tqdmix` half-record metadata (`fitq_import.py::CODES_TAG`).
+pub const TQDMIX_CODES_TAG: u32 = 0x5D;
+/// Magic prefix in MACaQ tag-3 half-record metadata (`0x4D33_0404` for int4/int4).
+pub const MACAQ_SHQ_META_MAGIC: u32 = 0x4D33_0404;
+
+/// Errors raised while opening, validating, or decoding a FITQ container.
+#[derive(Debug, Error)]
+pub enum FitqError {
+    /// Underlying filesystem error.
+    #[error("fitq io {path}: {source}")]
+    Io {
+        /// Path that failed.
+        path: String,
+        /// OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Container header, signature, bounds, or format violation (`FORMAT.md §11.1`).
+    #[error("fitq format {path}: {what}")]
+    Format {
+        /// Path of the container.
+        path: String,
+        /// Description of the violation.
+        what: String,
+    },
+    /// Requested tensor or part missing from the container.
+    #[error("fitq missing {name}: {what}")]
+    Missing {
+        /// Tensor or part name.
+        name: String,
+        /// Context.
+        what: String,
+    },
+}
+
+/// FITQ trellis code types (`FORMAT.md §6.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FitqCode {
+    /// 2.0 bpw monolithic SyAv (`W = 16`).
+    T2 = 0,
+    /// 2.5 bpw monolithic SyAv (`W = 20`).
+    T2p5 = 1,
+    /// 3.0 bpw monolithic SyAv (`W = 24`).
+    T3 = 2,
+    /// 3.5 bpw split Q2 (`W = 28, Wc = 12, f = 2`).
+    T3p5 = 3,
+    /// 4.0 bpw split Q3 (`W = 32, Wc = 16, f = 2`).
+    T4 = 4,
+    /// 5.0 bpw split Q3 (`W = 40, Wc = 16, f = 3`).
+    T5 = 5,
+    /// 6.0 bpw split Q3 (`W = 48, Wc = 16, f = 4`).
+    T6 = 6,
+}
+
+/// Constants of a FITQ trellis code (`FORMAT.md §6.1–6.3`).
+#[derive(Debug, Clone, Copy)]
+pub struct CodeSpec {
+    /// Code index `0..=6` matching `tqdmix` kernel dispatch.
+    pub idx: u32,
+    /// Words (`u32`) per 256-value ring (`16×16` tile).
+    pub w: usize,
+    /// Coarse words per 256-value ring (`0` for monolithic `SyAv`).
+    pub wc: usize,
+    /// Window length `L` in bits.
+    pub l: usize,
+    /// Coarse (or monolithic) step bits `kS`.
+    pub ks: usize,
+    /// Fine bits per value (`0` for monolithic).
+    pub fine: usize,
+    /// Coarse scale multiplier `sc`.
+    pub sc: u32,
+    /// Fine scale multiplier `delta`.
+    pub delta: u32,
+    /// `centre * 256` exact integer numerator (`centre = c256 / 256.0`).
+    pub c256: u32,
+    /// Family tag: `0 = sy`, `1 = q2`, `2 = q3`.
+    pub fam: u8,
+}
+
+impl FitqCode {
+    /// Parse a code string (`"t2"`, `"t2p5"`, ..., `"t6"`).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "t2" => Some(Self::T2),
+            "t2p5" => Some(Self::T2p5),
+            "t3" => Some(Self::T3),
+            "t3p5" => Some(Self::T3p5),
+            "t4" => Some(Self::T4),
+            "t5" => Some(Self::T5),
+            "t6" => Some(Self::T6),
+            _ => None,
+        }
+    }
+
+    /// Return the specification constants for this code.
+    #[must_use]
+    pub const fn spec(self) -> CodeSpec {
+        match self {
+            Self::T2 => CodeSpec {
+                idx: 0,
+                w: 16,
+                wc: 0,
+                l: 32,
+                ks: 8,
+                fine: 0,
+                sc: 0,
+                delta: 0,
+                c256: 32347,
+                fam: 0,
+            },
+            Self::T2p5 => CodeSpec {
+                idx: 1,
+                w: 20,
+                wc: 0,
+                l: 32,
+                ks: 10,
+                fine: 0,
+                sc: 0,
+                delta: 0,
+                c256: 32347,
+                fam: 0,
+            },
+            Self::T3 => CodeSpec {
+                idx: 2,
+                w: 24,
+                wc: 0,
+                l: 32,
+                ks: 12,
+                fine: 0,
+                sc: 0,
+                delta: 0,
+                c256: 32347,
+                fam: 0,
+            },
+            Self::T3p5 => CodeSpec {
+                idx: 3,
+                w: 28,
+                wc: 12,
+                l: 24,
+                ks: 6,
+                fine: 2,
+                sc: 1,
+                delta: 4,
+                c256: 5376,
+                fam: 1,
+            },
+            Self::T4 => CodeSpec {
+                idx: 4,
+                w: 32,
+                wc: 16,
+                l: 32,
+                ks: 8,
+                fine: 2,
+                sc: 1,
+                delta: 4,
+                c256: 7296,
+                fam: 2,
+            },
+            Self::T5 => CodeSpec {
+                idx: 5,
+                w: 40,
+                wc: 16,
+                l: 32,
+                ks: 8,
+                fine: 3,
+                sc: 4,
+                delta: 7,
+                c256: 29312,
+                fam: 2,
+            },
+            Self::T6 => CodeSpec {
+                idx: 6,
+                w: 48,
+                wc: 16,
+                l: 32,
+                ks: 8,
+                fine: 4,
+                sc: 4,
+                delta: 3,
+                c256: 28800,
+                fam: 2,
+            },
+        }
+    }
+}
+
+/// Storage kind of a FITQ tensor record (`FORMAT.md §5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitqKind {
+    /// Trellis-packed 2D matrix (`streams`, `s_row`, optional `out_signs`).
+    Packed,
+    /// Rotated or unrotated 8-bit matrix (`u8`, `s_row`, optional `out_signs`).
+    Plain8,
+    /// Row-quantized 8-bit table (`u8`, `scale`).
+    Int8Row,
+    /// Row-quantized trellis table (`streams`, `scale`).
+    PackedRow,
+    /// Exact unquantized tensor (`data`).
+    Exact,
+    /// Packed 1-bit sign vector (`bits`).
+    Signs,
+}
+
+impl FitqKind {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "packed" => Some(Self::Packed),
+            "plain8" => Some(Self::Plain8),
+            "int8row" => Some(Self::Int8Row),
+            "packedrow" => Some(Self::PackedRow),
+            "exact" => Some(Self::Exact),
+            "signs" => Some(Self::Signs),
+            _ => None,
+        }
+    }
+}
+
+/// One parsed tensor descriptor from the FITQ JSON header.
+#[derive(Debug, Clone)]
+pub struct FitqTensor {
+    /// Tensor storage kind.
+    pub kind: FitqKind,
+    /// Layer index (`-1` for non-layer tensors).
+    pub layer: i64,
+    /// Semantic role (`experts`, `attn`, `linear_attn`, `head`, `embedding`, `table`, `drafter`, ...).
+    pub role: String,
+    /// Tensor shape.
+    pub shape: Vec<u64>,
+    /// Part name -> `(relative_offset_from_base, byte_length)`.
+    pub parts: HashMap<String, (u64, u64)>,
+    /// Trellis code (`packed` / `packedrow`).
+    pub code: Option<FitqCode>,
+    /// Quantization unit (`packed` / `packedrow`).
+    pub unit: Option<f32>,
+    /// Input rotation block size (`packed` / `plain8`, `1` = unrotated).
+    pub rot_in: u32,
+    /// Output rotation block size (`packed` / `plain8`, `1` = unrotated).
+    pub rot_out: u32,
+    /// Name of the input `signs` record (`None` when `rot_in == 1`).
+    pub sign_in: Option<String>,
+    /// Exact dtype string (`BF16`, `F32`, `F16`, `I64`, ...).
+    pub dtype: Option<String>,
+    /// Expected hex sha256 over the sorted parts' concatenated bytes (`meta.tensor_sha256[name]`).
+    pub sha256: Option<String>,
+}
+
+/// An opened FITQ container file (thread-safe `pread` access).
+#[derive(Debug)]
+pub struct FitqFile {
+    path: PathBuf,
+    file: File,
+    file_len: u64,
+    /// Absolute byte offset where part data begins (`16 + header_len`).
+    base: u64,
+    /// Container `meta.weights_sha256`.
+    pub weights_sha256: String,
+    /// Container `meta.signature`.
+    pub signature: String,
+    /// Container `meta` JSON object (excluding `tensor_sha256` to keep memory small).
+    pub meta: Value,
+    /// Parsed tensor descriptors keyed by tensor name.
+    pub tensors: HashMap<String, FitqTensor>,
+}
+
+/// Resolve a CLI `--pack` or `--fn-draft-pack` path as a FITQ source.
+///
+/// Returns `Some((fitq_file_path, model_dir))` when:
+/// * `path` is a regular file with `.fitq` extension (or `FITQ` magic), OR
+/// * `path` is a directory WITHOUT `manifest.json` containing a single `*.fitq` file.
+///
+/// Legacy Saber pack directories (which contain `manifest.json`) always return `None`.
+#[must_use]
+pub fn resolve_fitq_target(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    if path.is_file() {
+        let is_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("fitq"));
+        if is_ext || has_fitq_magic(path) {
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            return Some((path.to_path_buf(), dir));
+        }
+        return None;
+    }
+    if path.is_dir() && !path.join("manifest.json").is_file() {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(path)
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("fitq"))
+            })
+            .collect();
+        found.sort();
+        if found.len() == 1 {
+            return Some((found.remove(0), path.to_path_buf()));
+        }
+    }
+    None
+}
+
+/// Whether `path` resolves to a native FITQ container (file or directory).
+#[must_use]
+pub fn is_fitq_source(path: &Path) -> bool {
+    resolve_fitq_target(path).is_some()
+}
+
+fn has_fitq_magic(path: &Path) -> bool {
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let mut m = [0u8; 4];
+    f.read_exact_at(&mut m, 0).is_ok() && m == FITQ_MAGIC
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl FitqFile {
+    /// Open a `.fitq` file, parse its header, and validate magic, version, signature, and bounds.
+    ///
+    /// Note: this verifies the container `meta.signature` over the full header JSON (~15 ms on a
+    /// 14 MB header) and bounds-checks every tensor part against the file length. Individual
+    /// tensor `tensor_sha256` digests can be verified on demand via [`Self::verify_tensor`].
+    pub fn open(path: &Path) -> Result<Self, FitqError> {
+        let pstr = path.display().to_string();
+        let io = |source| FitqError::Io {
+            path: pstr.clone(),
+            source,
+        };
+        let fmt = |what: String| FitqError::Format {
+            path: pstr.clone(),
+            what,
+        };
+        let file = File::open(path).map_err(io)?;
+        let file_len = file.metadata().map_err(io)?.len();
+        if file_len < 16 {
+            return Err(fmt("file shorter than 16-byte preamble".into()));
+        }
+        let mut pre = [0u8; 16];
+        file.read_exact_at(&mut pre, 0).map_err(io)?;
+        if pre[0..4] != FITQ_MAGIC {
+            return Err(fmt("magic is not FITQ".into()));
+        }
+        let ver = u32::from_le_bytes([pre[4], pre[5], pre[6], pre[7]]);
+        if ver != FITQ_VERSION {
+            return Err(fmt(format!("unsupported FITQ version {ver} (want 1)")));
+        }
+        let hlen = u64::from_le_bytes([
+            pre[8], pre[9], pre[10], pre[11], pre[12], pre[13], pre[14], pre[15],
+        ]);
+        let base = 16u64
+            .checked_add(hlen)
+            .ok_or_else(|| fmt("header length overflow".into()))?;
+        if base > file_len || base % 64 != 0 || hlen == 0 {
+            return Err(fmt(format!(
+                "invalid header length {hlen} (file {file_len} B)"
+            )));
+        }
+        let mut raw = vec![0u8; usize::try_from(hlen).map_err(|_| fmt("header too large".into()))?];
+        file.read_exact_at(&mut raw, 16).map_err(io)?;
+        let mut trimmed_len = raw.len();
+        while trimmed_len > 0 && raw[trimmed_len - 1] == b' ' {
+            trimmed_len -= 1;
+        }
+        if trimmed_len == 0 || raw.len() - trimmed_len >= 64 {
+            return Err(fmt("header space padding is not minimal".into()));
+        }
+        let text = &raw[..trimmed_len];
+        let mut hdr: Value =
+            serde_json::from_slice(text).map_err(|e| fmt(format!("header JSON: {e}")))?;
+        if hdr.get("format").and_then(Value::as_str) != Some("FITQ")
+            || hdr.get("version").and_then(Value::as_u64) != Some(1)
+        {
+            return Err(fmt("header format/version mismatch".into()));
+        }
+        let sig = hdr
+            .pointer("/meta/signature")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fmt("meta.signature missing".into()))?
+            .to_string();
+        let wsha = hdr
+            .pointer("/meta/weights_sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fmt("meta.weights_sha256 missing".into()))?
+            .to_string();
+        if !is_hex64(&sig) || !is_hex64(&wsha) {
+            return Err(fmt("meta.signature or weights_sha256 not 64 hex".into()));
+        }
+        // Verify header signature (`FORMAT.md §4.2.1`): replace `"signature":"<64>"` with 64 '0's.
+        let needle = b"\"signature\":\"";
+        let pos = text
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .ok_or_else(|| fmt("meta.signature key not found in header text".into()))?;
+        let val_start = pos + needle.len();
+        if val_start + 64 > text.len() || &text[val_start..val_start + 64] != sig.as_bytes() {
+            return Err(fmt("meta.signature span malformed".into()));
+        }
+        let mut h_sig = Sha256::new();
+        h_sig.update(&text[..val_start]);
+        h_sig.update([b'0'; 64]);
+        h_sig.update(&text[val_start + 64..]);
+        let got_sig = hex::encode(h_sig.finalize());
+        if got_sig != sig {
+            return Err(fmt(format!(
+                "meta.signature mismatch (got {got_sig}, header {sig})"
+            )));
+        }
+
+        let tsha_map: HashMap<String, String> = hdr
+            .get_mut("meta")
+            .and_then(Value::as_object_mut)
+            .and_then(|m| m.remove("tensor_sha256"))
+            .and_then(|v| match v {
+                Value::Object(map) => Some(
+                    map.into_iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .ok_or_else(|| fmt("meta.tensor_sha256 missing".into()))?;
+
+        let raw_tensors = match hdr.get_mut("tensors").map(Value::take) {
+            Some(Value::Object(map)) => map,
+            _ => return Err(fmt("tensors object missing".into())),
+        };
+        if raw_tensors.is_empty() {
+            return Err(fmt("tensors object empty".into()));
+        }
+
+        let mut tensors = HashMap::with_capacity(raw_tensors.len());
+        for (name, rec) in raw_tensors {
+            let obj = rec
+                .as_object()
+                .ok_or_else(|| fmt(format!("tensor {name}: not an object")))?;
+            let kind_s = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .ok_or_else(|| fmt(format!("tensor {name}: kind missing")))?;
+            let kind = FitqKind::parse(kind_s)
+                .ok_or_else(|| fmt(format!("tensor {name}: unknown kind {kind_s}")))?;
+            let layer = obj.get("layer").and_then(Value::as_i64).unwrap_or(-1);
+            let role = obj
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let shape: Vec<u64> = obj
+                .get("shape")
+                .and_then(Value::as_array)
+                .ok_or_else(|| fmt(format!("tensor {name}: shape missing")))?
+                .iter()
+                .map(|v| {
+                    v.as_u64()
+                        .ok_or_else(|| fmt(format!("tensor {name}: non-u64 shape")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let parts_obj = obj
+                .get("parts")
+                .and_then(Value::as_object)
+                .ok_or_else(|| fmt(format!("tensor {name}: parts missing")))?;
+            let mut parts = HashMap::with_capacity(parts_obj.len());
+            for (pn, pv) in parts_obj {
+                let arr = pv
+                    .as_array()
+                    .ok_or_else(|| fmt(format!("tensor {name}.{pn}: not [off, len]")))?;
+                if arr.len() != 2 {
+                    return Err(fmt(format!("tensor {name}.{pn}: bad part array")));
+                }
+                let off = arr[0]
+                    .as_u64()
+                    .ok_or_else(|| fmt(format!("tensor {name}.{pn}: bad off")))?;
+                let len = arr[1]
+                    .as_u64()
+                    .ok_or_else(|| fmt(format!("tensor {name}.{pn}: bad len")))?;
+                if off % 64 != 0 || len == 0 {
+                    return Err(fmt(format!(
+                        "tensor {name}.{pn}: off {off} not 64-aligned or len {len} == 0"
+                    )));
+                }
+                let end = base
+                    .checked_add(off)
+                    .and_then(|x| x.checked_add(len))
+                    .ok_or_else(|| fmt(format!("tensor {name}.{pn}: offset overflow")))?;
+                if end > file_len {
+                    return Err(fmt(format!(
+                        "tensor {name}.{pn}: end {end} past file length {file_len}"
+                    )));
+                }
+                parts.insert(pn.clone(), (off, len));
+            }
+            let code = match obj.get("code").and_then(Value::as_str) {
+                Some(cs) => Some(
+                    FitqCode::parse(cs)
+                        .ok_or_else(|| fmt(format!("tensor {name}: unknown code {cs}")))?,
+                ),
+                None => None,
+            };
+            let unit = obj.get("unit").and_then(Value::as_f64).map(|u| u as f32);
+            let rot_in = obj.get("rot_in").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let rot_out = obj.get("rot_out").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let sign_in = obj
+                .get("sign_in")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let dtype = obj.get("dtype").and_then(Value::as_str).map(str::to_string);
+            let sha256 = tsha_map.get(&name).cloned();
+            tensors.insert(
+                name,
+                FitqTensor {
+                    kind,
+                    layer,
+                    role,
+                    shape,
+                    parts,
+                    code,
+                    unit,
+                    rot_in,
+                    rot_out,
+                    sign_in,
+                    dtype,
+                    sha256,
+                },
+            );
+        }
+
+        let meta = hdr.get_mut("meta").map(Value::take).unwrap_or(Value::Null);
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+            file_len,
+            base,
+            weights_sha256: wsha,
+            signature: sig,
+            meta,
+            tensors,
+        })
+    }
+
+    /// Path of the opened `.fitq` file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// File length in bytes.
+    #[must_use]
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    /// Absolute byte offset where tensor part data begins.
+    #[must_use]
+    pub fn data_base(&self) -> u64 {
+        self.base
+    }
+
+    /// Look up a tensor descriptor by name.
+    pub fn tensor(&self, name: &str) -> Result<&FitqTensor, FitqError> {
+        self.tensors.get(name).ok_or_else(|| FitqError::Missing {
+            name: name.to_string(),
+            what: "not in FITQ header".into(),
+        })
+    }
+
+    /// Whether `name` exists in the container.
+    #[must_use]
+    pub fn has(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    /// Absolute `(offset, length)` in the `.fitq` file of `tensor.part`.
+    pub fn part_extent(&self, name: &str, part: &str) -> Result<(u64, u64), FitqError> {
+        let t = self.tensor(name)?;
+        let &(off, len) = t.parts.get(part).ok_or_else(|| FitqError::Missing {
+            name: format!("{name}.{part}"),
+            what: "part missing".into(),
+        })?;
+        Ok((self.base + off, len))
+    }
+
+    /// Read the exact bytes of `tensor.part` into a newly allocated buffer.
+    pub fn read_part(&self, name: &str, part: &str) -> Result<Vec<u8>, FitqError> {
+        let (off, len) = self.part_extent(name, part)?;
+        let n = usize::try_from(len).map_err(|_| FitqError::Format {
+            path: self.path.display().to_string(),
+            what: format!("{name}.{part}: length {len} overflows usize"),
+        })?;
+        let mut buf = vec![0u8; n];
+        self.read_exact_at(&mut buf, off)?;
+        Ok(buf)
+    }
+
+    /// Read a byte range at absolute file offset `abs_off` into `dst`.
+    pub fn read_exact_at(&self, dst: &mut [u8], abs_off: u64) -> Result<(), FitqError> {
+        self.file
+            .read_exact_at(dst, abs_off)
+            .map_err(|source| FitqError::Io {
+                path: self.path.display().to_string(),
+                source,
+            })
+    }
+
+    /// Verify a tensor's `meta.tensor_sha256` against its part bytes on disk.
+    pub fn verify_tensor(&self, name: &str) -> Result<(), FitqError> {
+        let t = self.tensor(name)?;
+        let Some(want) = &t.sha256 else {
+            return Ok(());
+        };
+        let mut keys: Vec<&String> = t.parts.keys().collect();
+        keys.sort();
+        let mut h = Sha256::new();
+        for pn in keys {
+            let b = self.read_part(name, pn)?;
+            h.update(&b);
+        }
+        let got = hex::encode(h.finalize());
+        if got != *want {
+            return Err(FitqError::Format {
+                path: self.path.display().to_string(),
+                what: format!("tensor_sha256[{name}] mismatch (got {got}, want {want})"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Exact BF16 byte length of tensor `name` (`prod(shape) * 2`), without reading part data.
+    pub fn bf16_byte_len(&self, name: &str) -> Result<u64, FitqError> {
+        let t = self.tensor(name)?;
+        let elems = t
+            .shape
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| FitqError::Format {
+                path: self.path.display().to_string(),
+                what: format!("{name}: shape overflow {:?}", t.shape),
+            })?;
+        elems.checked_mul(2).ok_or_else(|| FitqError::Format {
+            path: self.path.display().to_string(),
+            what: format!("{name}: bf16 byte length overflow"),
+        })
+    }
+
+    /// Decode any tensor (`exact`, `int8row`, `plain8`, or `packed`) to contiguous little-endian
+    /// `bf16` bytes matching `tensor.shape`.
+    ///
+    /// Takes zero-allocation fast paths for `exact` BF16 (direct `pread`) and `int8row` (direct
+    /// `i8 * fp16 -> bf16` without an intermediate `Vec<f32>`).
+    pub fn decode_tensor_bf16(&self, name: &str) -> Result<Vec<u8>, FitqError> {
+        let t = self.tensor(name)?;
+        match t.kind {
+            FitqKind::Exact => {
+                let raw = self.read_part(name, "data")?;
+                match t.dtype.as_deref().unwrap_or("BF16") {
+                    "BF16" => Ok(raw),
+                    "F32" => {
+                        let mut out = Vec::with_capacity(raw.len() / 2);
+                        for c in raw.chunks_exact(4) {
+                            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                            out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+                        }
+                        Ok(out)
+                    }
+                    "F16" => {
+                        let mut out = Vec::with_capacity(raw.len());
+                        for c in raw.chunks_exact(2) {
+                            let v = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                            out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+                        }
+                        Ok(out)
+                    }
+                    other => Err(FitqError::Format {
+                        path: self.path.display().to_string(),
+                        what: format!("{name}: unsupported exact dtype {other}"),
+                    }),
+                }
+            }
+            FitqKind::Int8Row => {
+                if t.shape.len() != 2 {
+                    return Err(FitqError::Format {
+                        path: self.path.display().to_string(),
+                        what: format!("{name}: int8row expects 2D shape, got {:?}", t.shape),
+                    });
+                }
+                let n = t.shape[0] as usize;
+                let k = t.shape[1] as usize;
+                let u = self.read_part(name, "u8")?;
+                let sr = self.read_part(name, "scale")?;
+                if u.len() != n * k || sr.len() != n * 2 {
+                    return Err(FitqError::Format {
+                        path: self.path.display().to_string(),
+                        what: format!(
+                            "{name}: int8row size mismatch (u8={} scale={} for {n}x{k})",
+                            u.len(),
+                            sr.len()
+                        ),
+                    });
+                }
+                let mut out = vec![0u8; n * k * 2];
+                for r in 0..n {
+                    let s = f16_to_f32(u16::from_le_bytes([sr[2 * r], sr[2 * r + 1]]));
+                    let urow = &u[r * k..(r + 1) * k];
+                    let orow = &mut out[r * k * 2..(r + 1) * k * 2];
+                    for c in 0..k {
+                        let b = f32_to_bf16((f32::from(urow[c]) - 128.0) * s).to_le_bytes();
+                        orow[2 * c] = b[0];
+                        orow[2 * c + 1] = b[1];
+                    }
+                }
+                Ok(out)
+            }
+            FitqKind::Plain8 | FitqKind::Packed | FitqKind::PackedRow => {
+                let (w, _, _) = self.decode_matrix_f32(name)?;
+                Ok(f32_slice_to_bf16_bytes(&w))
+            }
+            FitqKind::Signs => Err(FitqError::Format {
+                path: self.path.display().to_string(),
+                what: format!("{name}: signs tensor cannot be decoded to bf16"),
+            }),
+        }
+    }
+
+    /// Read a `signs` record as `f32` `±1.0` vector of length `n`.
+    pub fn read_signs_f32(&self, name: &str) -> Result<Vec<f32>, FitqError> {
+        let t = self.tensor(name)?;
+        if t.kind != FitqKind::Signs || t.shape.len() != 1 {
+            return Err(FitqError::Format {
+                path: self.path.display().to_string(),
+                what: format!("{name}: not a 1D signs record"),
+            });
+        }
+        let bits = self.read_part(name, "bits")?;
+        Ok(unpack_signs_f32(&bits, t.shape[0] as usize))
+    }
+
+    /// Gather rank `rank`'s TP=2 half record for routed expert `(layer, expert)` directly into
+    /// `dst` (`record_layout_tqdmix(hidden, inter / 2)` layout, tag 5).
+    ///
+    /// Pure byte gather — zero trellis decoding or re-encoding — byte-identical to
+    /// `tools/pack/fitq_import.py::gather`.
+    pub fn gather_tqdmix_half_into(
+        &self,
+        layer: u32,
+        expert: u32,
+        rank: u32,
+        hidden: u32,
+        inter: u32,
+        dst: &mut [u8],
+    ) -> Result<(), FitqError> {
+        self.gather_tqdmix_shard_into(layer, expert, rank, 2, hidden, inter, dst)
+    }
+
+    /// Gather rank `rank`'s shard (`tp ∈ {1, 2}`) for routed expert `(layer, expert)` into `dst`
+    /// (`record_layout_tqdmix(hidden, inter / tp)` layout, tag 5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_tqdmix_shard_into(
+        &self,
+        layer: u32,
+        expert: u32,
+        rank: u32,
+        tp: u32,
+        hidden: u32,
+        inter: u32,
+        dst: &mut [u8],
+    ) -> Result<(), FitqError> {
+        let ih = inter / tp;
+        let (sub, _payload, stride) = record_layout_tqdmix(u64::from(hidden), u64::from(ih));
+        if dst.len() < stride as usize {
+            return Err(FitqError::Format {
+                path: self.path.display().to_string(),
+                what: format!("tqdmix dst {} B < stride {stride} B", dst.len()),
+            });
+        }
+        dst[..stride as usize].fill(0);
+        self.gather_tqdmix_with_layout_tp(layer, expert, rank, tp, hidden, inter, &sub, false, dst)
+    }
+
+    /// Compact 256-byte-aligned sub-record layout for a single TP=2 routed expert with codes
+    /// `(gu_code, dn_code)` (used by `tqd46` compact VRAM packing; sets bit 31 in `meta[2]`).
+    #[must_use]
+    pub fn compact_tqdmix_layout(
+        gu_code: FitqCode,
+        dn_code: FitqCode,
+        hidden: u64,
+        ih: u64,
+    ) -> ([(u64, u64); 6], u64) {
+        let sg = gu_code.spec();
+        let sd = dn_code.spec();
+        let gu_w = (2 * ih / 16) * (hidden / 16) * (sg.w as u64 * 4);
+        let gu_s = 2 * ih * 2;
+        let meta_off = gu_w + gu_s;
+        let meta_len = 32u64;
+        let dn_w_off = (meta_off + meta_len).next_multiple_of(256);
+        let dn_w = (hidden / 16) * (ih / 16) * (sd.w as u64 * 4);
+        let dn_s_off = dn_w_off + dn_w;
+        let dn_s = hidden * 2;
+        let signs_off = dn_s_off + dn_s;
+        let signs_len = (2 * ih + hidden + ih) / 8;
+        let total = (signs_off + signs_len).next_multiple_of(256);
+        let sub = [
+            (0, gu_w),
+            (gu_w, gu_s),
+            (meta_off, meta_len),
+            (dn_w_off, dn_w),
+            (dn_s_off, dn_s),
+            (signs_off, signs_len),
+        ];
+        (sub, total)
+    }
+
+    /// Build a compact VRAM packing plan `(vram_offset, sub, rec_bytes)` for every routed expert
+    /// `(layer, expert)` and return `(entries, total_bytes)` (TP=2 half records).
+    #[allow(clippy::type_complexity)]
+    pub fn compact_tqdmix_plan(
+        &self,
+        layers: u32,
+        experts: u32,
+        hidden: u32,
+        inter: u32,
+    ) -> Result<(Vec<(u64, [(u64, u64); 6], u64)>, u64), FitqError> {
+        self.compact_tqdmix_plan_tp(layers, experts, hidden, inter, 2)
+    }
+
+    /// Build a compact VRAM packing plan for `tp ∈ {1, 2}` (`ih = inter / tp`).
+    #[allow(clippy::type_complexity)]
+    pub fn compact_tqdmix_plan_tp(
+        &self,
+        layers: u32,
+        experts: u32,
+        hidden: u32,
+        inter: u32,
+        tp: u32,
+    ) -> Result<(Vec<(u64, [(u64, u64); 6], u64)>, u64), FitqError> {
+        let ih = u64::from(inter / tp);
+        let h = u64::from(hidden);
+        let mut entries = Vec::with_capacity((layers * experts) as usize);
+        let mut cursor = 0u64;
+        for l in 0..layers {
+            for e in 0..experts {
+                let ng = format!("model.language_model.layers.{l}.mlp.experts.{e}.gate_up");
+                let nd = format!("model.language_model.layers.{l}.mlp.experts.{e}.down");
+                let cg = self.tensor(&ng)?.code.ok_or_else(|| FitqError::Format {
+                    path: self.path.display().to_string(),
+                    what: format!("{ng}: missing code"),
+                })?;
+                let cd = self.tensor(&nd)?.code.ok_or_else(|| FitqError::Format {
+                    path: self.path.display().to_string(),
+                    what: format!("{nd}: missing code"),
+                })?;
+                let (sub, len) = Self::compact_tqdmix_layout(cg, cd, h, ih);
+                entries.push((cursor, sub, len));
+                cursor += len;
+            }
+        }
+        Ok((entries, cursor))
+    }
+
+    /// Gather rank `rank`'s TP=2 half record into `dst` using a compact per-expert `sub` layout
+    /// (sets bit 31 in `meta[2]` so `tqd46` derives `dn_soff` from `meta[7]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_tqdmix_compact_into(
+        &self,
+        layer: u32,
+        expert: u32,
+        rank: u32,
+        hidden: u32,
+        inter: u32,
+        sub: &[(u64, u64); 6],
+        dst: &mut [u8],
+    ) -> Result<(), FitqError> {
+        self.gather_tqdmix_compact_into_tp(layer, expert, rank, 2, hidden, inter, sub, dst)
+    }
+
+    /// Gather rank `rank`'s shard (`tp ∈ {1, 2}`) into `dst` using a compact per-expert `sub` layout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_tqdmix_compact_into_tp(
+        &self,
+        layer: u32,
+        expert: u32,
+        rank: u32,
+        tp: u32,
+        hidden: u32,
+        inter: u32,
+        sub: &[(u64, u64); 6],
+        dst: &mut [u8],
+    ) -> Result<(), FitqError> {
+        dst.fill(0);
+        self.gather_tqdmix_with_layout_tp(layer, expert, rank, tp, hidden, inter, sub, true, dst)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_tqdmix_with_layout_tp(
+        &self,
+        layer: u32,
+        expert: u32,
+        rank: u32,
+        tp: u32,
+        hidden: u32,
+        inter: u32,
+        sub: &[(u64, u64); 6],
+        compact: bool,
+        dst: &mut [u8],
+    ) -> Result<(), FitqError> {
+        let ih = inter / tp;
+
+        let ng = format!("model.language_model.layers.{layer}.mlp.experts.{expert}.gate_up");
+        let nd = format!("model.language_model.layers.{layer}.mlp.experts.{expert}.down");
+        let g = self.tensor(&ng)?;
+        let d = self.tensor(&nd)?;
+        let cg = g.code.ok_or_else(|| FitqError::Format {
+            path: self.path.display().to_string(),
+            what: format!("{ng}: missing code"),
+        })?;
+        let cd = d.code.ok_or_else(|| FitqError::Format {
+            path: self.path.display().to_string(),
+            what: format!("{nd}: missing code"),
+        })?;
+        // Encode rot_code uniformly by absolute block size relative to `inter`:
+        // 0 = inter/2 (256), 1 = inter/4 (128), 2 = inter (512).
+        let rot_code: u32 = if d.rot_in * 2 == inter {
+            0
+        } else if d.rot_in * 4 == inter {
+            1
+        } else if d.rot_in == inter {
+            2
+        } else {
+            return Err(FitqError::Format {
+                path: self.path.display().to_string(),
+                what: format!(
+                    "{nd}: down rot_in {} unsupported for inter={inter} (supported: {}, {}, {inter})",
+                    d.rot_in,
+                    inter / 4,
+                    inter / 2
+                ),
+            });
+        };
+        let sg = cg.spec();
+        let sd = cd.spec();
+        let h_tiles = (hidden / 16) as usize;
+        let ih_tiles = (ih / 16) as usize;
+        let i_tiles = (inter / 16) as usize;
+        let r = rank as usize;
+
+        // 0: gate_up.streams
+        let (g_st_off, g_st_len) = self.part_extent(&ng, "streams")?;
+        let gu_row_bytes = h_tiles * sg.w * 4;
+        let half_gu_bytes = ih_tiles * gu_row_bytes;
+        let s0 = sub[0].0 as usize;
+        if tp == 1 {
+            self.read_exact_at(&mut dst[s0..s0 + g_st_len as usize], g_st_off)?;
+        } else {
+            self.read_exact_at(
+                &mut dst[s0..s0 + half_gu_bytes],
+                g_st_off + (ih_tiles * r * gu_row_bytes) as u64,
+            )?;
+            self.read_exact_at(
+                &mut dst[s0 + half_gu_bytes..s0 + 2 * half_gu_bytes],
+                g_st_off + ((i_tiles + ih_tiles * r) * gu_row_bytes) as u64,
+            )?;
+        }
+
+        // 1: gate_up.s_row
+        let (g_sr_off, g_sr_len) = self.part_extent(&ng, "s_row")?;
+        let ih_s_bytes = (ih as usize) * 2;
+        let s1 = sub[1].0 as usize;
+        if tp == 1 {
+            self.read_exact_at(&mut dst[s1..s1 + g_sr_len as usize], g_sr_off)?;
+        } else {
+            self.read_exact_at(
+                &mut dst[s1..s1 + ih_s_bytes],
+                g_sr_off + (ih as usize * r * 2) as u64,
+            )?;
+            self.read_exact_at(
+                &mut dst[s1 + ih_s_bytes..s1 + 2 * ih_s_bytes],
+                g_sr_off + ((inter as usize + ih as usize * r) * 2) as u64,
+            )?;
+        }
+
+        // 2: meta — <8I: layer, expert, rank, codes, gu_unit_bits, dn_unit_bits, Wg, Wd
+        // bits 16..23 of `codes` carry `rot_code` (0 = 256, 1 = 128, 2 = 512).
+        let gu_unit = g.unit.unwrap_or(0.0).to_bits();
+        let dn_unit = d.unit.unwrap_or(0.0).to_bits();
+        let codes = sg.idx | (sd.idx << 8) | (rot_code << 16) | (TQDMIX_CODES_TAG << 24);
+        let meta_words: [u32; 8] = [
+            layer,
+            expert,
+            if compact { rank | 0x8000_0000 } else { rank },
+            codes,
+            gu_unit,
+            dn_unit,
+            sg.w as u32,
+            sd.w as u32,
+        ];
+        let s2 = sub[2].0 as usize;
+        for (i, w) in meta_words.iter().enumerate() {
+            dst[s2 + 4 * i..s2 + 4 * (i + 1)].copy_from_slice(&w.to_le_bytes());
+        }
+
+        // 3: down.streams
+        let (d_st_off, d_st_len) = self.part_extent(&nd, "streams")?;
+        let s3 = sub[3].0 as usize;
+        if tp == 1 {
+            self.read_exact_at(&mut dst[s3..s3 + d_st_len as usize], d_st_off)?;
+        } else {
+            thread_local! {
+                static DN_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let dn_full_row = i_tiles * sd.w * 4;
+            let dn_half_row = ih_tiles * sd.w * 4;
+            let dn_col_off = ih_tiles * r * sd.w * 4;
+            DN_SCRATCH.with(|cell| -> Result<(), FitqError> {
+                let mut dn_all = cell.borrow_mut();
+                let need = d_st_len as usize;
+                if dn_all.len() < need {
+                    dn_all.resize(need, 0);
+                }
+                self.read_exact_at(&mut dn_all[..need], d_st_off)?;
+                for tr in 0..h_tiles {
+                    let src_a = tr * dn_full_row + dn_col_off;
+                    let dst_a = s3 + tr * dn_half_row;
+                    dst[dst_a..dst_a + dn_half_row]
+                        .copy_from_slice(&dn_all[src_a..src_a + dn_half_row]);
+                }
+                Ok(())
+            })?;
+        }
+
+        // 4: down.s_row — whole [hidden] fp16
+        let (d_sr_off, d_sr_len) = self.part_extent(&nd, "s_row")?;
+        let s4 = sub[4].0 as usize;
+        self.read_exact_at(&mut dst[s4..s4 + d_sr_len as usize], d_sr_off)?;
+
+        // 5: signs — gate_up.out_signs + down.out_signs + down.sign_in.bits
+        let mut s5 = sub[5].0 as usize;
+        let (go_off, go_len) = self.part_extent(&ng, "out_signs")?;
+        self.read_exact_at(&mut dst[s5..s5 + go_len as usize], go_off)?;
+        s5 += go_len as usize;
+        let (do_off, do_len) = self.part_extent(&nd, "out_signs")?;
+        self.read_exact_at(&mut dst[s5..s5 + do_len as usize], do_off)?;
+        s5 += do_len as usize;
+        let dn_si = d.sign_in.as_deref().ok_or_else(|| FitqError::Format {
+            path: self.path.display().to_string(),
+            what: format!("{nd}: missing sign_in"),
+        })?;
+        let (ds_off, ds_len) = self.part_extent(dn_si, "bits")?;
+        self.read_exact_at(&mut dst[s5..s5 + ds_len as usize], ds_off)?;
+
+        Ok(())
+    }
+
+    /// Return the routed expert `down` projection's `rot_in` block size if this container holds
+    /// Qwen 4 MoE routed experts (checking layer 0 expert 0).
+    #[must_use]
+    pub fn routed_down_rot_in(&self) -> Option<u32> {
+        self.tensors
+            .get("model.language_model.layers.0.mlp.experts.0.down")
+            .map(|t| t.rot_in)
+    }
+
+    /// Return `true` if every routed expert tensor (`*.mlp.experts.*.{gate_up,down}`) in this
+    /// container uses only `{t4, t6}` codes (enabling the specialized `tqd46` / `tqd46_back` kernels).
+    #[must_use]
+    pub fn routed_codes_subset_t46(&self) -> bool {
+        let mut count = 0usize;
+        for (name, t) in &self.tensors {
+            if t.kind == FitqKind::Packed
+                && name.contains(".mlp.experts.")
+                && (name.ends_with(".gate_up") || name.ends_with(".down"))
+            {
+                count += 1;
+                if !matches!(t.code, Some(FitqCode::T4 | FitqCode::T6)) {
+                    return false;
+                }
+            }
+        }
+        count > 0
+    }
+
+    /// Gather `[layers][hidden/32]` u32 `experts.tqs` gate_up input sign bits directly from `.fitq`.
+    pub fn gather_tqs(&self, layers: u32, hidden: u32) -> Result<Vec<u8>, FitqError> {
+        let per_layer = (hidden / 8) as usize;
+        let mut out = vec![0u8; layers as usize * per_layer];
+        for l in 0..layers {
+            let gu_name = format!("model.language_model.layers.{l}.mlp.experts.0.gate_up");
+            let nm = self
+                .tensors
+                .get(&gu_name)
+                .and_then(|t| t.sign_in.as_deref())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("L{l}.in.mlp.experts.gate_up"));
+            let b = self.read_part(&nm, "bits")?;
+            if b.len() != per_layer {
+                return Err(FitqError::Format {
+                    path: self.path.display().to_string(),
+                    what: format!("{nm}.bits: {} B != {per_layer}", b.len()),
+                });
+            }
+            out[l as usize * per_layer..(l as usize + 1) * per_layer].copy_from_slice(&b);
+        }
+        Ok(out)
+    }
+
+    /// Decode any 2D tensor (`exact` BF16/F32/F16, `int8row`, `plain8`, or `packed`) into
+    /// row-major `f32` `[N, K]` in the original (unrotated) basis (`FORMAT.md §7.4`).
+    pub fn decode_matrix_f32(&self, name: &str) -> Result<(Vec<f32>, usize, usize), FitqError> {
+        let t = self.tensor(name)?;
+        if t.shape.len() != 2 {
+            return Err(FitqError::Format {
+                path: self.path.display().to_string(),
+                what: format!("{name}: expected 2D shape, got {:?}", t.shape),
+            });
+        }
+        let n = t.shape[0] as usize;
+        let k = t.shape[1] as usize;
+        match t.kind {
+            FitqKind::Exact => {
+                let raw = self.read_part(name, "data")?;
+                let out = exact_bytes_to_f32(&raw, t.dtype.as_deref().unwrap_or("BF16")).map_err(
+                    |what| FitqError::Format {
+                        path: self.path.display().to_string(),
+                        what: format!("{name}: {what}"),
+                    },
+                )?;
+                Ok((out, n, k))
+            }
+            FitqKind::Int8Row => {
+                let u = self.read_part(name, "u8")?;
+                let sb = self.read_part(name, "scale")?;
+                let mut out = vec![0f32; n * k];
+                for r in 0..n {
+                    let s = f16_to_f32(u16::from_le_bytes([sb[2 * r], sb[2 * r + 1]]));
+                    let u_row = &u[r * k..(r + 1) * k];
+                    let o_row = &mut out[r * k..(r + 1) * k];
+                    for c in 0..k {
+                        o_row[c] = (f32::from(u_row[c]) - 128.0) * s;
+                    }
+                }
+                Ok((out, n, k))
+            }
+            FitqKind::Plain8 => {
+                let u = self.read_part(name, "u8")?;
+                let sb = self.read_part(name, "s_row")?;
+                let mut w = vec![0f32; n * k];
+                for r in 0..n {
+                    let s = f16_to_f32(u16::from_le_bytes([sb[2 * r], sb[2 * r + 1]]));
+                    let u_row = &u[r * k..(r + 1) * k];
+                    let w_row = &mut w[r * k..(r + 1) * k];
+                    for c in 0..k {
+                        w_row[c] = (f32::from(u_row[c]) - 128.0) * s;
+                    }
+                }
+                self.unrotate_matrix_f32(name, t, &mut w, n, k)?;
+                Ok((w, n, k))
+            }
+            FitqKind::Packed => {
+                let code = t.code.ok_or_else(|| FitqError::Format {
+                    path: self.path.display().to_string(),
+                    what: format!("{name}: missing code"),
+                })?;
+                let unit = t.unit.ok_or_else(|| FitqError::Format {
+                    path: self.path.display().to_string(),
+                    what: format!("{name}: missing unit"),
+                })?;
+                let streams = self.read_part(name, "streams")?;
+                let sb = self.read_part(name, "s_row")?;
+                let mut w = decode_packed_rotated_f32(code, unit, &streams, &sb, n, k);
+                self.unrotate_matrix_f32(name, t, &mut w, n, k)?;
+                Ok((w, n, k))
+            }
+            FitqKind::PackedRow => {
+                let code = t.code.ok_or_else(|| FitqError::Format {
+                    path: self.path.display().to_string(),
+                    what: format!("{name}: missing code"),
+                })?;
+                let unit = t.unit.ok_or_else(|| FitqError::Format {
+                    path: self.path.display().to_string(),
+                    what: format!("{name}: missing unit"),
+                })?;
+                if k == 0 || k % 32 != 0 {
+                    return Err(FitqError::Format {
+                        path: self.path.display().to_string(),
+                        what: format!(
+                            "{name}: packedrow row_dim {k} must be a positive multiple of 32"
+                        ),
+                    });
+                }
+                let rb = packedrow_row_bytes(code, k);
+                let streams = self.read_part(name, "streams")?;
+                let sb = self.read_part(name, "scale")?;
+                if streams.len() != n * rb || sb.len() != n * 2 {
+                    return Err(FitqError::Format {
+                        path: self.path.display().to_string(),
+                        what: format!(
+                            "{name}: packedrow size mismatch (streams={} scale={} for {n}x{k} rb={rb})",
+                            streams.len(),
+                            sb.len()
+                        ),
+                    });
+                }
+                let mut out = vec![0f32; n * k];
+                for r in 0..n {
+                    let s16 = u16::from_le_bytes([sb[2 * r], sb[2 * r + 1]]);
+                    decode_packedrow_f32(
+                        code,
+                        unit,
+                        &streams[r * rb..(r + 1) * rb],
+                        s16,
+                        &mut out[r * k..(r + 1) * k],
+                    );
+                }
+                Ok((out, n, k))
+            }
+            _ => Err(FitqError::Format {
+                path: self.path.display().to_string(),
+                what: format!("{name}: unsupported matrix kind {:?}", t.kind),
+            }),
+        }
+    }
+
+    fn unrotate_matrix_f32(
+        &self,
+        name: &str,
+        t: &FitqTensor,
+        w: &mut [f32],
+        n: usize,
+        k: usize,
+    ) -> Result<(), FitqError> {
+        // W = diag(s_out) * H_{rot_out} * W_tilde * H_{rot_in} * diag(s_in)
+        if t.rot_out > 1 {
+            let out_bits = self.read_part(name, "out_signs")?;
+            let out_sg = unpack_signs_f32(&out_bits, n);
+            fwht_cols_f32(w, n, k, t.rot_out as usize);
+            for r in 0..n {
+                let s = out_sg[r];
+                for c in 0..k {
+                    w[r * k + c] *= s;
+                }
+            }
+        }
+        if t.rot_in > 1 {
+            let si_name = t.sign_in.as_deref().ok_or_else(|| FitqError::Format {
+                path: self.path.display().to_string(),
+                what: format!("{name}: rot_in={} without sign_in", t.rot_in),
+            })?;
+            let in_sg = self.read_signs_f32(si_name)?;
+            fwht_rows_f32(w, n, k, t.rot_in as usize);
+            for r in 0..n {
+                let row = &mut w[r * k..(r + 1) * k];
+                for c in 0..k {
+                    row[c] *= in_sg[c];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read a 2D weight tensor aligned to Saber's rotated int8 trunk contract
+    /// `(rot_in = hk, rot_out = 1, sign_in = target_sg)`.
+    ///
+    /// Returns `(q_i8_rowmajor [N*K], s_row_f32 [N], signs_f32 [K], zero_requant: bool)`.
+    /// When the container tensor is `plain8` with `rot_out == 1`, `rot_in == hk`, and matching
+    /// input signs, **zero decoding and zero re-quantization** occurs (`q = u ^ 0x80`).
+    #[allow(clippy::type_complexity)]
+    pub fn read_trunk_i8_aligned(
+        &self,
+        name: &str,
+        target_sg: Option<&[f32]>,
+        hk: u32,
+    ) -> Result<(Vec<u8>, Vec<f32>, Vec<f32>, bool), FitqError> {
+        let t = self.tensor(name)?;
+        if t.shape.len() != 2 {
+            return Err(FitqError::Format {
+                path: self.path.display().to_string(),
+                what: format!("{name}: expected 2D shape"),
+            });
+        }
+        let n = t.shape[0] as usize;
+        let k = t.shape[1] as usize;
+
+        // Fast zero-requant path for profile-aligned plain8 tensors (`FORMAT.md §9.2`).
+        if t.kind == FitqKind::Plain8 && t.rot_out == 1 && t.rot_in == hk {
+            let sg = match &t.sign_in {
+                Some(si) => self.read_signs_f32(si)?,
+                None => vec![1.0f32; k],
+            };
+            if target_sg.is_none_or(|tsg| tsg == sg.as_slice()) {
+                let mut u = self.read_part(name, "u8")?;
+                for b in &mut u {
+                    *b ^= 0x80;
+                }
+                let sb = self.read_part(name, "s_row")?;
+                let s: Vec<f32> = sb
+                    .chunks_exact(2)
+                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect();
+                return Ok((u, s, sg, true));
+            }
+        }
+
+        // Universal fallback: reconstruct original basis, align to `(sg, hk, rot_out=1)`,
+        // and row-quantize to int8 (`s = f16(amax / 127)`).
+        let (mut w, _, _) = self.decode_matrix_f32(name)?;
+        let sg = match target_sg {
+            Some(tsg) => tsg.to_vec(),
+            None => match &t.sign_in {
+                Some(si) => self.read_signs_f32(si)?,
+                None => vec![1.0f32; k],
+            },
+        };
+        // Rotate input: W_rot = H_{hk}(W * diag(sg))
+        for r in 0..n {
+            let row = &mut w[r * k..(r + 1) * k];
+            for c in 0..k {
+                row[c] *= sg[c];
+            }
+        }
+        if hk > 1 {
+            fwht_rows_f32(&mut w, n, k, hk as usize);
+        }
+        let mut qi = vec![0u8; n * k];
+        let mut s_out = vec![0f32; n];
+        for r in 0..n {
+            let row = &w[r * k..(r + 1) * k];
+            let mut amax = 0f32;
+            for &v in row {
+                amax = amax.max(v.abs());
+            }
+            let s = f16_to_f32(f32_to_f16(amax / 127.0));
+            s_out[r] = s;
+            let qrow = &mut qi[r * k..(r + 1) * k];
+            if s > 0.0 {
+                let inv = 1.0 / s;
+                for c in 0..k {
+                    let q = (row[c] * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+                    qrow[c] = q as u8;
+                }
+            }
+        }
+        Ok((qi, s_out, sg, false))
+    }
+
+    /// Build rank `rank`'s MACaQ int4 tag-3 shared-expert half record directly in memory from
+    /// `.fitq`'s `shared_expert.{gate,up,down}_proj.weight` (using `tsh = 1.0`, `t_dn = 1.0`,
+    /// Hadamard-32, Layout-17 int4 packing) — eliminating `experts.shq.xtier` and `experts.tsh`.
+    #[allow(clippy::type_complexity)]
+    pub fn build_macaq_shq_half(
+        &self,
+        layer: u32,
+        rank: u32,
+        hidden: u32,
+        inter: u32,
+        experts: u32,
+    ) -> Result<(Vec<u8>, [(u64, u64); 6]), FitqError> {
+        self.build_macaq_shq_shard(layer, rank, 2, hidden, inter, experts)
+    }
+
+    /// Build rank `rank`'s MACaQ int4 tag-3 shared-expert shard (`tp ∈ {1, 2}`, `ih = inter / tp`)
+    /// directly in memory from `.fitq`'s `shared_expert.{gate,up,down}_proj.weight`.
+    #[allow(clippy::type_complexity)]
+    pub fn build_macaq_shq_shard(
+        &self,
+        layer: u32,
+        rank: u32,
+        tp: u32,
+        hidden: u32,
+        inter: u32,
+        experts: u32,
+    ) -> Result<(Vec<u8>, [(u64, u64); 6]), FitqError> {
+        let ih = (inter / tp) as usize;
+        let h = hidden as usize;
+        let r = rank as usize;
+        let (sub, _payload, stride) = record_layout_macaq(u64::from(hidden), u64::from(inter / tp));
+
+        let pre = format!("model.language_model.layers.{layer}.mlp.shared_expert");
+        let (gate, gn, gk) = self.decode_matrix_f32(&format!("{pre}.gate_proj.weight"))?;
+        let (up, un, uk) = self.decode_matrix_f32(&format!("{pre}.up_proj.weight"))?;
+        let (down, dn, dk) = self.decode_matrix_f32(&format!("{pre}.down_proj.weight"))?;
+        if gn != inter as usize
+            || un != inter as usize
+            || gk != h
+            || uk != h
+            || dn != h
+            || dk != inter as usize
+        {
+            return Err(FitqError::Format {
+                path: self.path.display().to_string(),
+                what: format!(
+                    "L{layer} shared_expert shapes mismatch ({gn}x{gk}, {un}x{uk}, {dn}x{dk})"
+                ),
+            });
+        }
+
+        // gate_up half: rows gate[r*ih .. +ih] ++ up[r*ih .. +ih] -> [2*ih, h]
+        let mut gu = Vec::with_capacity(2 * ih * h);
+        gu.extend_from_slice(&gate[r * ih * h..(r + 1) * ih * h]);
+        gu.extend_from_slice(&up[r * ih * h..(r + 1) * ih * h]);
+        let (gu_packed, gu_scales) = macaq_quantize_had32_l17(&mut gu, 2 * ih, h);
+
+        // down: whole-row Hadamard-32 scales across all `inter` columns (both ranks share down.s),
+        // then slice columns [r*ih .. +ih] for this rank's Layout-17 codes!
+        let mut dn_w = down;
+        fwht_rows_f32(&mut dn_w, h, inter as usize, 32);
+        let mut dn_scales = vec![0f32; h];
+        let mut dn_q_half = vec![0i8; h * ih];
+        for row in 0..h {
+            let full_row = &dn_w[row * inter as usize..(row + 1) * inter as usize];
+            let mut amax = 0f32;
+            for &v in full_row {
+                amax = amax.max(v.abs());
+            }
+            let s = amax / 7.0;
+            dn_scales[row] = s;
+            if s > 0.0 {
+                let inv = 1.0 / s;
+                let col0 = r * ih;
+                for c in 0..ih {
+                    dn_q_half[row * ih + c] = (full_row[col0 + c] * inv)
+                        .round_ties_even()
+                        .clamp(-8.0, 7.0) as i8;
+                }
+            }
+        }
+        let dn_packed = pack_layout17_i4(&dn_q_half, h, ih);
+
+        let mut rec = vec![0u8; stride as usize];
+        // 0: gate_up.wi4
+        let s0 = sub[0].0 as usize;
+        rec[s0..s0 + gu_packed.len()].copy_from_slice(&gu_packed);
+        // 1: gate_up.wi4s
+        let s1 = sub[1].0 as usize;
+        for (i, &v) in gu_scales.iter().enumerate() {
+            rec[s1 + 4 * i..s1 + 4 * (i + 1)].copy_from_slice(&v.to_le_bytes());
+        }
+        // 2: meta (layer, expert=experts, part=rank, 0x4D33_0404)
+        let s2 = sub[2].0 as usize;
+        let meta = [layer, experts, rank, MACAQ_SHQ_META_MAGIC];
+        for (i, &w) in meta.iter().enumerate() {
+            rec[s2 + 4 * i..s2 + 4 * (i + 1)].copy_from_slice(&w.to_le_bytes());
+        }
+        // 3: down.wi4
+        let s3 = sub[3].0 as usize;
+        rec[s3..s3 + dn_packed.len()].copy_from_slice(&dn_packed);
+        // 4: down.wi4s
+        let s4 = sub[4].0 as usize;
+        for (i, &v) in dn_scales.iter().enumerate() {
+            rec[s4 + 4 * i..s4 + 4 * (i + 1)].copy_from_slice(&v.to_le_bytes());
+        }
+        // 5: down.t = ones(ih)
+        let s5 = sub[5].0 as usize;
+        let one = 1.0f32.to_le_bytes();
+        for i in 0..ih {
+            rec[s5 + 4 * i..s5 + 4 * (i + 1)].copy_from_slice(&one);
+        }
+
+        Ok((rec, sub))
+    }
+}
+
+// ================================================================================================
+// Trellis decode (`FORMAT.md §6.1–6.7`, all 7 codes)
+// ================================================================================================
+
+const SY_K: [u32; 4] = [0x229C_08B7, 0x1721_C301, 0x1CBE_79B1, 0xEF93_FDED];
+const SY_M: u32 = 0x8787_8787;
+const SP_K0: [u32; 4] = [0xA4B0_A0D3, 0x56A3_8BFB, 0x67BC_822D, 0xED74_4423];
+const SP_K1: [u32; 4] = [0xCA26_0199, 0xE0A3_BAE7, 0x3054_1CA5, 0x6764_AA37];
+
+/// Extract an `l`-bit window (oldest bit MSB) ending just before bit `(t + 1) * ks (mod b_bits)`
+/// from a big-endian bit-stream of `u32` words (`FORMAT.md §6.2`).
+#[inline]
+fn extract_window(words: &[u32], b_bits: usize, l: usize, ks: usize, t: usize) -> u32 {
+    let end = (t + 1) * ks;
+    let start = (end + b_bits - l) % b_bits;
+    let mask = if l == 32 { u32::MAX } else { (1u32 << l) - 1 };
+    if start + l <= b_bits {
+        let wi = start >> 5;
+        let bi = start & 31;
+        let hi = u64::from(words[wi]);
+        let lo = if bi + l > 32 {
+            u64::from(words[wi + 1])
+        } else {
+            0
+        };
+        return ((((hi << 32) | lo) >> (64 - bi - l)) as u32) & mask;
+    }
+    if b_bits.is_multiple_of(32) {
+        let wc = b_bits >> 5;
+        let wi = start >> 5;
+        let bi = start & 31;
+        let hi = u64::from(words[wi]);
+        let lo = u64::from(words[(wi + 1) % wc]);
+        return ((((hi << 32) | lo) >> (64 - bi - l)) as u32) & mask;
+    }
+    let mut acc = 0u32;
+    for j in 0..l {
+        let idx = (start + j) % b_bits;
+        let bit = (words[idx >> 5] >> (31 - (idx & 31))) & 1;
+        acc = (acc << 1) | bit;
+    }
+    acc
+}
+
+/// Extract planar fine word `f_t` (4 byte lanes) for step `t` (`FORMAT.md §6.3`).
+#[inline]
+fn extract_fine(wf: &[u32], fine: usize, t: usize) -> u32 {
+    match fine {
+        2 => (wf[t >> 2] >> (2 * (t & 3))) & 0x0303_0303,
+        4 => (wf[t >> 1] >> (4 * (t & 1))) & 0x0F0F_0F0F,
+        3 => {
+            let g = t >> 3;
+            let u0 = wf[3 * g];
+            let u1 = wf[3 * g + 1];
+            let u2 = wf[3 * g + 2];
+            let m7 = 0x0707_0707u32;
+            match t & 7 {
+                0 => u0 & m7,
+                1 => (u0 >> 3) & m7,
+                2 => u1 & m7,
+                3 => (u1 >> 3) & m7,
+                4 => u2 & m7,
+                5 => (u2 >> 3) & m7,
+                6 => ((u0 >> 6) & 0x0303_0303) | ((u1 >> 4) & 0x0404_0404),
+                _ => ((u1 >> 7) & 0x0101_0101) | ((u2 >> 5) & 0x0606_0606),
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Return `(total_words, coarse_words)` (`u32` count; `coarse_words == 0` for monolithic `SyAv`)
+/// for a trellis ring of `nvals` values (`nvals > 0`, `nvals % 32 == 0`, `nvals <= 256`;
+/// `FORMAT.md §5.6, §6.1, §6.3`).
+#[must_use]
+pub const fn ring_words(code: FitqCode, nvals: usize) -> (usize, usize) {
+    let sp = code.spec();
+    let n = nvals / 4;
+    if sp.fam == 0 {
+        ((n * sp.ks).div_ceil(32), 0)
+    } else {
+        let wc = (n * sp.ks).div_ceil(32);
+        let wf = (sp.fine * n) / 8;
+        (wc + wf, wc)
+    }
+}
+
+/// Exact byte length of one `packedrow` row of `row_dim` elements (`row_dim % 32 == 0`;
+/// `FORMAT.md §5.6`).
+#[must_use]
+pub const fn packedrow_row_bytes(code: FitqCode, row_dim: usize) -> usize {
+    let sp = code.spec();
+    let tail = row_dim % 256;
+    let tail_w = if tail != 0 {
+        ring_words(code, tail).0
+    } else {
+        0
+    };
+    ((row_dim / 256) * sp.w + tail_w) * 4
+}
+
+/// Decode one trellis ring of `out.len()` values (`32..=256`, multiple of 32) from `words`
+/// (`ring_words(code, out.len()).0` `u32` words) into `out` (`FORMAT.md §5.6, §6.2–6.3`).
+pub fn decode_ring_n(code: FitqCode, words: &[u32], out: &mut [u8]) {
+    let sp = code.spec();
+    let n = out.len() / 4;
+    let (_, wc) = ring_words(code, out.len());
+    let b_bits = n * sp.ks;
+    if sp.fam == 0 {
+        for t in 0..n {
+            let x = extract_window(words, b_bits, sp.l, sp.ks, t);
+            let r1 = x.wrapping_mul(SY_K[t & 3]);
+            let r = (r1 & SY_M).wrapping_mul(0x11).wrapping_add(r1);
+            let b = r.to_le_bytes();
+            out[4 * t..4 * t + 4].copy_from_slice(&b);
+        }
+    } else {
+        let wf = &words[wc..];
+        let m = 0x0F0F_0F0Fu32;
+        for t in 0..n {
+            let x = extract_window(&words[..wc], b_bits, sp.l, sp.ks, t);
+            let a = x.wrapping_mul(SP_K0[t & 3]);
+            let mut cc = (a & m).wrapping_add((a >> 4) & m);
+            if sp.fam == 2 {
+                cc = cc.wrapping_add(x.wrapping_mul(SP_K1[t & 3]) & m);
+            }
+            let f = extract_fine(wf, sp.fine, t);
+            let r = sp
+                .sc
+                .wrapping_mul(cc)
+                .wrapping_add(sp.delta.wrapping_mul(f));
+            let b = r.to_le_bytes();
+            out[4 * t..4 * t + 4].copy_from_slice(&b);
+        }
+    }
+}
+
+/// Decode one 256-value trellis ring (`spec.w` `u32` words) into 256 `u8` quantized values
+/// (`FORMAT.md §6.2–6.3`).
+pub fn decode_ring_256(code: FitqCode, words: &[u32], out: &mut [u8; 256]) {
+    decode_ring_n(code, words, out);
+}
+
+/// Decode one `packedrow` row (`row_bytes` = `packedrow_row_bytes(code, dst_f32.len())`,
+/// `scale_f16` = fp16 row scale bits) directly into `f32` (`FORMAT.md §5.6, §6.7`).
+pub fn decode_packedrow_f32(
+    code: FitqCode,
+    unit: f32,
+    row_bytes: &[u8],
+    scale_f16: u16,
+    dst_f32: &mut [f32],
+) {
+    let sp = code.spec();
+    let centre = sp.c256 as f32 / 256.0;
+    let scale = f16_to_f32(scale_f16);
+    let mut words = [0u32; 48];
+    let mut q = [0u8; 256];
+    let mut byte_off = 0usize;
+    let mut elem_off = 0usize;
+    let d = dst_f32.len();
+    while elem_off < d {
+        let nvals = (d - elem_off).min(256);
+        let (nw, _) = ring_words(code, nvals);
+        let nb = nw * 4;
+        for (wi, c) in row_bytes[byte_off..byte_off + nb]
+            .chunks_exact(4)
+            .enumerate()
+        {
+            words[wi] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        }
+        decode_ring_n(code, &words[..nw], &mut q[..nvals]);
+        for c in 0..nvals {
+            dst_f32[elem_off + c] = ((f32::from(q[c]) - centre) * unit) * scale;
+        }
+        byte_off += nb;
+        elem_off += nvals;
+    }
+}
+
+/// Decode one `packedrow` row (`row_bytes` = `packedrow_row_bytes(code, dst_bf16.len() / 2)`,
+/// `scale_f16` = fp16 row scale bits) directly into little-endian `bf16` bytes (`FORMAT.md §5.6,
+/// §6.7`, round-to-nearest-even) with zero heap allocation.
+pub fn decode_packedrow_bf16(
+    code: FitqCode,
+    unit: f32,
+    row_bytes: &[u8],
+    scale_f16: u16,
+    dst_bf16: &mut [u8],
+) {
+    let sp = code.spec();
+    let centre = sp.c256 as f32 / 256.0;
+    let scale = f16_to_f32(scale_f16);
+    let d = dst_bf16.len() / 2;
+
+    // Fast path for T4 (`q in 0..=57`, `l = 32`, `ks = 8`): byte-aligned coarse window +
+    // 58-entry bf16 LUT (bit-exact with the general path below).
+    if code == FitqCode::T4 {
+        let mut lut = [0u16; 64];
+        for (qi, slot) in lut.iter_mut().take(58).enumerate() {
+            *slot = f32_to_bf16(((qi as f32 - centre) * unit) * scale);
+        }
+        let mut words = [0u32; 32];
+        let mut byte_off = 0usize;
+        let mut elem_off = 0usize;
+        while elem_off < d {
+            let nvals = (d - elem_off).min(256);
+            let n = nvals / 4;
+            let wc = n / 4; // ks = 8 => n*8/32 = n/4
+            let nw = wc * 2; // fine = 2 => wf = n/4 = wc
+            let nb = nw * 4;
+            for (wi, c) in row_bytes[byte_off..byte_off + nb]
+                .chunks_exact(4)
+                .enumerate()
+            {
+                words[wi] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+            let wf = &words[wc..nw];
+            let dst = &mut dst_bf16[elem_off * 2..(elem_off + nvals) * 2];
+            let m = 0x0F0F_0F0Fu32;
+            for t in 0..n {
+                let wi = t >> 2;
+                let w_curr = words[wi];
+                let sh = (3 - (t & 3)) << 3;
+                let x = if sh == 0 {
+                    w_curr
+                } else {
+                    let w_prev = words[if wi == 0 { wc - 1 } else { wi - 1 }];
+                    (w_prev << (32 - sh)) | (w_curr >> sh)
+                };
+                let a = x.wrapping_mul(SP_K0[t & 3]);
+                let cc = (a & m)
+                    .wrapping_add((a >> 4) & m)
+                    .wrapping_add(x.wrapping_mul(SP_K1[t & 3]) & m);
+                let f = (wf[wi] >> (2 * (t & 3))) & 0x0303_0303;
+                let r = cc.wrapping_add(f << 2);
+                let b0 = lut[(r & 0xFF) as usize].to_le_bytes();
+                let b1 = lut[((r >> 8) & 0xFF) as usize].to_le_bytes();
+                let b2 = lut[((r >> 16) & 0xFF) as usize].to_le_bytes();
+                let b3 = lut[((r >> 24) & 0xFF) as usize].to_le_bytes();
+                let base = t * 8;
+                dst[base] = b0[0];
+                dst[base + 1] = b0[1];
+                dst[base + 2] = b1[0];
+                dst[base + 3] = b1[1];
+                dst[base + 4] = b2[0];
+                dst[base + 5] = b2[1];
+                dst[base + 6] = b3[0];
+                dst[base + 7] = b3[1];
+            }
+            byte_off += nb;
+            elem_off += nvals;
+        }
+        return;
+    }
+
+    let mut words = [0u32; 48];
+    let mut q = [0u8; 256];
+    let mut byte_off = 0usize;
+    let mut elem_off = 0usize;
+    while elem_off < d {
+        let nvals = (d - elem_off).min(256);
+        let (nw, _) = ring_words(code, nvals);
+        let nb = nw * 4;
+        for (wi, c) in row_bytes[byte_off..byte_off + nb]
+            .chunks_exact(4)
+            .enumerate()
+        {
+            words[wi] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        }
+        decode_ring_n(code, &words[..nw], &mut q[..nvals]);
+        let dst = &mut dst_bf16[elem_off * 2..(elem_off + nvals) * 2];
+        for c in 0..nvals {
+            let v = ((f32::from(q[c]) - centre) * unit) * scale;
+            let b = f32_to_bf16(v).to_le_bytes();
+            dst[2 * c] = b[0];
+            dst[2 * c + 1] = b[1];
+        }
+        byte_off += nb;
+        elem_off += nvals;
+    }
+}
+
+/// Decode a `packed` tensor's tile-row-major `streams` + fp16 `s_row` into rotated-domain
+/// `f32` `[N, K]` (`FORMAT.md §5.1, §6.7`).
+pub fn decode_packed_rotated_f32(
+    code: FitqCode,
+    unit: f32,
+    streams: &[u8],
+    s_row_bytes: &[u8],
+    n: usize,
+    k: usize,
+) -> Vec<f32> {
+    let sp = code.spec();
+    let centre = sp.c256 as f32 / 256.0;
+    let s_row: Vec<f32> = s_row_bytes
+        .chunks_exact(2)
+        .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+        .collect();
+    let nt = n / 16;
+    let kt = k / 16;
+    let mut out = vec![0f32; n * k];
+    let mut words = [0u32; 48];
+    let mut q = [0u8; 256];
+    let tile_bytes = sp.w * 4;
+
+    for ti in 0..nt {
+        for tj in 0..kt {
+            let tile_idx = ti * kt + tj;
+            let raw = &streams[tile_idx * tile_bytes..(tile_idx + 1) * tile_bytes];
+            for (wi, chunk) in raw.chunks_exact(4).enumerate() {
+                words[wi] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            decode_ring_256(code, &words[..sp.w], &mut q);
+            for r in 0..16 {
+                let gr = ti * 16 + r;
+                let scale = s_row[gr];
+                let dst = &mut out[gr * k + tj * 16..gr * k + tj * 16 + 16];
+                let src = &q[r * 16..r * 16 + 16];
+                for c in 0..16 {
+                    dst[c] = ((f32::from(src[c]) - centre) * unit) * scale;
+                }
+            }
+        }
+    }
+    out
+}
+
+// ================================================================================================
+// Rotations, signs, float conversions, and Layout-17 MACaQ int4 helpers
+// ================================================================================================
+
+/// Unpack little-endian `u32` sign bit-words into `±1.0f32` (`bit == 1 -> -1.0`, `0 -> +1.0`).
+#[must_use]
+pub fn unpack_signs_f32(bits: &[u8], n: usize) -> Vec<f32> {
+    let mut out = vec![1.0f32; n];
+    for (wi, c) in bits.chunks_exact(4).enumerate() {
+        let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        let base = wi * 32;
+        let lim = (n - base).min(32);
+        for b in 0..lim {
+            if (w >> b) & 1 != 0 {
+                out[base + b] = -1.0;
+            }
+        }
+    }
+    out
+}
+
+/// In-place orthonormal Sylvester FWHT on consecutive blocks of `block` along each row (`K` axis).
+pub fn fwht_rows_f32(data: &mut [f32], n: usize, k: usize, block: usize) {
+    if block <= 1 {
+        return;
+    }
+    let inv_sqrt = (block as f32).sqrt().recip();
+    for r in 0..n {
+        let row = &mut data[r * k..(r + 1) * k];
+        for blk in row.chunks_exact_mut(block) {
+            fwht_1d_f32(blk, inv_sqrt);
+        }
+    }
+}
+
+/// In-place orthonormal Sylvester FWHT on consecutive blocks of `block` along each column (`N` axis).
+pub fn fwht_cols_f32(data: &mut [f32], n: usize, k: usize, block: usize) {
+    if block <= 1 {
+        return;
+    }
+    let inv_sqrt = (block as f32).sqrt().recip();
+    let mut tmp = vec![0f32; block];
+    for b0 in (0..n).step_by(block) {
+        for c in 0..k {
+            for i in 0..block {
+                tmp[i] = data[(b0 + i) * k + c];
+            }
+            fwht_1d_f32(&mut tmp, inv_sqrt);
+            for i in 0..block {
+                data[(b0 + i) * k + c] = tmp[i];
+            }
+        }
+    }
+}
+
+#[inline]
+fn fwht_1d_f32(blk: &mut [f32], inv_sqrt: f32) {
+    let b = blk.len();
+    let mut h = 1usize;
+    while h < b {
+        let step = h * 2;
+        for i in (0..b).step_by(step) {
+            for j in 0..h {
+                let u = blk[i + j];
+                let v = blk[i + j + h];
+                blk[i + j] = u + v;
+                blk[i + j + h] = u - v;
+            }
+        }
+        h = step;
+    }
+    for x in blk.iter_mut() {
+        *x *= inv_sqrt;
+    }
+}
+
+/// Quantize `[n, k]` f32 weights with Hadamard-32 along K and per-row symmetric int4 `[-8, 7]`,
+/// packed into MACaQ Layout-17 bytes (`[n * k / 2]`).
+pub fn macaq_quantize_had32_l17(w: &mut [f32], n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+    fwht_rows_f32(w, n, k, 32);
+    let mut scales = vec![0f32; n];
+    let mut q = vec![0i8; n * k];
+    for r in 0..n {
+        let row = &w[r * k..(r + 1) * k];
+        let mut amax = 0f32;
+        for &v in row {
+            amax = amax.max(v.abs());
+        }
+        let s = amax / 7.0;
+        scales[r] = s;
+        if s > 0.0 {
+            let inv = 1.0 / s;
+            let qr = &mut q[r * k..(r + 1) * k];
+            for c in 0..k {
+                qr[c] = (row[c] * inv).round_ties_even().clamp(-8.0, 7.0) as i8;
+            }
+        }
+    }
+    let packed = pack_layout17_i4(&q, n, k);
+    (packed, scales)
+}
+
+/// Quantize `[n, k]` f32 weights with Hadamard-32 along K and per-row symmetric int8 `[-127, 127]`,
+/// packed into MACaQ Layout-18 bytes (`[n * k]`).
+pub fn macaq_quantize_had32_l18(w: &mut [f32], n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+    fwht_rows_f32(w, n, k, 32);
+    let mut scales = vec![0f32; n];
+    let mut q = vec![0i8; n * k];
+    for r in 0..n {
+        let row = &w[r * k..(r + 1) * k];
+        let mut amax = 0f32;
+        for &v in row {
+            amax = amax.max(v.abs());
+        }
+        let s = amax / 127.0;
+        scales[r] = s;
+        if s > 0.0 {
+            let inv = 1.0 / s;
+            let qr = &mut q[r * k..(r + 1) * k];
+            for c in 0..k {
+                qr[c] = (row[c] * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+            }
+        }
+    }
+    let packed = pack_layout18_i8(&q, n, k);
+    (packed, scales)
+}
+
+/// Pack signed int8 codes (`[-127, 127]`) `[n, k]` into MACaQ Layout-18 (`i8_row_frag`),
+/// matching `tools/capture/macaq21/iu8_ref.py::pack_w8`: `[n/16, k/16, 2, 16, 8]`.
+#[must_use]
+pub fn pack_layout18_i8(q: &[i8], n: usize, k: usize) -> Vec<u8> {
+    let mut out = vec![0u8; n * k];
+    let kt = k / 16;
+    for r in 0..n {
+        let rt = r / 16;
+        let rm = r % 16;
+        let row = &q[r * k..(r + 1) * k];
+        for ct in 0..kt {
+            let frag = (rt * kt + ct) * 256;
+            let src0 = ct * 16;
+            let dst0 = frag + rm * 8;
+            let dst1 = frag + 128 + rm * 8;
+            for j in 0..8 {
+                out[dst0 + j] = row[src0 + j] as u8;
+                out[dst1 + j] = row[src0 + 8 + j] as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Pack signed int4 codes (`[-8, 7]` in `i8`) `[n, k]` into MACaQ Layout-17 (`i4_row_frag`),
+/// matching `tools/capture/macfn3/m3check.py::l17_index`.
+#[must_use]
+pub fn pack_layout17_i4(q: &[i8], n: usize, k: usize) -> Vec<u8> {
+    let mut out = vec![0u8; n * k / 2];
+    let kt = k / 16;
+    for r in 0..n {
+        let rt = r / 16;
+        let rm = r % 16;
+        for c in 0..k {
+            let ct = c / 16;
+            let cm = c % 16;
+            let lane = rm + 16 * (cm / 8);
+            let byte = (rt * kt + ct) * 128 + lane * 4 + ((c % 8) % 4);
+            let shift = 4 * ((c % 8) / 4);
+            let nib = (q[r * k + c] as u8) & 0x0F;
+            out[byte] |= nib << shift;
+        }
+    }
+    out
+}
+
+/// Convert `exact` raw bytes (`BF16`, `F32`, or `F16`) to `f32`.
+fn exact_bytes_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
+    match dtype {
+        "BF16" => Ok(raw
+            .chunks_exact(2)
+            .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+            .collect()),
+        "F32" => Ok(raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()),
+        "F16" => Ok(raw
+            .chunks_exact(2)
+            .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect()),
+        other => Err(format!("unsupported exact float dtype {other}")),
+    }
+}
+
+/// IEEE-754 binary16 -> binary32 (exact).
+#[must_use]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e = 127 - 14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        f32::from_bits(sign | (e << 23) | (m << 13))
+    } else if exp == 31 {
+        f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+/// IEEE-754 binary32 -> binary16 (round to nearest even, saturating finite overflows).
+#[must_use]
+pub fn f32_to_f16(v: f32) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xFF) as i32;
+    let mant = b & 0x007F_FFFF;
+    if exp == 0xFF {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 112;
+    if e >= 31 {
+        return sign | 0x7BFF; // max finite fp16
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let round = m + half - 1 + ((m >> shift) & 1);
+        return sign | ((round >> shift) as u16);
+    }
+    let round = mant + 0x0FFF + ((mant >> 13) & 1);
+    if (round & 0x0080_0000) != 0 {
+        if e + 1 >= 31 {
+            return sign | 0x7BFF;
+        }
+        return sign | (((e + 1) as u16) << 10);
+    }
+    sign | ((e as u16) << 10) | ((round >> 13) as u16)
+}
+
+/// Convert `f32` to `bf16` bits (round to nearest even).
+#[must_use]
+pub fn f32_to_bf16(v: f32) -> u16 {
+    let b = v.to_bits();
+    let r = b.wrapping_add(0x7FFF).wrapping_add((b >> 16) & 1);
+    (r >> 16) as u16
+}
+
+/// Convert `f32` slice to little-endian `bf16` bytes.
+#[must_use]
+pub fn f32_slice_to_bf16_bytes(src: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len() * 2);
+    for &v in src {
+        out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+    }
+    out
+}
+
+/// INK14 / INK50 group-32 symmetric int8 quantization on `[n, k]` f32 (`k % 32 == 0`), matching
+/// `tools/pack/build_ink2_dflash2.py::quant_w8`:
+/// - scale = smallest `bf16` `>= amax / 127.0` per 32-element block
+/// - code = `round_ties_even(w / scale).clamp(-127, 127) as i8` (0 if scale == 0)
+///
+/// Returns `(codes [n * k] u8, scales [n * (k / 32) * 2] u8 little-endian bf16)`.
+#[must_use]
+pub fn quant_ink_w8(w: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
+    let ng = k / 32;
+    let mut codes = vec![0u8; n * k];
+    let mut scales = vec![0u8; n * ng * 2];
+    for r in 0..n {
+        for g in 0..ng {
+            let base = r * k + g * 32;
+            let blk = &w[base..base + 32];
+            let mut amax = 0f32;
+            for &v in blk {
+                amax = amax.max(v.abs());
+            }
+            let t = amax / 127.0f32;
+            let mut s16 = (t.to_bits() >> 16) as u16;
+            if f32::from_bits(u32::from(s16) << 16) < t {
+                s16 = s16.wrapping_add(1);
+            }
+            let s = f32::from_bits(u32::from(s16) << 16);
+            let so = (r * ng + g) * 2;
+            scales[so..so + 2].copy_from_slice(&s16.to_le_bytes());
+            if s > 0.0 {
+                let inv = 1.0 / s;
+                let dst = &mut codes[base..base + 32];
+                for i in 0..32 {
+                    dst[i] = (blk[i] * inv).round_ties_even().clamp(-127.0, 127.0) as i8 as u8;
+                }
+            }
+        }
+    }
+    (codes, scales)
+}
+
+/// Convert `f32` to OCP FP8 `e4m3fn` (1 sign, 4 exponent bias 7, 3 mantissa, max finite 448.0).
+#[must_use]
+pub fn f32_to_f8e4m3(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0x7F;
+    }
+    let sign = if v.is_sign_negative() { 0x80u8 } else { 0u8 };
+    let a = v.abs();
+    if a == 0.0 {
+        return sign;
+    }
+    if a >= 448.0 {
+        return sign | 0x7E; // max finite = 448.0
+    }
+    if a < 2.0f32.powi(-6) {
+        // Subnormal: step = 2^-9, mantissa in 0..=7 (rounding to nearest even).
+        let q = (a * 512.0).round_ties_even() as u32;
+        if q >= 8 {
+            return sign | 0x08; // smallest normal 2^-6
+        }
+        return sign | (q as u8);
+    }
+    let bits = a.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mant = bits & 0x007F_FFFF;
+    let e4 = (exp + 7) as u32;
+    // Round 23-bit mantissa to 3 bits (round to nearest even).
+    let shift = 20u32;
+    let half = 1u32 << (shift - 1);
+    let lsb = (mant >> shift) & 1;
+    let rounded = (mant + half - 1 + lsb) >> shift;
+    if rounded >= 8 {
+        let e_next = e4 + 1;
+        if e_next >= 15 {
+            // exponent 15 with mantissa 0..6 is valid (max 15,6 = 448)
+            return sign | (15u8 << 3);
+        }
+        sign | ((e_next as u8) << 3)
+    } else {
+        let code = (e4 << 3) | rounded;
+        if code >= 0x7F {
+            sign | 0x7E
+        } else {
+            sign | (code as u8)
+        }
+    }
+}
+
+/// Encode `[n, k]` f32 (`k % 32 == 0`) into INK6 native `MXFP8_E8M0G32`:
+/// - `w`: `[n, k]` row-major OCP FP8 `e4m3fn` bytes
+/// - `ws`: `[k / 32, n]` transposed `e8m0` block exponents (power-of-2 scales per 32-element group)
+#[must_use]
+pub fn encode_mxfp8_e8m0_g32(w: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
+    let ng = k / 32;
+    let mut out_w = vec![0u8; n * k];
+    let mut out_ws = vec![0u8; ng * n];
+    for r in 0..n {
+        for g in 0..ng {
+            let base = r * k + g * 32;
+            let blk = &w[base..base + 32];
+            let mut amax = 0f32;
+            for &v in blk {
+                amax = amax.max(v.abs());
+            }
+            if amax == 0.0 || !amax.is_finite() {
+                out_ws[g * n + r] = 0;
+                continue;
+            }
+            // Smallest power-of-2 scale `2^(exp - 127)` such that `amax / scale <= 448.0`.
+            let req = (amax / 448.0).log2().ceil() as i32;
+            let e8m0 = (req + 127).clamp(0, 254) as u8;
+            let scale = f32::from_bits(u32::from(e8m0) << 23);
+            let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+            out_ws[g * n + r] = e8m0;
+            let dst = &mut out_w[base..base + 32];
+            for i in 0..32 {
+                dst[i] = f32_to_f8e4m3(blk[i] * inv);
+            }
+        }
+    }
+    (out_w, out_ws)
+}
+
+/// Convert `bf16` raw bytes to `f32` raw bytes (exact bit widening).
+#[must_use]
+pub fn bf16_bytes_to_f32_bytes(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len() * 2);
+    for c in src.chunks_exact(2) {
+        let bits = u32::from(u16::from_le_bytes([c[0], c[1]])) << 16;
+        out.extend_from_slice(&bits.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Build a minimal valid FITQ v1 container in memory/on disk for unit tests.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn write_synthetic_fitq(
+        path: &Path,
+        tensors: Vec<(&str, Value, Vec<(&str, Vec<u8>)>)>,
+        meta_extra: serde_json::Map<String, Value>,
+    ) {
+        let mut sorted = tensors;
+        sorted.sort_by(|a, b| a.0.cmp(b.0));
+        let mut recs = serde_json::Map::new();
+        let mut tsha = serde_json::Map::new();
+        let mut blobs: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut off = 0u64;
+        for (name, mut rec, mut parts) in sorted {
+            parts.sort_by(|a, b| a.0.cmp(b.0));
+            let mut pmap = serde_json::Map::new();
+            let mut h = Sha256::new();
+            for (pn, data) in parts {
+                off = off.div_ceil(64) * 64;
+                pmap.insert(pn.to_string(), serde_json::json!([off, data.len()]));
+                h.update(&data);
+                blobs.push((off, data));
+                off += blobs.last().unwrap().1.len() as u64;
+            }
+            rec.as_object_mut()
+                .unwrap()
+                .insert("parts".into(), Value::Object(pmap));
+            tsha.insert(name.to_string(), Value::String(hex::encode(h.finalize())));
+            recs.insert(name.to_string(), rec);
+        }
+        let mut meta = meta_extra;
+        let wsha = {
+            let mut h = Sha256::new();
+            h.update(
+                serde_json::to_string(&serde_json::json!({
+                    "tensor_sha256": Value::Object(tsha.clone()),
+                    "tensors": Value::Object(recs.clone()),
+                }))
+                .unwrap()
+                .as_bytes(),
+            );
+            hex::encode(h.finalize())
+        };
+        meta.insert("tensor_sha256".into(), Value::Object(tsha));
+        meta.insert("weights_sha256".into(), Value::String(wsha));
+        meta.insert("signature".into(), Value::String("0".repeat(64)));
+        let hdr = serde_json::json!({
+            "format": "FITQ",
+            "version": 1,
+            "meta": Value::Object(meta),
+            "tensors": Value::Object(recs),
+        });
+        let text = serde_json::to_string(&hdr).unwrap();
+        let sig = hex::encode(Sha256::digest(text.as_bytes()));
+        let signed = text.replace(
+            &format!("\"signature\":\"{}\"", "0".repeat(64)),
+            &format!("\"signature\":\"{sig}\""),
+        );
+        let pad = (64 - ((16 + signed.len()) % 64)) % 64;
+        let hlen = (signed.len() + pad) as u64;
+        let base = 16 + hlen;
+        let mut f = File::create(path).unwrap();
+        f.write_all(&FITQ_MAGIC).unwrap();
+        f.write_all(&FITQ_VERSION.to_le_bytes()).unwrap();
+        f.write_all(&hlen.to_le_bytes()).unwrap();
+        f.write_all(signed.as_bytes()).unwrap();
+        f.write_all(&vec![b' '; pad]).unwrap();
+        let mut cur = base;
+        for (o, b) in blobs {
+            let target = base + o;
+            if target > cur {
+                f.write_all(&vec![0u8; (target - cur) as usize]).unwrap();
+            }
+            f.write_all(&b).unwrap();
+            cur = target + b.len() as u64;
+        }
+    }
+
+    #[test]
+    fn trellis_all_zero_ring_invariant() {
+        // FORMAT.md §6.8: all-zero stream words decode to all-zero q for every code.
+        for code in [
+            FitqCode::T2,
+            FitqCode::T2p5,
+            FitqCode::T3,
+            FitqCode::T3p5,
+            FitqCode::T4,
+            FitqCode::T5,
+            FitqCode::T6,
+        ] {
+            let words = vec![0u32; code.spec().w];
+            let mut out = [0xAAu8; 256];
+            decode_ring_256(code, &words, &mut out);
+            assert!(
+                out.iter().all(|&b| b == 0),
+                "code {code:?} failed all-zero ring invariant"
+            );
+        }
+    }
+
+    #[test]
+    fn trellis_non_zero_determinism_and_ranges() {
+        // Non-trivial words decode cleanly within each code's alphabet bounds.
+        for (code, max_q) in [
+            (FitqCode::T2, 255u8),
+            (FitqCode::T3, 255u8),
+            (FitqCode::T3p5, 42u8),
+            (FitqCode::T4, 57u8),
+            (FitqCode::T5, 229u8),
+            (FitqCode::T6, 225u8),
+        ] {
+            let words: Vec<u32> = (0..code.spec().w)
+                .map(|i| (i as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A)
+                .collect();
+            let mut out = [0u8; 256];
+            decode_ring_256(code, &words, &mut out);
+            assert!(out.iter().any(|&v| v > 0));
+            assert!(
+                out.iter().all(|&v| v <= max_q),
+                "code {code:?} exceeded alphabet max {max_q}"
+            );
+        }
+    }
+
+    #[test]
+    fn fwht_is_involution_and_orthogonal() {
+        let mut x: Vec<f32> = (0..256).map(|i| ((i * 37) % 19) as f32 - 9.0).collect();
+        let orig = x.clone();
+        let norm0: f32 = orig.iter().map(|v| v * v).sum();
+        fwht_rows_f32(&mut x, 2, 128, 128);
+        let norm1: f32 = x.iter().map(|v| v * v).sum();
+        assert!((norm0 - norm1).abs() < 1e-2);
+        fwht_rows_f32(&mut x, 2, 128, 128);
+        for (a, b) in orig.iter().zip(x.iter()) {
+            assert!((a - b).abs() < 1e-4, "orig {a} vs roundtrip {b}");
+        }
+    }
+
+    #[test]
+    fn layout17_roundtrip_matches_m3check() {
+        let (n, k) = (32usize, 64usize);
+        let mut q = vec![0i8; n * k];
+        for r in 0..n {
+            for c in 0..k {
+                q[r * k + c] = (((r * 7 + c * 3) % 15) as i8) - 8;
+            }
+        }
+        let packed = pack_layout17_i4(&q, n, k);
+        assert_eq!(packed.len(), n * k / 2);
+        let kt = k / 16;
+        for r in 0..n {
+            for c in 0..k {
+                let lane = (r % 16) + 16 * ((c % 16) / 8);
+                let byte = ((r / 16) * kt + c / 16) * 128 + lane * 4 + ((c % 8) % 4);
+                let shift = 4 * ((c % 8) / 4);
+                let v = (packed[byte] >> shift) & 0x0F;
+                let dec = if v > 7 { v as i8 - 16 } else { v as i8 };
+                assert_eq!(dec, q[r * k + c], "mismatch at ({r},{c})");
+            }
+        }
+    }
+
+    #[test]
+    fn synthetic_fitq_open_verify_and_zero_requant_plain8() {
+        let dir = saber_test_scratch::ScratchDir::new("fitq_unit");
+        let fp = dir.path().join("test.fitq");
+        let (n, k) = (16usize, 128usize);
+        let u8_data: Vec<u8> = (0..n * k).map(|i| ((i * 13) % 251) as u8).collect();
+        let s_row: Vec<u8> = (0..n)
+            .flat_map(|i| f32_to_f16(0.01 * (i as f32 + 1.0)).to_le_bytes())
+            .collect();
+        let sign_bits: Vec<u8> = [0xA55A_1234u32, 0x0F0F_F0F0, 0x1122_3344, 0xDEAD_BEEF]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        write_synthetic_fitq(
+            &fp,
+            vec![
+                (
+                    "S.in",
+                    serde_json::json!({"kind": "signs", "layer": 0, "role": "signs", "shape": [k], "n": k, "block": 128}),
+                    vec![("bits", sign_bits)],
+                ),
+                (
+                    "W.weight",
+                    serde_json::json!({"kind": "plain8", "layer": 0, "role": "attn", "shape": [n, k], "rot_in": 128, "rot_out": 1, "sign_in": "S.in"}),
+                    vec![("s_row", s_row), ("u8", u8_data.clone())],
+                ),
+            ],
+            serde_json::Map::new(),
+        );
+
+        assert_eq!(
+            resolve_fitq_target(dir.path()),
+            Some((fp.clone(), dir.path().to_path_buf()))
+        );
+        let rd = FitqFile::open(&fp).unwrap();
+        rd.verify_tensor("W.weight").unwrap();
+        let (qi, sc, sg, zr) = rd.read_trunk_i8_aligned("W.weight", None, 128).unwrap();
+        assert!(zr, "aligned plain8 must take zero-requant fast path");
+        assert_eq!(sc.len(), n);
+        assert_eq!(sg.len(), k);
+        for (a, b) in qi.iter().zip(u8_data.iter()) {
+            assert_eq!(*a, *b ^ 0x80);
+        }
+
+        // Negative control: tamper with a byte -> tensor_sha256 refusal.
+        let mut bytes = std::fs::read(&fp).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        let bad = dir.path().join("bad.fitq");
+        std::fs::write(&bad, bytes).unwrap();
+        let rd_bad = FitqFile::open(&bad).unwrap();
+        assert!(rd_bad.verify_tensor("W.weight").is_err());
+    }
+
+    #[test]
+    fn layout18_roundtrip_and_decode_tensor_bf16() {
+        let (n, k) = (32usize, 64usize);
+        let mut q = vec![0i8; n * k];
+        for r in 0..n {
+            for c in 0..k {
+                q[r * k + c] = (((r * 11 + c * 5) % 253) as i32 - 126) as i8;
+            }
+        }
+        let packed = pack_layout18_i8(&q, n, k);
+        assert_eq!(packed.len(), n * k);
+        let kt = k / 16;
+        for r in 0..n {
+            for c in 0..k {
+                let frag = ((r / 16) * kt + c / 16) * 256;
+                let half = (c % 16) / 8;
+                let byte = frag + (half * 16 + (r % 16)) * 8 + (c % 8);
+                assert_eq!(packed[byte] as i8, q[r * k + c], "mismatch at ({r},{c})");
+            }
+        }
+
+        // Verify decode_tensor_bf16 on both exact BF16 and int8row tensors.
+        let dir = saber_test_scratch::ScratchDir::new("fitq_bf16");
+        let fp = dir.path().join("vis.fitq");
+        let bias_bf16: Vec<u8> = [1.0f32, -0.5, 2.25, 0.0]
+            .iter()
+            .flat_map(|&v| f32_to_bf16(v).to_le_bytes())
+            .collect();
+        let u_row: Vec<u8> = [10i8, -20, 30, -40, 5, -5, 15, -15]
+            .iter()
+            .map(|&v| (i16::from(v) + 128) as u8)
+            .collect();
+        let s_row: Vec<u8> = [0.25f32, 0.5f32]
+            .iter()
+            .flat_map(|&v| f32_to_f16(v).to_le_bytes())
+            .collect();
+        write_synthetic_fitq(
+            &fp,
+            vec![
+                (
+                    "b",
+                    serde_json::json!({"kind": "exact", "dtype": "BF16", "shape": [4]}),
+                    vec![("data", bias_bf16.clone())],
+                ),
+                (
+                    "w",
+                    serde_json::json!({"kind": "int8row", "shape": [2, 4]}),
+                    vec![("scale", s_row), ("u8", u_row)],
+                ),
+            ],
+            serde_json::Map::new(),
+        );
+        let rd = FitqFile::open(&fp).unwrap();
+        assert_eq!(rd.bf16_byte_len("b").unwrap(), 8);
+        assert_eq!(rd.bf16_byte_len("w").unwrap(), 16);
+        assert_eq!(rd.decode_tensor_bf16("b").unwrap(), bias_bf16);
+        let w_bf16 = rd.decode_tensor_bf16("w").unwrap();
+        let got: Vec<f32> = w_bf16
+            .chunks_exact(2)
+            .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+            .collect();
+        let want = [2.5f32, -5.0, 7.5, -10.0, 2.5, -2.5, 7.5, -7.5];
+        for (a, b) in got.iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-2, "got {a} want {b}");
+        }
+    }
+
+    #[test]
+    fn ink_w8_and_mxfp8_roundtrip_accuracy() {
+        let (n, k) = (8usize, 64usize);
+        let w: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32 * 0.37).sin()) * 2.5)
+            .collect();
+        let (codes, scales) = quant_ink_w8(&w, n, k);
+        assert_eq!(codes.len(), n * k);
+        assert_eq!(scales.len(), n * (k / 32) * 2);
+        for r in 0..n {
+            for g in 0..(k / 32) {
+                let so = (r * (k / 32) + g) * 2;
+                let s = f32::from_bits(
+                    u32::from(u16::from_le_bytes([scales[so], scales[so + 1]])) << 16,
+                );
+                for i in 0..32 {
+                    let idx = r * k + g * 32 + i;
+                    let dec = f32::from(codes[idx] as i8) * s;
+                    assert!(
+                        (dec - w[idx]).abs() < 0.03,
+                        "w8 err at {idx}: {dec} vs {}",
+                        w[idx]
+                    );
+                }
+            }
+        }
+
+        // Verify f32_to_f8e4m3 edge cases + MXFP8 layout sizes.
+        assert_eq!(f32_to_f8e4m3(0.0), 0x00);
+        assert_eq!(f32_to_f8e4m3(1.0), 0x38);
+        assert_eq!(f32_to_f8e4m3(-1.0), 0xB8);
+        assert_eq!(f32_to_f8e4m3(448.0), 0x7E);
+        assert_eq!(f32_to_f8e4m3(1000.0), 0x7E);
+        let (mxw, mxws) = encode_mxfp8_e8m0_g32(&w, n, k);
+        assert_eq!(mxw.len(), n * k);
+        assert_eq!(mxws.len(), (k / 32) * n);
+    }
+
+    #[test]
+    fn packedrow_ring_words_and_decode_roundtrip() {
+        // Match FORMAT.md §5.6 / tqdspec.py::ring_words across short and multi-ring rows.
+        assert_eq!(ring_words(FitqCode::T4, 128), (16, 8));
+        assert_eq!(packedrow_row_bytes(FitqCode::T4, 128), 64);
+        assert_eq!(ring_words(FitqCode::T3p5, 160), (18, 8));
+        assert_eq!(packedrow_row_bytes(FitqCode::T3p5, 160), 72);
+        assert_eq!(packedrow_row_bytes(FitqCode::T3p5, 288), (28 + 4) * 4);
+        assert_eq!(ring_words(FitqCode::T2, 128), (8, 0));
+        assert_eq!(ring_words(FitqCode::T5, 128), (20, 8));
+        assert_eq!(ring_words(FitqCode::T6, 128), (24, 8));
+
+        // Synthetic packedrow (t4, d = 128) + multi-ring (t3p5, d = 288) in a .fitq container.
+        let dir = saber_test_scratch::ScratchDir::new("fitq_packedrow");
+        let fp = dir.path().join("pr.fitq");
+        let unit_t4 = 0.120_198_84_f32;
+        let streams_128: Vec<u8> = (0..2 * 16u32)
+            .flat_map(|i| {
+                let w = if i < 16 {
+                    0u32
+                } else {
+                    i.wrapping_mul(0x9E37_79B9) ^ 0x55AA_33CC
+                };
+                w.to_le_bytes()
+            })
+            .collect();
+        let scales: Vec<u8> = [1.0f32, 0.5f32]
+            .iter()
+            .flat_map(|&s| f32_to_f16(s).to_le_bytes())
+            .collect();
+        write_synthetic_fitq(
+            &fp,
+            vec![(
+                "ple.shard_0",
+                serde_json::json!({
+                    "kind": "packedrow",
+                    "layer": 1,
+                    "role": "table",
+                    "shape": [2, 128],
+                    "code": "t4",
+                    "unit": unit_t4,
+                    "centre": 28.5,
+                    "L": 32,
+                    "kS": 16,
+                    "V": 4
+                }),
+                vec![("scale", scales.clone()), ("streams", streams_128.clone())],
+            )],
+            serde_json::Map::new(),
+        );
+        let rd = FitqFile::open(&fp).unwrap();
+        let (f32_mat, n, k) = rd.decode_matrix_f32("ple.shard_0").unwrap();
+        assert_eq!((n, k), (2, 128));
+        // Row 0 is all-zero stream -> all q == 0 -> (0 - 28.5) * unit_t4 * 1.0
+        let want0 = -28.5f32 * unit_t4;
+        for &v in &f32_mat[..128] {
+            assert!((v - want0).abs() < 1e-6, "got {v} want {want0}");
+        }
+        // Row 1 bf16 decode must match decode_matrix_f32 rounded to bf16.
+        let mut row1_bf16 = vec![0u8; 256];
+        let s1 = u16::from_le_bytes([scales[2], scales[3]]);
+        decode_packedrow_bf16(
+            FitqCode::T4,
+            unit_t4,
+            &streams_128[64..128],
+            s1,
+            &mut row1_bf16,
+        );
+        let mat_bf16 = rd.decode_tensor_bf16("ple.shard_0").unwrap();
+        assert_eq!(&row1_bf16[..], &mat_bf16[256..512]);
+    }
+
+    #[test]
+    fn gather_tqdmix_supports_rot_in_128_256_512() {
+        let dir = saber_test_scratch::ScratchDir::new("fitq_rot");
+        let (h, inter) = (64u32, 64u32); // ih = 32 -> supported rot_in: 16, 32, 64
+        for (rot_in, want_rc) in [(16u32, Some(1u32)), (32, Some(0)), (64, Some(2)), (8, None)] {
+            let fp = dir.path().join(format!("r{rot_in}.fitq"));
+            let gu_streams = vec![0x11u8; (2 * inter / 16) as usize * (h / 16) as usize * 32 * 4];
+            let gu_srow = vec![0x00u8; (2 * inter * 2) as usize];
+            let gu_os = vec![0x00u8; (2 * inter / 8) as usize];
+            let dn_streams = vec![0x22u8; (h / 16) as usize * (inter / 16) as usize * 32 * 4];
+            let dn_srow = vec![0x00u8; (h * 2) as usize];
+            let dn_os = vec![0x00u8; (h / 8) as usize];
+            let dn_si = vec![0xA5u8; (inter / 8) as usize];
+            write_synthetic_fitq(
+                &fp,
+                vec![
+                    (
+                        "L0.in.dn",
+                        serde_json::json!({"kind": "signs", "layer": 0, "role": "signs", "shape": [inter], "n": inter, "block": rot_in}),
+                        vec![("bits", dn_si)],
+                    ),
+                    (
+                        "model.language_model.layers.0.mlp.experts.0.gate_up",
+                        serde_json::json!({
+                            "kind": "packed", "layer": 0, "role": "experts",
+                            "shape": [2 * inter, h], "code": "t4", "unit": 0.12019884_f32,
+                            "rot_in": h, "rot_out": 16, "sign_in": "L0.in.dn"
+                        }),
+                        vec![
+                            ("out_signs", gu_os),
+                            ("s_row", gu_srow),
+                            ("streams", gu_streams),
+                        ],
+                    ),
+                    (
+                        "model.language_model.layers.0.mlp.experts.0.down",
+                        serde_json::json!({
+                            "kind": "packed", "layer": 0, "role": "experts",
+                            "shape": [h, inter], "code": "t4", "unit": 0.12019884_f32,
+                            "rot_in": rot_in, "rot_out": 16, "sign_in": "L0.in.dn"
+                        }),
+                        vec![
+                            ("out_signs", dn_os),
+                            ("s_row", dn_srow),
+                            ("streams", dn_streams),
+                        ],
+                    ),
+                ],
+                serde_json::Map::new(),
+            );
+            let rd = FitqFile::open(&fp).unwrap();
+            assert_eq!(rd.routed_down_rot_in(), Some(rot_in));
+            let (sub, _, stride) = record_layout_tqdmix(u64::from(h), u64::from(inter / 2));
+            let mut dst = vec![0u8; stride as usize];
+            let res = rd.gather_tqdmix_half_into(0, 0, 0, h, inter, &mut dst);
+            match want_rc {
+                Some(rc) => {
+                    res.unwrap();
+                    let s2 = sub[2].0 as usize;
+                    let codes = u32::from_le_bytes([
+                        dst[s2 + 12],
+                        dst[s2 + 13],
+                        dst[s2 + 14],
+                        dst[s2 + 15],
+                    ]);
+                    assert_eq!((codes >> 16) & 0xFF, rc, "rot_in={rot_in}");
+                    assert_eq!((codes >> 24) & 0xFF, TQDMIX_CODES_TAG);
+                }
+                None => assert!(res.is_err(), "rot_in={rot_in} must be refused"),
+            }
+        }
+    }
+}

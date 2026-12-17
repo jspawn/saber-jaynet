@@ -1,0 +1,160 @@
+schema_version = 1
+plugin = "saber_ar_dw6s"
+arch = "gfx1201"
+source = "crates/saber-kernels/hip/saber_ar_dw6s.hip"
+source_sha256 = "40dc969deeca554b133252fdb7f458552144c477dba14e395b5bb5f6300220f0"
+flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
+build_hash = "247ad2b2c292489147e11d54672278e4f0a83b69390824717ce6b05ceddc98a4"
+hsaco = "saber_ar_dw6s.hsaco"
+hsaco_sha256 = "f262d1582810129d6dd3c72f04d71acf5cad27af6aa6ffa531779c80b066c721"
+
+[[kernel]]
+name = "sar_dw6_decode_dw"
+symbol = "sar_dw6_decode_dw.kd"
+kernarg_segment_size = 336
+kernarg_segment_align = 8
+group_segment_fixed_size = 0
+private_segment_fixed_size = 0
+vgpr_count = 59
+sgpr_count = 26
+wavefront_size = 32
+max_flat_workgroup_size = 1024
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "win"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "loc_pack"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "out"
+
+[[kernel.arg]]
+offset = 24
+size = 4
+value_kind = "by_value"
+name = "n_groups"
+
+[[kernel.arg]]
+offset = 28
+size = 4
+value_kind = "by_value"
+name = "n_chunks"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "by_value"
+name = "scale_off_bytes"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "flag"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "fs"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "global_buffer"
+name = "ctr"
+
+[[kernel.arg]]
+offset = 64
+size = 8
+value_kind = "global_buffer"
+name = "ack"
+
+[[kernel.arg]]
+offset = 72
+size = 4
+value_kind = "by_value"
+name = "as"
+
+[[kernel]]
+name = "sar_dw6_encode_dw"
+symbol = "sar_dw6_encode_dw.kd"
+kernarg_segment_size = 312
+kernarg_segment_align = 8
+group_segment_fixed_size = 0
+private_segment_fixed_size = 0
+vgpr_count = 96
+sgpr_count = 37
+wavefront_size = 32
+max_flat_workgroup_size = 1024
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "in"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "send"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "loc_pack"
+
+[[kernel.arg]]
+offset = 24
+size = 4
+value_kind = "by_value"
+name = "n_groups"
+
+[[kernel.arg]]
+offset = 28
+size = 4
+value_kind = "by_value"
+name = "n_chunks"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "by_value"
+name = "scale_off_bytes"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "pulled"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "ps"
+
+[[kernel]]
+name = "sar_dw6_wb"
+symbol = "sar_dw6_wb.kd"
+kernarg_segment_size = 0
+kernarg_segment_align = 4
+group_segment_fixed_size = 0
+private_segment_fixed_size = 0
+vgpr_count = 0
+sgpr_count = 0
+wavefront_size = 32
+max_flat_workgroup_size = 32
+arg = []

@@ -34,10 +34,15 @@ use super::store::PackRecs;
 pub const DEFAULT_FN_SHARED_EXPERT: &str = "rank0";
 
 /// Layers with a shared expert (the target's 48).
-pub const LAYERS: u32 = 48;
+/// QW4-WP1c: the boot geometry's layers (Flash-Next 48; was the const `LAYERS`).
+pub fn geo_layers() -> u32 {
+    super::boot_geom().layers
+}
 
 /// The half tables' bytes (48 x [`super::exec::SHX_TABLE_BYTES`], one allocation a rank).
-pub const TABLES_BYTES: u64 = LAYERS as u64 * super::exec::SHX_TABLE_BYTES;
+pub fn tables_bytes() -> u64 {
+    u64::from(geo_layers()) * super::exec::SHX_TABLE_BYTES
+}
 
 /// One half record's payload (FN80a's `record_layout(2560, 320)`).
 #[must_use]
@@ -50,7 +55,7 @@ pub fn half_bytes() -> u64 {
 /// tables fit inside the whole it is already billed.
 #[must_use]
 pub fn rank_extra_bytes(r: u32, whole: u64) -> u64 {
-    let mine = u64::from(LAYERS) * half_bytes() + TABLES_BYTES;
+    let mine = u64::from(geo_layers()) * half_bytes() + tables_bytes();
     if r == 0 {
         mine
     } else {
@@ -103,14 +108,14 @@ pub fn load(
     st: &Stream,
     rank: u32,
 ) -> anyhow::Result<u64> {
-    let mut tbl = Vec::with_capacity(TABLES_BYTES as usize);
-    for l in 0..LAYERS {
+    let mut tbl = Vec::with_capacity(tables_bytes() as usize);
+    for l in 0..geo_layers() {
         let v = super::xtp2::shared_expert_half(recs, owned, hip, st, l, rank)?;
         for a in v {
             tbl.extend_from_slice(&a.to_le_bytes());
         }
     }
-    ensure!(tbl.len() as u64 == TABLES_BYTES, "the half tables' bytes");
+    ensure!(tbl.len() as u64 == tables_bytes(), "the half tables' bytes");
     owned.up(hip, st, &tbl)
 }
 
@@ -153,11 +158,11 @@ mod tests {
         let half = 48 * xsplit::half_layout().1;
         assert_eq!(
             super::rank_extra_bytes(0, whole),
-            half + super::TABLES_BYTES
+            half + super::tables_bytes()
         );
         assert_eq!(super::rank_extra_bytes(1, whole), 0);
         assert!(
-            half + super::TABLES_BYTES <= whole,
+            half + super::tables_bytes() <= whole,
             "rank 1's half fits the whole's bill"
         );
         for bad in [

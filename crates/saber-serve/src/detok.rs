@@ -137,7 +137,26 @@ impl IncrementalDetokenizer {
             return String::new();
         }
         if new_text.ends_with(REPLACEMENT) {
-            // An incomplete character: hold everything until the next step closes it.
+            // QW4-W10a: Strip trailing incomplete-UTF-8 tokens back to the last complete token
+            // boundary so multi-token speculative steps emit their valid prefix immediately
+            // instead of withholding the whole step (which caused 2x-step ~20 ms p99 gaps).
+            let mut cut = self.ids.len();
+            while cut > self.read_offset {
+                cut -= 1;
+                let sub = self
+                    .codec
+                    .decode(&self.ids[self.prefix_offset..cut], self.skip_special_tokens);
+                if sub.len() > prefix_text.len()
+                    && sub.starts_with(&prefix_text)
+                    && !sub.ends_with(REPLACEMENT)
+                {
+                    let delta = sub[prefix_text.len()..].to_owned();
+                    self.prefix_offset = self.read_offset;
+                    self.read_offset = cut;
+                    self.held_steps += 1;
+                    return delta;
+                }
+            }
             self.held_steps += 1;
             return String::new();
         }
@@ -191,12 +210,11 @@ mod tests {
 
     #[test]
     fn a_character_split_across_steps_never_emits_a_replacement_char() {
-        // "é" is 0xC3 0xA9; the steps split it. A step that ends mid-character emits
-        // nothing at all — the reference server withholds the whole delta rather than the tail, and
-        // matching that keeps step boundaries comparable with prod.
+        // "é" is 0xC3 0xA9; the steps split it. QW4-W10a emits the valid prefix ("a")
+        // immediately and holds only the trailing incomplete byte (0xC3) until the next step.
         let mut d = detok();
-        assert_eq!(d.push(&[b'a' as u32, 0xC3]), "");
-        assert_eq!(d.push(&[0xA9, b'b' as u32]), "aéb");
+        assert_eq!(d.push(&[b'a' as u32, 0xC3]), "a");
+        assert_eq!(d.push(&[0xA9, b'b' as u32]), "éb");
         assert_eq!(d.finish(), "");
         assert_eq!(d.held_steps(), 1);
         assert_eq!(d.nonprefix_decodes(), 0);

@@ -41,6 +41,22 @@ pub struct HostLevers {
     /// closing stream sync (stream order carries them to the launches; the second seed stages
     /// past the first's slice, and the proposal's read-back sync drains both).
     pub seedasync: bool,
+    // ---- Q27-WAVE2: the prefill wht6 reduce on the DMA wire (an ARM; never in `all`) ----
+    /// `q27dw`: every prefill reduce of a >= 512-row rung on `saber_hip::DmaWire`
+    /// (`crate::q27dw`; byte-equal to the one-shot by construction).
+    pub q27dw: bool,
+    /// The leg's pricing probe (never served): 1 = `q27nowait`, 2 = `q27nowire` (both imply
+    /// `q27dw`; numerics garbage).
+    pub q27probe: u8,
+    // ---- Q27-WAVE3: the cross-chunk wavefront pair (an ARM; never in `all`; implies `q27dw`) ----
+    /// `q27wv`: two consecutive grid chunks of the lone prefilling sequence run as ONE pair on the
+    /// one compute stream, phase-interleaved at every wire reduce (`crate::q27dw::pair_plan`).
+    pub q27wv: bool,
+    // ---- Q27-AR: the pair's partial B (an ARM; never in `all`; implies `q27wv`) ----
+    /// `q27wt`: the scheduler also offers a prompt's TAIL of `P + 512 ..= 2P - 1` rows as one
+    /// pair step (P = the grid chunk; `saber_sched::PrefillChunking::pair_tail`): the engine
+    /// re-cuts it at P (the default's own cut) and pairs P with the rest.
+    pub q27wt: bool,
 }
 
 /// THE DEFAULT since CMP27O (2026-10-28; P27-14's `table` + `socket`, plus CMP27N's three b1 host
@@ -59,6 +75,10 @@ impl HostLevers {
         seamcache: false,
         seamread: false,
         seedasync: false,
+        q27dw: false,
+        q27probe: 0,
+        q27wv: false,
+        q27wt: false,
     };
 
     /// Parse `none`, `all` or a comma list of `picks`, `table`, `socket`.
@@ -89,11 +109,29 @@ impl HostLevers {
                     out.seamread = true;
                     out.seedasync = true;
                 }
+                "q27dw" => out.q27dw = true,
+                "q27wv" => {
+                    out.q27dw = true;
+                    out.q27wv = true;
+                }
+                "q27wt" => {
+                    out.q27dw = true;
+                    out.q27wv = true;
+                    out.q27wt = true;
+                }
+                "q27nowait" => {
+                    out.q27dw = true;
+                    out.q27probe = 1;
+                }
+                "q27nowire" => {
+                    out.q27dw = true;
+                    out.q27probe = 2;
+                }
                 "" => continue,
                 o => {
                     return Err(format!(
                         "unknown host lever `{o}`: the levers are picks, table, socket, seamcache, \
-                         seamread, seedasync, trim (or none / all)"
+                         seamread, seedasync, trim, q27dw, q27wv, q27wt, q27nowait, q27nowire (or none / all)"
                     ))
                 }
             }
@@ -126,6 +164,18 @@ impl HostLevers {
         }
         if self.seedasync {
             v.push("seedasync");
+        }
+        match (self.q27dw, self.q27probe) {
+            (true, 1) => v.push("q27nowait"),
+            (true, 2) => v.push("q27nowire"),
+            (true, _) => v.push("q27dw"),
+            _ => {}
+        }
+        if self.q27wv {
+            v.push("q27wv");
+        }
+        if self.q27wt {
+            v.push("q27wt");
         }
         if v.is_empty() {
             "none".to_owned()
@@ -505,6 +555,25 @@ mod tests {
         let all = HostLevers::parse("all").expect("all");
         assert!(!all.seamcache && !all.seamread && !all.seedasync);
         assert!(HostLevers::parse("seamcash").is_err());
+    }
+
+    #[test]
+    fn q27wv_implies_the_leg_round_trips_and_stays_out_of_all() {
+        use super::HostLevers;
+        let p = HostLevers::parse("table,q27wv").expect("q27wv");
+        assert!(p.q27wv && p.q27dw && p.q27probe == 0);
+        assert_eq!(HostLevers::parse(&p.as_arg()), Ok(p));
+        let q = HostLevers::parse("q27wv,q27nowait").expect("the pair's probe");
+        assert!(q.q27wv && q.q27dw && q.q27probe == 1);
+        assert_eq!(HostLevers::parse(&q.as_arg()), Ok(q));
+        assert!(!HostLevers::parse("all").expect("all").q27wv);
+        assert!(!HostLevers::parse("q27dw").expect("leg").q27wv);
+        // Q27-AR: the partial B implies the pair and the leg, round-trips, and stays out of all
+        let t = HostLevers::parse("table,q27wt").expect("q27wt");
+        assert!(t.q27wt && t.q27wv && t.q27dw && t.q27probe == 0);
+        assert_eq!(HostLevers::parse(&t.as_arg()).expect("round trip"), t);
+        assert!(!HostLevers::parse("all").expect("all").q27wt);
+        assert!(!p.q27wt);
     }
 
     use super::*;

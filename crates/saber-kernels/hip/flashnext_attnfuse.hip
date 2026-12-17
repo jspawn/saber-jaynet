@@ -114,7 +114,7 @@ struct FrontArgs {
 
 // The norm/rope job of fn_qk_norm_rope_h256_rot64_mi1_v2 (workgroup `bx` of that grid), with the K wave's
 // append.
-template <bool KV8>
+template <bool KV8, bool KVI8 = false>
 __device__ __forceinline__ void af_norm_rope_append(const FrontArgs &a, long bx) {
   constexpr int HD = 256, RD = 64, W = 32;
   __shared__ float s_sum[8], s_inv[8];
@@ -185,8 +185,42 @@ __device__ __forceinline__ void af_norm_rope_append(const FrontArgs &a, long bx)
     G4 v0, v1;
     v0.u2 = ((const uint2 *)(vp + lane * 4))[0];
     v1.u2 = ((const uint2 *)(vp + (W + lane) * 4))[0];
-    const long base = blk * a.block_stride + (long)lh * a.head_stride + off * a.page_stride;
-    if constexpr (KV8) {
+    const long page_off = blk * a.block_stride + (long)lh * a.head_stride;
+    const long base = page_off + off * a.page_stride;
+    if constexpr (KVI8) {
+      unsigned char *pbase = (unsigned char *)a.kv + page_off;
+      unsigned char *dst = pbase + off * a.page_stride;
+      auto pack4 = [](const G4 &g, float inv) -> u32 {
+        auto q = [&](float x) -> u32 {
+          float r = fminf(fmaxf(rintf(x * inv), -127.0f), 127.0f);
+          return (u32)(unsigned char)(signed char)(int)r;
+        };
+        return q((float)g.h[0]) | (q((float)g.h[1]) << 8) |
+               (q((float)g.h[2]) << 16) | (q((float)g.h[3]) << 24);
+      };
+      auto amax4 = [](const G4 &g) -> float {
+        float m = fmaxf(fmaxf(fabsf((float)g.h[0]), fabsf((float)g.h[1])),
+                        fmaxf(fabsf((float)g.h[2]), fabsf((float)g.h[3])));
+#pragma unroll
+        for (int sh = 8; sh > 0; sh >>= 1) m = fmaxf(m, __shfl_xor(m, sh, 16));
+        return m;
+      };
+      const _Float16 ks0 = (_Float16)fmaxf(amax4(o0) * (1.0f / 127.0f), 1e-7f);
+      const _Float16 ks1 = (_Float16)fmaxf(amax4(o1) * (1.0f / 127.0f), 1e-7f);
+      const _Float16 vs0 = (_Float16)fmaxf(amax4(v0) * (1.0f / 127.0f), 1e-7f);
+      const _Float16 vs1 = (_Float16)fmaxf(amax4(v1) * (1.0f / 127.0f), 1e-7f);
+      *(u32 *)(dst + lane * 4) = pack4(o0, 1.0f / (float)ks0);
+      *(u32 *)(dst + (W + lane) * 4) = pack4(o1, 1.0f / (float)ks1);
+      *(u32 *)(dst + HD + lane * 4) = pack4(v0, 1.0f / (float)vs0);
+      *(u32 *)(dst + HD + (W + lane) * 4) = pack4(v1, 1.0f / (float)vs1);
+      if ((lane & 15) == 0) {
+        const int gh = lane >> 4;
+        *(_Float16 *)(pbase + 8192 + off * 8 + gh * 2) = ks0;
+        *(_Float16 *)(pbase + 8192 + off * 8 + (2 + gh) * 2) = ks1;
+        *(_Float16 *)(pbase + 8320 + off * 8 + gh * 2) = vs0;
+        *(_Float16 *)(pbase + 8320 + off * 8 + (2 + gh) * 2) = vs1;
+      }
+    } else if constexpr (KV8) {
       unsigned char *dst = (unsigned char *)a.kv + base;
       const u32 k0 = af_e4m3_pair((float)o0.h[0], (float)o0.h[1], a.k_scale) |
                      (af_e4m3_pair((float)o0.h[2], (float)o0.h[3], a.k_scale) << 16);
@@ -311,12 +345,12 @@ __device__ __forceinline__ void af_idx(const FrontArgs &a, int bx) {
 // grid (ceil(m (nq + nkv) / 8) + ceil(m / 4)), 256 threads; the first part's workgroups run the norm/rope
 // (+ append) jobs, the rest the indexer's (a workgroup-uniform branch: the norm job's barriers are met by
 // all eight of its waves).
-template <bool KV8>
+template <bool KV8, bool KVI8 = false>
 __device__ __forceinline__ void af_front(const FrontArgs &a) {
   const long nb1 = ((long)a.m * (a.nq + a.nkv) + 7) / 8;
   const long bx = blockIdx.x;
   if (bx < nb1) {
-    af_norm_rope_append<KV8>(a, bx);
+    af_norm_rope_append<KV8, KVI8>(a, bx);
   } else {
     af_idx(a, (int)(bx - nb1));
   }
@@ -346,6 +380,7 @@ __device__ __forceinline__ void af_front(const FrontArgs &a) {
               (void *)kv, slot,    block_stride, page_stride, head_stride, ikey,        ikey_stride, ring_slot, \
               k_scale,   v_scale}
 
+#if !defined(AF_ONLY_I8)
 #define KVT __bf16
 extern "C" __global__ __launch_bounds__(256) void fn_attnfuse_front_h256_bf16(AF_PARAMS) {
   AF_FILL;
@@ -472,3 +507,4 @@ extern "C" __global__ __launch_bounds__(256) void fn_attnfuse_combine_gate_q8_h2
   const float u = fminf(fmaxf(ob / sc, -448.f), 448.f);
   q[(long)tok * n + e] = (unsigned char)(__builtin_amdgcn_cvt_pk_fp8_f32(u, u, 0u, false) & 0xffu);
 }
+#endif

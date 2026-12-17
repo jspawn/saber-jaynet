@@ -33,7 +33,10 @@ use super::exec::{Dims, Emitter, HcW, LayerW, MixOutBufs, MixerW};
 use super::kern::{Arena, ArenaSizes, Decls, PLUGINS};
 use super::run::d2h_in;
 
-const H: u64 = 2560;
+/// QW4-WP1c: the boot geometry's hidden (was the const `H` = 2,560).
+fn geo_h() -> u64 {
+    super::exec::geo_h()
+}
 const E: u64 = 512;
 
 /// The test's arguments.
@@ -80,7 +83,7 @@ pub fn run(hip: &HipThread, a: &Fn150Args<'_>) -> anyhow::Result<()> {
     let rid = read(&a.input.join("rid.bin"))?;
     let t_all = (xas.len() / 4) as u64;
     ensure!(
-        xq.len() as u64 == t_all * H && rid.len() as u64 == t_all * 40,
+        xq.len() as u64 == t_all * geo_h() && rid.len() as u64 == t_all * 40,
         "inputs: xq {} B, xas {} B, rid {} B are not one token set",
         xq.len(),
         xas.len(),
@@ -128,14 +131,14 @@ pub fn run(hip: &HipThread, a: &Fn150Args<'_>) -> anyhow::Result<()> {
         tabs.push(d);
     }
     // the exact router: identity on the first 512 columns of the block input
-    let mut router = vec![0u8; (E * H * 2) as usize];
+    let mut router = vec![0u8; (E * geo_h() * 2) as usize];
     for e in 0..E {
-        let o = ((e * H + e) * 2) as usize;
+        let o = ((e * geo_h() + e) * 2) as usize;
         router[o..o + 2].copy_from_slice(&bf16(1.0).to_le_bytes());
     }
-    let router_d = hip.malloc(E * H * 2)?;
+    let router_d = hip.malloc(E * geo_h() * 2)?;
     hip.memcpy_h2d_blocking(&router_d, &router, &stream)?;
-    let sg_w = hip.malloc(H * 2)?;
+    let sg_w = hip.malloc(geo_h() * 2)?;
     hip.memset(&sg_w, 0, &stream)?;
     let sizes = ArenaSizes {
         scratch: 512 << 20,
@@ -173,11 +176,12 @@ pub fn run(hip: &HipThread, a: &Fn150Args<'_>) -> anyhow::Result<()> {
         let m = toks.len() as u64;
         // the block input: the wanted logits in columns 0..512 (FN3's 10 ids a token, distinct
         // descending values), -8 elsewhere among the 512, 0 past them
-        let mut bi = vec![0u8; (m * H * 2) as usize];
-        let mut q8 = vec![0u8; (m * H) as usize];
+        let mut bi = vec![0u8; (m * geo_h() * 2) as usize];
+        let mut q8 = vec![0u8; (m * geo_h()) as usize];
         let mut sc = vec![0u8; (m * 4) as usize];
         for (i, &t) in toks.iter().enumerate() {
-            let row = &mut bi[(i as u64 * H * 2) as usize..((i as u64 + 1) * H * 2) as usize];
+            let row =
+                &mut bi[(i as u64 * geo_h() * 2) as usize..((i as u64 + 1) * geo_h() * 2) as usize];
             for e in 0..E as usize {
                 row[2 * e..2 * e + 2].copy_from_slice(&bf16(-8.0).to_le_bytes());
             }
@@ -186,13 +190,13 @@ pub fn run(hip: &HipThread, a: &Fn150Args<'_>) -> anyhow::Result<()> {
                 let v = 8.0 - 0.5 * k as f32;
                 row[2 * e..2 * e + 2].copy_from_slice(&bf16(v).to_le_bytes());
             }
-            q8[(i as u64 * H) as usize..((i as u64 + 1) * H) as usize]
-                .copy_from_slice(&xq[(t * H) as usize..((t + 1) * H) as usize]);
+            q8[(i as u64 * geo_h()) as usize..((i as u64 + 1) * geo_h()) as usize]
+                .copy_from_slice(&xq[(t * geo_h()) as usize..((t + 1) * geo_h()) as usize]);
             sc[i * 4..i * 4 + 4].copy_from_slice(&xas[(t * 4) as usize..(t * 4 + 4) as usize]);
         }
-        let bi_d = hip.malloc(m * H * 2)?;
+        let bi_d = hip.malloc(m * geo_h() * 2)?;
         hip.memcpy_h2d_blocking(&bi_d, &bi, &stream)?;
-        let q8_d = hip.malloc(m * H)?;
+        let q8_d = hip.malloc(m * geo_h())?;
         hip.memcpy_h2d_blocking(&q8_d, &q8, &stream)?;
         let sc_d = hip.malloc(m * 4)?;
         hip.memcpy_h2d_blocking(&sc_d, &sc, &stream)?;
@@ -270,9 +274,9 @@ pub fn run(hip: &HipThread, a: &Fn150Args<'_>) -> anyhow::Result<()> {
         for (n, adr, bytes) in &taps {
             dump(n, *adr, *bytes)?;
         }
-        dump("ids", rt.ids, m * 10 * 4)?;
+        dump("ids", rt.ids, m * u64::from(super::boot_geom().top_k) * 4)?;
         dump("pos", rt.pos, m * 10 * 4)?;
-        dump("out", out, m * H * 2)?;
+        dump("out", out, m * geo_h() * 2)?;
         let toks_u: Vec<u8> = toks
             .iter()
             .flat_map(|&t| (t as u32).to_le_bytes())

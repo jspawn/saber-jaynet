@@ -106,11 +106,14 @@ pub fn p43_ring(ring: u64, chunk: u32) -> u64 {
 /// One command of the pair: rank 0 sends it, both ranks apply it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum Cmd {
-    /// Prefill `ids` into cache `slot` from position `pos0` (0 = a new sequence).
+    /// Prefill `ids` into cache `slot` from position `pos0` (0 = a new sequence). INK-WAVE2 `wv`:
+    /// 0 = one chunk; 1 = a wavefront pair (the first `Eng::wv_ch` rows = chunk A, the rest = chunk
+    /// B, `pass_pair`); 2 = one chunk the wavefront's rule kept alone (counted on both ranks).
     Prefill {
         slot: u32,
         ids: Vec<u32>,
         pos0: u64,
+        wv: u8,
     },
     /// INK9 task 4: one decode step over every decoding sequence: rows (slot, token, position),
     /// run as ONE forward padded to the bucket (1 / 2 / 4 / 8; pad rows on the pad slot).
@@ -337,6 +340,39 @@ pub fn bgate_depth(ds: &[u64], agg: BAgg) -> u64 {
 
 /// INK38: the deepest batched depth `nb` live sequences can verify in one multi verify
 /// (`MV_ROWS` rows: nb x (K + 1) <= 32).
+/// INK-NSLOT: each sequence's verified depth for a heterogeneous round of `cap` rows: every
+/// sequence keeps its anchor row; the other `cap - B` rows go to the (sequence, depth) pairs with
+/// the largest running product of the drafts' top-1 probabilities (ties: the lower sequence, then
+/// the lower depth), a depth only after the one before it. `p[q]` = sequence q's drafts' top-1
+/// probabilities (its drafted depth = its length).
+pub fn het_depths(p: &[Vec<f32>], cap: u64) -> Vec<usize> {
+    let mut cand: Vec<(f32, usize, usize)> = Vec::new();
+    for (q, pq) in p.iter().enumerate() {
+        let mut c = 1.0f32;
+        for (j, &v) in pq.iter().enumerate() {
+            c *= if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            cand.push((c, q, j + 1));
+        }
+    }
+    cand.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut dep = vec![0usize; p.len()];
+    let mut budget = (cap as usize).saturating_sub(p.len());
+    for (_, q, j) in cand {
+        if budget == 0 {
+            break;
+        }
+        if dep[q] + 1 == j {
+            dep[q] = j;
+            budget -= 1;
+        }
+    }
+    dep
+}
+
 pub fn mv_depth_cap(nb: u64) -> u64 {
     (super::MV_ROWS / nb.max(1)).saturating_sub(1)
 }
@@ -386,6 +422,7 @@ pub fn scheduler_config_b(
 }
 
 /// INK43: [`scheduler_config_b`] with the served prefill chunk `chunk` (`--ink-p43 ch<N>`).
+#[cfg(test)]
 pub fn scheduler_config_ch(
     max_ctx: u32,
     seqs: u32,
@@ -393,6 +430,21 @@ pub fn scheduler_config_ch(
     batch: Option<u32>,
     w1: u32,
     chunk: u32,
+) -> anyhow::Result<SchedulerConfig> {
+    scheduler_config_wv(max_ctx, seqs, mtp, batch, w1, chunk, false)
+}
+
+/// INK-WAVE2: [`scheduler_config_ch`] + (`wv`) a second prefill rung of 2 x `chunk` rows that only a
+/// step with NO decoding sequence may take (`PrefillChunking::busy_max` = `chunk`): the executor cuts
+/// it back at the chunk grid ([`wv_plan`]), so every prompt's cut is the control's.
+pub fn scheduler_config_wv(
+    max_ctx: u32,
+    seqs: u32,
+    mtp: u32,
+    batch: Option<u32>,
+    w1: u32,
+    chunk: u32,
+    wv: bool,
 ) -> anyhow::Result<SchedulerConfig> {
     // 48 visits x (K + V) x 4 KV heads x 128 x bf16 a rank
     let kv = KvGeometry {
@@ -414,6 +466,9 @@ pub fn scheduler_config_ch(
         buckets.extend((1..=seqs).map(|b| Bucket::decode(b, w1, max_ctx, true)));
     }
     buckets.push(Bucket::prefill(chunk, max_ctx, true));
+    if wv {
+        buckets.push(Bucket::prefill(2 * chunk, max_ctx, true));
+    }
     let kv_tokens = u64::from(seqs) * u64::from(max_ctx);
     let mk = |gdn: u64| {
         SchedulerConfig::for_mock(
@@ -439,7 +494,60 @@ pub fn scheduler_config_ch(
             .clone()
             .with_rule(saber_sched::WidthRule::ByBatch(t));
     }
+    if wv {
+        c.prefill = c.prefill.clone().with_busy_max(chunk);
+    }
     Ok(c)
+}
+
+/// INK-WAVE2: the commands a served prefill step runs over its windows `cuts` (the step's rows cut at
+/// the prefix cache's reload / store points): each window cut again at the chunk grid (multiples of
+/// `ch` from position 0 = the control's cut, whose one rung is `ch`), and -- when `single` (the step's
+/// sequence is the only one admitted: no live decode, no other prompt) -- two consecutive pieces of one
+/// window as a wavefront pair when the first is a whole grid chunk and both hold >= `min` rows. A pair
+/// never crosses a window's end (a store cut). (start, end, `Cmd::Prefill::wv`); `ch` 0 = off (one
+/// command a window, as before).
+pub fn wv_plan(cuts: &[u64], ch: u64, single: bool, min: u64) -> Vec<(u64, u64, u8)> {
+    let mut out = Vec::new();
+    for wd in cuts.windows(2) {
+        let (s0, e0) = (wd[0], wd[1]);
+        if s0 >= e0 {
+            continue;
+        }
+        if ch == 0 {
+            out.push((s0, e0, 0));
+            continue;
+        }
+        let mut pc = Vec::new();
+        let mut a = s0;
+        while a < e0 {
+            let b = ((a / ch + 1) * ch).min(e0);
+            pc.push((a, b));
+            a = b;
+        }
+        if pc.len() == 1 {
+            out.push((s0, e0, 0));
+            continue;
+        }
+        let mut i = 0;
+        while i < pc.len() {
+            let (a, b) = pc[i];
+            if single
+                && i + 1 < pc.len()
+                && a % ch == 0
+                && b - a == ch
+                && ch >= min
+                && pc[i + 1].1 - pc[i + 1].0 >= min
+            {
+                out.push((a, pc[i + 1].1, 1));
+                i += 2;
+            } else {
+                out.push((a, b, 2));
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 struct Started {
@@ -447,7 +555,13 @@ struct Started {
     join: std::thread::JoinHandle<anyhow::Result<()>>,
 }
 
-fn start(f: &InkFlags, ckpt: &std::path::Path, port: u16, chunk: u32) -> anyhow::Result<Started> {
+fn start(
+    f: &InkFlags,
+    ckpt: &std::path::Path,
+    port: u16,
+    chunk: u32,
+    wv: bool,
+) -> anyhow::Result<Started> {
     use anyhow::Context;
     let tokenizer = Arc::new(
         saber_model::Tokenizer::from_file(ckpt.join("tokenizer.json"))
@@ -487,8 +601,15 @@ fn start(f: &InkFlags, ckpt: &std::path::Path, port: u16, chunk: u32) -> anyhow:
         Some(o) if mtp > 0 => u32::try_from(o.depth)?,
         _ => u32::try_from(mtp)?,
     };
-    let mut config =
-        scheduler_config_ch(ctx, f.ink_serve_seqs, u32::try_from(mtp)?, batch, w1, chunk)?;
+    let mut config = scheduler_config_wv(
+        ctx,
+        f.ink_serve_seqs,
+        u32::try_from(mtp)?,
+        batch,
+        w1,
+        chunk,
+        wv,
+    )?;
     let yield_steps = p54_yield(&f.ink54)?;
     if yield_steps > 0 {
         config.prefill = config.prefill.clone().with_yield_steps(yield_steps);
@@ -618,6 +739,11 @@ struct Eng<'a, 'f, 'h, 'm> {
     /// its embeddings buffer; `btap` = every prefill / decode taps the drafter (rank 0)
     mvgs: BTreeMap<(u64, u64), super::draft::VGraph>,
     last_m: Option<(u64, u64)>,
+    /// INK-NSLOT (`--ink-mtp-het`): the heterogeneous multi verify graphs by (B, rows), the last
+    /// one's key; `het` = the arm is on (a `VerifyM` of any layout takes them)
+    mvgs_h: BTreeMap<(u64, u64), super::draft::VGraph>,
+    last_mh: Option<(u64, u64)>,
+    het: bool,
     emb_m: u64,
     btap: bool,
     /// INK22 (`--ink-batch-append`): 0 = `each`, 1 = `graph`, 2 = `check`; the served context
@@ -635,6 +761,8 @@ struct Eng<'a, 'f, 'h, 'm> {
     /// the forward, the seam / last-row read, the drafter append of the LAST applied chunk
     p43_tr: bool,
     p43_t: [f64; 3],
+    /// INK-WAVE2 (`--ink-fuse ...,wv` served): the chunk a pair's A takes (rows), 0 = no pairs
+    wv_ch: u64,
 }
 
 /// INK11: what a decode step hands the sampler (rank 0).
@@ -645,6 +773,20 @@ struct DecOut {
 }
 
 impl Eng<'_, '_, '_, '_> {
+    /// INK-WAVE2: whether the card's law (`wv_pair_ok`) takes chunks of `ta` + `tb` rows of `slot`
+    /// at `pos0` as a pair (rank 0 asks before it sends one).
+    fn wv_pair(&self, slot: u32, pos0: u64, ta: u64, tb: u64) -> bool {
+        let fwd = Forward {
+            pos0,
+            graph: false,
+            slot: u64::from(slot),
+            batch: false,
+            sched: self.fw.sched.clone(),
+            ..*self.fw
+        };
+        self.wv_ch > 0 && ta == self.wv_ch && super::wv_pair_ok(self.c, &fwd, ta, tb)
+    }
+
     /// Apply one command; rank 0 gets the logits row (`VOCAB` f32), rank 1 nothing.
     /// Apply one command; rank 0 gets the logits rows (`VOCAB` f32 each: one for a prefill, one
     /// a live row for a decode step), rank 1 nothing.
@@ -660,6 +802,7 @@ impl Eng<'_, '_, '_, '_> {
                 slot,
                 ref ids,
                 pos0,
+                wv,
             } => {
                 let fwd = Forward {
                     pos0,
@@ -669,6 +812,27 @@ impl Eng<'_, '_, '_, '_> {
                     sched: self.fw.sched.clone(),
                     ..*self.fw
                 };
+                // INK-WAVE2: a pair = chunk A (the first `wv_ch` rows) + chunk B (the rest) on
+                // `pass_pair`; B's last row is the command's row
+                let pair = wv == 1;
+                if wv == 2 {
+                    self.c.wv_n[1] += 1;
+                }
+                let ta = if pair { self.wv_ch } else { ids.len() as u64 };
+                let tb = ids.len() as u64 - ta;
+                let fb = Forward {
+                    pos0: pos0 + ta,
+                    sched: self.fw.sched.clone(),
+                    ..fwd
+                };
+                if pair {
+                    anyhow::ensure!(
+                        self.wv_ch > 0 && super::wv_pair_ok(self.c, &fwd, ta, tb),
+                        "wv: a pair of {ta} + {tb} rows off its law on rank{}",
+                        self.rank
+                    );
+                }
+                let (ia, ib) = ids.split_at(ta as usize);
                 // INK13: rank 0 taps the chunk into the drafter's planes and appends its rows
                 let tap = self.tap && self.dr.is_some();
                 if tap {
@@ -681,14 +845,28 @@ impl Eng<'_, '_, '_, '_> {
                 // INK16: `--ink-first-token seam` -- the chunk's last row through the device seam
                 // (rank 0; rank 1 synchronises), the dense row only when the seam refuses
                 let (dense, seam) = if self.first_seam {
-                    let r = super::pass_lg(
-                        self.c,
-                        &fwd,
-                        self.pk,
-                        Some(&self.cache),
-                        ids,
-                        ids.len() as u64 - 1,
-                    );
+                    let r = if pair {
+                        super::pass_pair_lg(
+                            self.c,
+                            &fwd,
+                            &fb,
+                            self.pk,
+                            &self.cache,
+                            ia,
+                            ib,
+                            (ta - 1, tb - 1),
+                        )
+                        .map(|r| r.1)
+                    } else {
+                        super::pass_lg(
+                            self.c,
+                            &fwd,
+                            self.pk,
+                            Some(&self.cache),
+                            ids,
+                            ids.len() as u64 - 1,
+                        )
+                    };
                     self.c.tapdev = None;
                     let (lg, ld) = r?;
                     if self.p43_tr {
@@ -706,14 +884,28 @@ impl Eng<'_, '_, '_, '_> {
                     let o = self.outs(lg, ld, 1)?;
                     (o.dense, o.seam)
                 } else {
-                    let r = super::pass(
-                        self.c,
-                        &fwd,
-                        self.pk,
-                        Some(&self.cache),
-                        ids,
-                        ids.len() as u64 - 1,
-                    );
+                    let r = if pair {
+                        super::pass_pair(
+                            self.c,
+                            &fwd,
+                            &fb,
+                            self.pk,
+                            &self.cache,
+                            ia,
+                            ib,
+                            (ta - 1, tb - 1),
+                        )
+                        .map(|r| r.1)
+                    } else {
+                        super::pass(
+                            self.c,
+                            &fwd,
+                            self.pk,
+                            Some(&self.cache),
+                            ids,
+                            ids.len() as u64 - 1,
+                        )
+                    };
                     self.c.tapdev = None;
                     t43f = std::time::Instant::now();
                     (r?, Vec::new())
@@ -724,7 +916,12 @@ impl Eng<'_, '_, '_, '_> {
                     if pos0 == 0 {
                         d.reset_ctx();
                     }
-                    d.append(self.c, ids.len() as u64, pos0)?;
+                    // INK-WAVE2: a pair appends chunk by chunk (the control's appends; B's taps
+                    // landed `ta` rows into each plane)
+                    d.append(self.c, ta, pos0)?;
+                    if pair {
+                        d.append_from(self.c, tb, pos0 + ta, ta)?;
+                    }
                 }
                 if self.p43_tr {
                     self.c.hip.sync_stream(&self.c.stream)?;
@@ -849,27 +1046,32 @@ impl Eng<'_, '_, '_, '_> {
                     }
                 }
                 if self.graphs[bi].is_none() {
-                    self.c.hip.sync_stream(&self.c.stream)?;
-                    // INK20: under `--ink-mtp-batch` a decode step taps the drafter (rank 0) so
-                    // every sequence's context follows its committed rows
-                    if self.btap {
-                        if let Some(d) = self.dr.as_ref() {
-                            self.c.tapdev = Some((d.taps, d.tcap * D * 4));
+                    // INK-L2b: captured twice when its rows' reset floor was not yet learned (`l2_cap`)
+                    let (btap, bapp) = (self.btap, self.bapp);
+                    let (cache, emb_in, dr) = (&self.cache, self.emb_in, self.dr.as_ref());
+                    let (g, lg) = crate::inkling2_exec::l2_cap(self.c, |c| {
+                        c.hip.sync_stream(&c.stream)?;
+                        // INK20: under `--ink-mtp-batch` a decode step taps the drafter (rank 0) so
+                        // every sequence's context follows its committed rows
+                        if btap {
+                            if let Some(d) = dr {
+                                c.tapdev = Some((d.taps, d.tcap * D * 4));
+                            }
                         }
-                    }
-                    self.c
-                        .hip
-                        .begin_capture(&self.c.stream, saber_hip::StreamCaptureMode::ThreadLocal)?;
-                    self.c.reset(Reg::Pass)?;
-                    let cap = fwd.run(self.c, Some(&self.cache), self.emb_in, t, 0);
-                    self.c.tapdev = None;
-                    let capa = match (self.btap && self.bapp > 0, self.dr.as_ref()) {
-                        (true, Some(d)) => d.append_batch(self.c, t),
-                        _ => Ok(()),
-                    };
-                    let g = self.c.hip.end_capture(&self.c.stream)?;
-                    let (lg, _) = cap?;
-                    capa?;
+                        c.hip
+                            .begin_capture(&c.stream, saber_hip::StreamCaptureMode::ThreadLocal)?;
+                        c.reset(Reg::Pass)?;
+                        let cap = fwd.run(c, Some(cache), emb_in, t, 0);
+                        c.tapdev = None;
+                        let capa = match (btap && bapp > 0, dr) {
+                            (true, Some(d)) => d.append_batch(c, t),
+                            _ => Ok(()),
+                        };
+                        let g = c.hip.end_capture(&c.stream)?;
+                        let (lg, _) = cap?;
+                        capa?;
+                        Ok((g, lg))
+                    })?;
                     let e = self.c.hip.instantiate(&g)?;
                     println!(
                         "inkserve rank{}: b{bucket} decode graph captured ({} nodes)",
@@ -888,6 +1090,65 @@ impl Eng<'_, '_, '_, '_> {
                     self.fw.w.head.iter().map(|h| h.shape[0]).sum()
                 };
                 self.outs(lg, ld, n)
+            }
+            Cmd::VerifyM { ref rows } if self.het => {
+                // INK-NSLOT: B sequences of 1..8 rows each, one graph a (B, T)
+                let b = rows.len() as u64;
+                let t: u64 = rows.iter().map(|r| r.1.len() as u64).sum();
+                if self.seam && self.rank == 0 {
+                    let tb: Vec<u8> = (0..super::MV_ROWS as usize)
+                        .flat_map(|i| {
+                            let v = temps.get(i).copied().unwrap_or(1.0);
+                            (if v > 0.0 { v } else { 1.0 }).to_le_bytes()
+                        })
+                        .collect();
+                    self.c.write(self.seam_temp, &tb)?;
+                }
+                let key = (b, t);
+                if !self.mvgs_h.contains_key(&key) {
+                    let taps = if self.rank == 0 {
+                        self.dr.as_ref().map(|d| (d.taps, d.tcap * D * 4))
+                    } else {
+                        None
+                    };
+                    let vg = super::capture_mverify_h(
+                        self.c,
+                        self.fw,
+                        &self.cache,
+                        self.emb_m,
+                        b,
+                        t,
+                        taps,
+                    )?;
+                    println!(
+                        "inkserve rank{}: INKNSLOT multi verify {b} sequences x {t} rows graph captured ({} launches, {} nodes)",
+                        self.rank, vg.launches, vg.nodes
+                    );
+                    self.mvgs_h.insert(key, vg);
+                }
+                let ids: Vec<u32> = rows.iter().flat_map(|r| r.1.iter().copied()).collect();
+                let words = super::mvh_words(
+                    &rows
+                        .iter()
+                        .map(|r| (u64::from(r.0), r.2, r.1.len() as u64))
+                        .collect::<Vec<_>>(),
+                )?;
+                self.c.write(self.emb_m, &self.pk.embed_rows(&ids)?)?;
+                self.c.write(self.cache.rseq_m, &words)?;
+                let vg = &self.mvgs_h[&key];
+                self.c.hip.graph_launch(&vg.e, &self.c.stream)?;
+                let (lg, ld) = (vg.lg, vg.ld);
+                self.last_mh = Some(key);
+                self.outs(lg, ld, t as usize)
+            }
+            Cmd::CommitM { ref keeps } if self.het => {
+                let key = self
+                    .last_mh
+                    .take()
+                    .context("a commit without a multi verify")?;
+                let vg = &self.mvgs_h[&key];
+                super::commit_mverify_h(self.c, &self.cache, vg, key.0, keeps)?;
+                Ok(DecOut::default())
             }
             Cmd::VerifyM { ref rows } => {
                 let b = rows.len() as u64;
@@ -1203,6 +1464,9 @@ pub(super) fn rank_serve(
         first_seam: false,
         mvgs: BTreeMap::new(),
         last_m: None,
+        mvgs_h: BTreeMap::new(),
+        last_mh: None,
+        het: f.ink_mtp_het > 0,
         emb_m: 0,
         btap: false,
         bapp: 0,
@@ -1213,7 +1477,50 @@ pub(super) fn rank_serve(
         pc_sync: f.ink_prefix_cache_sync,
         p43_tr: f.ink_p43_trace,
         p43_t: [0.0; 3],
+        wv_ch: 0,
     };
+    // INK-WAVE2: the served wavefront (`wv`): pairs of two grid chunks when the card holds the
+    // second arena and the wire (a one-card plane / a stood-down wire cleared `wv` already)
+    if eng.c.fuse & super::FUSE_WV != 0 {
+        let why = if peer.is_none() {
+            Some("one card".to_string())
+        } else if eng.c.pass2.cap == 0 || eng.c.dw.is_none() {
+            Some("no DMA wire / no second arena".to_string())
+        } else if u64::from(chunk) > super::P55_ROWS
+            || u64::from(chunk) < super::DW_MIN_ROWS.max(super::HG_MIN_ROWS)
+        {
+            Some(format!(
+                "the served chunk {chunk} is off the pair's {}..={} rows",
+                super::DW_MIN_ROWS.max(super::HG_MIN_ROWS),
+                super::P55_ROWS
+            ))
+        } else if f.ink_serve_ctx < 2 * u64::from(chunk) {
+            Some(format!(
+                "--ink-serve-ctx {} holds no pair of {chunk}-row chunks",
+                f.ink_serve_ctx
+            ))
+        } else {
+            None
+        };
+        match why {
+            None => {
+                eng.wv_ch = u64::from(chunk);
+                let (free, total) = eng.c.hip.mem_info()?;
+                println!(
+                    "INKWAVE serve rank{rank}: pairs of 2 x {chunk} rows ON (a lone prefill, no live decode, never \
+                     across a prefix-cache store cut; the scheduler's 2 x {chunk} rung only while nothing decodes); \
+                     second arena {} MiB live; {:.2} of {:.2} GiB used after the KV ({:.2} GiB free)",
+                    (eng.c.pass2.cap + eng.c.visit2.cap) >> 20,
+                    (total - free) as f64 / f64::from(1 << 30),
+                    total as f64 / f64::from(1 << 30),
+                    free as f64 / f64::from(1 << 30)
+                );
+            }
+            Some(w) => {
+                println!("INKWAVE STAND DOWN rank{rank} serve: {w}; every chunk runs alone");
+            }
+        }
+    }
     // INK13: the drafter (`--ink-mtp K`): rank 0 holds its weights + one owner sequence's
     // context; both ranks hold the verify history buffer (192 convs x [3 + 8 rows] a verify)
     // INK33: 1..7 (the block drafter's 7 mask rows; the verify chunk's 8 rows); 2 = the default
@@ -1357,6 +1664,43 @@ pub(super) fn rank_serve(
     } else if !f.ink_mtp_bgate.is_empty() && f.ink_mtp_bgate != "off" && rank == 0 {
         println!("inkserve: --ink-mtp-bgate STANDS DOWN (no batched speculation)");
     }
+    // INK-NSLOT (`--ink-mtp-het`): the heterogeneous round's row budget (0 = off)
+    let het_cap = if batch && f.ink_mtp_het > 0 {
+        ensure!(
+            (2..=super::MV_ROWS).contains(&f.ink_mtp_het),
+            "--ink-mtp-het {}: 2..=32 rows",
+            f.ink_mtp_het
+        );
+        // the DFlash2 drafter (rank 0, loaded below) is checked at its first round: only its
+        // walk reports every sequence's top-1 probabilities (`drafts_multi_conf` refuses others)
+        if rank == 0 {
+            println!(
+                "INKNSLOT boot: --ink-mtp-het {} ON (batched rounds draft 7, {} verify rows spread by the running-product top-1 probability; table {}; the default since INK-NSLOTFLIP, `{}` = the rollback)",
+                f.ink_mtp_het,
+                f.ink_mtp_het,
+                f.ink_mtp_batch,
+                crate::inkling2::INKNSLOT_CONTROL
+            );
+        }
+        f.ink_mtp_het
+    } else {
+        if rank == 0 {
+            if f.ink_mtp_het > 0 {
+                println!(
+                    "INKNSLOT boot: --ink-mtp-het {} STANDS DOWN (no batched speculation)",
+                    f.ink_mtp_het
+                );
+            } else {
+                println!(
+                    "INKNSLOT boot: --ink-mtp-het 0 off (uniform batched depth, table {}; the default is `--ink-mtp-batch {} --ink-mtp-het {}`)",
+                    f.ink_mtp_batch,
+                    crate::inkling2::DEFAULT_INK_MTP_BATCH,
+                    crate::inkling2::DEFAULT_INK_MTP_HET
+                );
+            }
+        }
+        0
+    };
     let mut bg_stat = [0u64; 8];
     let mut bg_rows = 0u64;
     let mut g_stat = [0u64; 8];
@@ -1384,7 +1728,12 @@ pub(super) fn rank_serve(
                 draft_dir,
                 &w.head[0],
                 f.ink_serve_ctx,
-                u64::from(chunk),
+                // INK-WAVE2: a pair's taps (B's land `chunk` rows into each plane)
+                if eng.wv_ch > 0 {
+                    2 * u64::from(chunk)
+                } else {
+                    u64::from(chunk)
+                },
                 &{
                     let mut o = super::draft::DraftOpt::of(
                         f.draft_vocab(),
@@ -1492,7 +1841,7 @@ pub(super) fn rank_serve(
     }
     let port = f.ink_serve.context("--ink-serve")?;
     let ckpt = pk.ckpt.clone();
-    let st = start(f, &ckpt, port, chunk)?;
+    let st = start(f, &ckpt, port, chunk, eng.wv_ch > 0)?;
     let sampler = Sampler::new();
     let mut slot_of: BTreeMap<SeqId, (u32, u64)> = BTreeMap::new();
     let mut free_slots: Vec<u32> = (0..n as u32).rev().collect();
@@ -1810,20 +2159,40 @@ pub(super) fn rank_serve(
                                     store_at = None;
                                 }
                             }
-                            for wd in cuts.windows(2) {
-                                let (s0, e0) = (wd[0], wd[1]);
-                                if s0 >= e0 {
-                                    continue;
+                            // INK-WAVE2: the windows' commands (a wavefront pair only for the
+                            // lone admitted sequence: no live decode, no other prompt)
+                            let plan = wv_plan(
+                                &cuts,
+                                eng.wv_ch,
+                                slot_of.len() == 1,
+                                super::DW_MIN_ROWS.max(super::HG_MIN_ROWS),
+                            );
+                            for (s0, e0, mut wv) in plan {
+                                if wv == 1 && !eng.wv_pair(slot, s0, eng.wv_ch, e0 - s0 - eng.wv_ch)
+                                {
+                                    // the card's law refused the pair: its chunks alone
+                                    wv = 2;
                                 }
-                                let cmd = Cmd::Prefill {
-                                    slot,
-                                    ids: sl.input[(s0 - pos) as usize..(e0 - pos) as usize]
-                                        .to_vec(),
-                                    pos0: s0,
-                                };
-                                send(&cmd)?;
-                                row = eng.apply2(&cmd, &[ftemp]);
-                                ran = true;
+                                let mut sub = vec![(s0, e0, wv)];
+                                if wv == 2 && e0 - s0 > eng.wv_ch.max(1) {
+                                    let m = s0 + eng.wv_ch;
+                                    sub = vec![(s0, m, 2), (m, e0, 2)];
+                                }
+                                for (a0, b0, w0) in sub {
+                                    let cmd = Cmd::Prefill {
+                                        slot,
+                                        ids: sl.input[(a0 - pos) as usize..(b0 - pos) as usize]
+                                            .to_vec(),
+                                        pos0: a0,
+                                        wv: w0,
+                                    };
+                                    send(&cmd)?;
+                                    row = eng.apply2(&cmd, &[ftemp]);
+                                    ran = true;
+                                    if row.is_err() {
+                                        break;
+                                    }
+                                }
                                 if row.is_err() {
                                     break;
                                 }
@@ -2128,7 +2497,12 @@ pub(super) fn rank_serve(
                         .unwrap_or(0)
                         .min(mk)
                         // INK38: K up to 7 -- the round fits one multi verify (<= 32 rows)
-                        .min(mv_depth_cap(dec.len() as u64));
+                        // INK-NSLOT: the heterogeneous round drafts 7 and spreads <= 32 rows
+                        .min(if het_cap > 0 {
+                            7
+                        } else {
+                            mv_depth_cap(dec.len() as u64)
+                        });
                     let nb = dec.len();
                     let sig: Vec<(u32, u64, u32)> = dec
                         .iter()
@@ -2146,7 +2520,21 @@ pub(super) fn rank_serve(
                         }
                         pending_m = None;
                         pending = None;
-                        if let Some((prod, tau, dmin, agg)) = bgate {
+                        if het_cap > 0 {
+                            // INK-NSLOT: each sequence's depth from the round's row budget
+                            let dc = d.drafts_multi_conf(eng.c, nb as u64, kk)?;
+                            let deps = het_depths(
+                                &dc.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(),
+                                het_cap,
+                            );
+                            for &v in &deps {
+                                bg_stat[v.min(7)] += 1;
+                            }
+                            dc.into_iter()
+                                .zip(&deps)
+                                .map(|((t, _), &v)| t.into_iter().take(v).collect::<Vec<u32>>())
+                                .collect::<Vec<_>>()
+                        } else if let Some((prod, tau, dmin, agg)) = bgate {
                             // INK38: every sequence's gated depth, ONE depth for the round
                             let dc = d.drafts_multi_conf(eng.c, nb as u64, kk)?;
                             let ds: Vec<u64> = dc
@@ -2162,10 +2550,18 @@ pub(super) fn rank_serve(
                             d.drafts_multi(eng.c, nb as u64, kk)?
                         }
                     };
-                    // INK38: the verified depth (the gate may cut the drafted K)
-                    let kd = drafts.first().map_or(kk, |v| v.len() as u64);
-                    let w = kd + 1;
-                    bg_rows += nb as u64 * w;
+                    // INK38: the verified depth (the gate may cut the drafted K); INK-NSLOT: each
+                    // sequence's own (its first row and the round's rows; uniform: q (K + 1))
+                    let offs: Vec<usize> = drafts
+                        .iter()
+                        .scan(0usize, |a, v| {
+                            let o = *a;
+                            *a += v.len() + 1;
+                            Some(o)
+                        })
+                        .collect();
+                    let trows: usize = drafts.iter().map(|v| v.len() + 1).sum();
+                    bg_rows += trows as u64;
                     // INK32: a sequence with a copy proposal verifies it in its K rows (the rest
                     // of the K, if the copy is shorter, keep the drafter's tail)
                     let mut drafts = drafts;
@@ -2194,8 +2590,9 @@ pub(super) fn rank_serve(
                         .collect();
                     let temps: Vec<f32> = dec
                         .iter()
-                        .flat_map(|&(i, ..)| {
-                            std::iter::repeat_n(seam_temperature(&b.slots[i].sampling), w as usize)
+                        .zip(&vrows)
+                        .flat_map(|(&(i, ..), v)| {
+                            std::iter::repeat_n(seam_temperature(&b.slots[i].sampling), v.1.len())
                         })
                         .collect();
                     let cmd = Cmd::VerifyM {
@@ -2211,7 +2608,7 @@ pub(super) fn rank_serve(
                         let ids = &vrows[q].1;
                         let (mut newt, mut lps) = (Vec::new(), Vec::new());
                         for a in 0..ids.len() {
-                            let row = q * w as usize + a;
+                            let row = offs[q] + a;
                             let mut ss = sl.sampling.clone();
                             ss.position += a as u64;
                             let pick = if eng.seam {
@@ -2256,21 +2653,20 @@ pub(super) fn rank_serve(
                             .iter()
                             .enumerate()
                             .map(|(q, &(_, slot, _, pos))| {
-                                (slot as usize, u64::from(keeps[q]), pos, q as u64 * w)
+                                (slot as usize, u64::from(keeps[q]), pos, offs[q] as u64)
                             })
                             .collect();
                         if eng.bapp > 0 {
                             // INK22: the round's kept rows (rows q * w + a, a < keep) in ONE
                             // captured append (`check`: + INK20's eager append, compared)
-                            let mut tab: Vec<Option<(usize, u64, bool)>> =
-                                vec![None; nb * w as usize];
+                            let mut tab: Vec<Option<(usize, u64, bool)>> = vec![None; trows];
                             for &(sl, t, p, r0) in &ap {
                                 for a in 0..t {
                                     tab[(r0 + a) as usize] = Some((sl, p + a, a + 1 == t));
                                 }
                             }
                             d.write_atab(eng.c, &tab)?;
-                            d.append_batch_graph(eng.c, nb as u64 * w)?;
+                            d.append_batch_graph(eng.c, trows as u64)?;
                             if eng.bapp == 2 {
                                 let mut got = Vec::new();
                                 for &(sl, t, p, _) in &ap {
@@ -2339,8 +2735,10 @@ pub(super) fn rank_serve(
                         let (newt, lps) = std::mem::take(&mut results[q]);
                         let keep = u64::from(keeps[q]);
                         emitted.push((sl.seq, keep));
+                        // INK-NSLOT: a sequence's own drafted depth (uniform: the round's K)
+                        let kq = (offs.get(q + 1).copied().unwrap_or(trows) - offs[q] - 1) as u64;
                         e[1] += keep;
-                        e[2] += kd;
+                        e[2] += kq;
                         slot_of.insert(sl.seq, (slot, pos + keep));
                         let lp = if lps.iter().all(Option::is_some) {
                             Some(lps.into_iter().flatten().collect())
@@ -2350,7 +2748,7 @@ pub(super) fn rank_serve(
                         out[i] = crate::flashnext::serve::seq_step_k(
                             sl.seq,
                             newt,
-                            u32::try_from(kd)?,
+                            u32::try_from(kq)?,
                             u32::try_from(keep - 1)?,
                             lp,
                         );
@@ -2616,6 +3014,11 @@ pub(super) fn rank_serve(
                 "INK38 mtp bgate: batched rounds by verified depth 0..7 {bg_stat:?}, {bg_rows} verify rows"
             );
         }
+        if het_cap > 0 {
+            println!(
+                "INKNSLOT het: sequences by verified depth 0..7 {bg_stat:?}, {bg_rows} verify rows (cap {het_cap})"
+            );
+        }
         let mut cols: Vec<Vec<f64>> = (0..4)
             .map(|j| m_time.iter().map(|r| r[j]).collect())
             .collect();
@@ -2785,6 +3188,89 @@ mod tests {
     }
 
     #[test]
+    fn inkwave2_the_pair_policy() {
+        let (ch, m) = (2048u64, 512u64);
+        // off: one command a window, as before
+        assert_eq!(wv_plan(&[0, 2048], 0, true, m), vec![(0, 2048, 0)]);
+        assert_eq!(wv_plan(&[0, 4096], 0, true, m), vec![(0, 4096, 0)]);
+        // a single chunk -> no pair (and not counted)
+        assert_eq!(wv_plan(&[0, 2048], ch, true, m), vec![(0, 2048, 0)]);
+        assert_eq!(wv_plan(&[4096, 5000], ch, true, m), vec![(4096, 5000, 0)]);
+        // the lone prefill, two grid chunks -> a pair
+        assert_eq!(wv_plan(&[0, 4096], ch, true, m), vec![(0, 4096, 1)]);
+        assert_eq!(wv_plan(&[4096, 6656], ch, true, m), vec![(4096, 6656, 1)]);
+        // live decode / another prompt (not single) -> the chunks alone, counted
+        assert_eq!(
+            wv_plan(&[0, 4096], ch, false, m),
+            vec![(0, 2048, 2), (2048, 4096, 2)]
+        );
+        // a store cut -> no pair across it (each window alone)
+        assert_eq!(
+            wv_plan(&[0, 2048, 4096], ch, true, m),
+            vec![(0, 2048, 0), (2048, 4096, 0)]
+        );
+        assert_eq!(
+            wv_plan(&[0, 3000, 4096], ch, true, m),
+            vec![(0, 3000, 1), (3000, 4096, 0)]
+        );
+        // a reload's start off the grid: the grid cut (= the control's), the short head alone
+        assert_eq!(
+            wv_plan(&[1000, 4096], ch, true, m),
+            vec![(1000, 2048, 2), (2048, 4096, 2)]
+        );
+        // a tail under the pair's floor runs alone
+        assert_eq!(
+            wv_plan(&[0, 2300], ch, true, m),
+            vec![(0, 2048, 2), (2048, 2300, 2)]
+        );
+        // every plan's pieces = the control's grid cut
+        for cuts in [
+            vec![0u64, 4096],
+            vec![0, 3000, 4096],
+            vec![1000, 4096],
+            vec![0, 2300],
+        ] {
+            let mut b: Vec<u64> = wv_plan(&cuts, ch, true, m)
+                .iter()
+                .flat_map(|&(a, e, w)| {
+                    if w == 1 {
+                        vec![a, a + ch, e]
+                    } else {
+                        vec![a, e]
+                    }
+                })
+                .collect();
+            b.dedup();
+            let mut want: Vec<u64> = cuts.clone();
+            want.extend(
+                (1..4)
+                    .map(|k| k * ch)
+                    .filter(|g| *g > cuts[0] && *g < *cuts.last().unwrap()),
+            );
+            want.sort_unstable();
+            want.dedup();
+            assert_eq!(b, want, "{cuts:?}");
+        }
+        // the scheduler: the 2 x chunk rung only while nothing decodes
+        let c = scheduler_config_wv(33792, 1, 7, None, 7, 2048, true).unwrap();
+        assert_eq!(c.prefill.room(true), 2048);
+        assert_eq!(c.prefill.room(false), u32::MAX);
+        assert_eq!(
+            c.prefill.chunk_for(16000u32.min(c.prefill.room(false))),
+            Some((4096, 4096))
+        );
+        assert_eq!(
+            c.prefill.chunk_for(16000u32.min(c.prefill.room(true))),
+            Some((2048, 2048))
+        );
+        assert_eq!(c.prefill.chunk_for(3000), Some((3000, 4096)));
+        let o = scheduler_config_wv(33792, 1, 7, None, 7, 2048, false).unwrap();
+        assert_eq!(o, scheduler_config_ch(33792, 1, 7, None, 7, 2048).unwrap());
+        assert_eq!(o.prefill.max_chunk(), 2048);
+        assert_eq!(o.prefill.room(false), u32::MAX);
+    }
+
+    #[test]
     fn ink43_the_chunk_lever_parses_and_the_ring_holds_the_window_plus_the_chunk() {
         assert_eq!(
             p43_opts(crate::inkling2::DEFAULT_INK43).unwrap(),
@@ -2879,6 +3365,31 @@ mod tests {
         assert!(mtp_gate("prod:1.5:2").is_err());
     }
 
+    /// INK-NSLOT: the heterogeneous row spread -- every sequence keeps its anchor, the budget goes
+    /// to the largest running products (ties: lower sequence, lower depth), never a depth before
+    /// the one below it; a cap at or above every row verifies everything; INK-NSLOTFLIP: the arm
+    /// is the default (24 rows).
+    #[test]
+    fn inknslot_the_heterogeneous_spread_follows_the_running_product() {
+        assert_eq!(crate::inkling2::InkFlags::default().ink_mtp_het, 24);
+        let p = vec![
+            vec![0.9, 0.9, 0.9, 0.1, 0.9, 0.9, 0.9],
+            vec![0.2, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            vec![1.0, 1.0, 0.5, 0.5, 0.5, 0.5, 0.5],
+        ];
+        // 3 anchors + 5 rows: 1.0 1.0 (seq 2), 0.9 0.81 0.729 (seq 0)
+        assert_eq!(het_depths(&p, 8), vec![3, 0, 2]);
+        // + 0.5 (seq 2 d3), then 0.25 vs 0.2 x 1.0 ties broken by value
+        assert_eq!(het_depths(&p, 10), vec![3, 0, 4]);
+        assert_eq!(het_depths(&p, 3), vec![0, 0, 0]);
+        assert_eq!(het_depths(&p, 32), vec![7, 7, 7]);
+        let u = vec![vec![1.0; 7]; 8];
+        let d = het_depths(&u, 24);
+        assert_eq!(d.iter().sum::<usize>(), 16);
+        assert_eq!(d, vec![7, 7, 2, 0, 0, 0, 0, 0]);
+        assert_eq!(het_depths(&[vec![f32::NAN; 7]], 4), vec![3]);
+    }
+
     #[test]
     fn ink38_the_batched_depth_reaches_7_within_32_rows_and_the_bgate_is_an_arm() {
         assert_eq!(
@@ -2935,9 +3446,12 @@ mod tests {
     #[test]
     fn ink22_arm_c_is_the_serve_default_and_every_flag_has_its_control() {
         let f = crate::inkling2::InkFlags::default();
-        assert_eq!(f.ink_mtp_batch, "2:2,4:2,8:2");
+        // INK-NSLOTFLIP: INK22's `2:2,4:2,8:2` is now the rollback (`INKNSLOT_CONTROL`)
+        assert_eq!(f.ink_mtp_batch, "2:7,4:7,8:7");
+        assert_eq!(f.ink_mtp_het, 24);
+        assert_eq!(crate::inkling2::INKNSLOT_CONTROL_BATCH, "2:2,4:2,8:2");
         assert_eq!(f.ink_draft_mm, "wmma");
-        assert_eq!(f.ink_fuse, "all17,cl8,r1");
+        assert_eq!(f.ink_fuse, "all17,cl8,r1,p30,l1,mq,l2,gv,g2,mg,dw,wv,fr");
         assert_eq!(f.ink_batch_plain, "rel,first3");
         assert_eq!(f.ink_batch_append, "graph,pfmm");
         let o = super::super::draft::DraftOpt::of(0, "sk", "w8").unwrap();
@@ -2969,6 +3483,9 @@ mod tests {
             .collect();
         let c = T::parse_from(argv).f;
         assert_eq!(c.ink_mtp_batch, "off");
+        // INK-NSLOTFLIP: the het default rides the table; `off` = no batched round, so the het
+        // arm stands down at the boot (it never reaches a multi verify) and INK26 rolls it back
+        assert_eq!(batch_table(&c.ink_mtp_batch).unwrap(), vec![]);
         assert_eq!(c.ink_draft_mm, "base");
         assert_eq!(c.ink_fuse, "all17");
         assert_eq!(c.ink_batch_plain, "first2");
@@ -3084,8 +3601,57 @@ mod tests {
             crate::inkling2::INK34_MTP_CONTROL,
             "--ink-mtp 2 --ink-mtp-gate off"
         );
-        // the batched table is unchanged
-        assert_eq!(crate::inkling2::DEFAULT_INK_MTP_BATCH, "2:2,4:2,8:2");
+        // the batched table: INK-NSLOTFLIP's depth-7 table (INK22's `2:2,4:2,8:2` = the rollback)
+        assert_eq!(crate::inkling2::DEFAULT_INK_MTP_BATCH, "2:7,4:7,8:7");
+        assert_eq!(crate::inkling2::INKNSLOT_CONTROL_BATCH, "2:2,4:2,8:2");
+    }
+
+    /// INK-NSLOTFLIP: `--ink-mtp-batch 2:7,4:7,8:7 --ink-mtp-het 24` is the default (clap ==
+    /// `InkFlags::default()`), the table's K covers 7 at every live count (the scheduler's depth-7
+    /// reservation: the INK48 null test), 24 rows fit one multi verify; `INKNSLOT_CONTROL` parses
+    /// back to INK22's uniform depth-2 table with the het arm off; INK22 / INK26's controls still
+    /// spell `--ink-mtp-batch off` (no batched round: the het arm never runs).
+    #[test]
+    fn inknslotflip_het24_is_the_default_and_inknslot_control_rolls_it_back() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct T {
+            #[command(flatten)]
+            f: crate::inkling2::InkFlags,
+        }
+        let d = T::parse_from(["t"]).f;
+        assert_eq!(d, crate::inkling2::InkFlags::default());
+        assert_eq!(
+            (d.ink_mtp_batch.as_str(), d.ink_mtp_het),
+            ("2:7,4:7,8:7", 24)
+        );
+        assert_eq!(crate::inkling2::DEFAULT_INK_MTP_HET, 24);
+        let t = batch_table(&d.ink_mtp_batch).unwrap();
+        assert_eq!(t, vec![(2, 7), (4, 7), (8, 7)]);
+        assert!(t.iter().all(|e| e.1 == 7));
+        assert!((2..=super::super::MV_ROWS).contains(&d.ink_mtp_het));
+        let argv: Vec<&str> = std::iter::once("t")
+            .chain(crate::inkling2::INKNSLOT_CONTROL.split_whitespace())
+            .collect();
+        let c = T::parse_from(argv).f;
+        assert_eq!(
+            (c.ink_mtp_batch.as_str(), c.ink_mtp_het),
+            ("2:2,4:2,8:2", 0)
+        );
+        assert_eq!(c.ink_mtp_batch, crate::inkling2::INKNSLOT_CONTROL_BATCH);
+        // the rollback changes nothing else
+        let c0 = crate::inkling2::InkFlags {
+            ink_mtp_batch: d.ink_mtp_batch.clone(),
+            ink_mtp_het: d.ink_mtp_het,
+            ..c.clone()
+        };
+        assert_eq!(c0, d);
+        for ctl in [
+            crate::inkling2::INK22_CONTROL,
+            crate::inkling2::INK26_CONTROL,
+        ] {
+            assert!(ctl.contains("--ink-mtp-batch off"), "{ctl}");
+        }
     }
 
     /// The template renders the oracle's prompt ids (host-only; skips without the checkpoint).

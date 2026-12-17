@@ -20,8 +20,34 @@ use super::store::PackRecs;
 
 /// The additional pack file's stem (per rank directory).
 pub const STEM: &str = "mtp_x4";
-/// Routed MTP experts per EP rank.
+/// Routed MTP experts per EP rank at Flash-Next's geometry (512 / 2); a boot reads [`eloc`].
 pub const ELOC: u32 = 256;
+
+/// QW4-WP6e: routed MTP experts per EP rank of a model with `experts` routed experts (the slab's
+/// EP split, TP = 2: Flash-Next 256 = [`ELOC`], Qwen4 128); the shared expert is at entry `eloc`.
+#[must_use]
+pub const fn eloc_for(experts: u32) -> u32 {
+    experts / 2
+}
+
+/// QW4-WP6e: [`eloc_for`] at the boot geometry.
+#[must_use]
+pub fn eloc() -> u32 {
+    eloc_for(super::boot_geom().experts)
+}
+
+/// QW4-WP6e: rank `rank`'s slab entries at `eloc` routed experts a rank: `(entry, record stem)`,
+/// entry `i` = expert `eloc rank + i`, the shared expert at entry `eloc` on rank 0 only.
+#[must_use]
+pub fn entries(rank: u32, eloc: u32) -> Vec<(usize, String)> {
+    let mut v: Vec<(usize, String)> = (0..eloc)
+        .map(|i| (i as usize, stem(Some(rank * eloc + i))))
+        .collect();
+    if rank == 0 {
+        v.push((eloc as usize, stem(None)));
+    }
+    v
+}
 /// The six sub-records in grouped-table order (gate_up then down; w, ws, wref).
 pub const SUBS: [&str; 6] = [
     "gate_up.w",
@@ -66,8 +92,9 @@ pub fn rank_bytes(pack: &std::path::Path, rank: u32) -> anyhow::Result<u64> {
 }
 
 /// Upload `rank`'s slab (every record == its sha256) and build the grouped tables: entry `i` (the
-/// rank's local expert `256 rank + i`) at `3 i .. 3 i + 3`, the shared expert at entry 256 on rank
-/// 0 (rank 1's stays 0, the trunk's EP convention). Returns `(gate_up, down)` host tables.
+/// rank's local expert `eloc rank + i`) at `3 i .. 3 i + 3`, the shared expert at entry `eloc` on
+/// rank 0 (rank 1's stays 0, the trunk's EP convention; QW4-WP6e: `eloc` = [`eloc`], the boot
+/// geometry's, Flash-Next 256, Qwen4 128). Returns `(gate_up, down)` host tables.
 pub fn tables(
     p: &PackRecs,
     rank: u32,
@@ -85,13 +112,9 @@ pub fn tables(
         );
     }
     let mut slab = vec![0u8; bytes as usize];
-    let mut entries: Vec<(usize, String)> = (0..ELOC)
-        .map(|i| (i as usize, stem(Some(rank * ELOC + i))))
-        .collect();
-    if rank == 0 {
-        entries.push((ELOC as usize, stem(None)));
-    }
-    let mut rel = vec![[0u64; 6]; ELOC as usize + 1];
+    let eloc = eloc();
+    let entries = entries(rank, eloc);
+    let mut rel = vec![[0u64; 6]; eloc as usize + 1];
     for (i, s) in &entries {
         for (k, sub) in SUBS.iter().enumerate() {
             let name = format!("{s}.{sub}");
@@ -109,7 +132,7 @@ pub fn tables(
         }
     }
     let base = o.up(hip, st, &slab)?;
-    let n = ELOC as usize + 1;
+    let n = eloc as usize + 1;
     let (mut gu, mut dn) = (vec![0u64; 3 * n], vec![0u64; 3 * n]);
     for (i, _) in &entries {
         for k in 0..3 {
@@ -233,6 +256,13 @@ pub fn tables_tp2(
     hip: &HipThread,
     st: &Stream,
 ) -> anyhow::Result<(Vec<u64>, Vec<u64>)> {
+    // QW4-WP6e: the half slab is Flash-Next's whole-record law (`xsplit::{HIDDEN, INTER}`, 512
+    // experts); another geometry runs the EP slab (`--fn-mtp-split ep`, the default)
+    ensure!(
+        super::boot_geom().is_flashnext(),
+        "--fn-mtp-split tp2: the half slab is Flash-Next's record law; {} runs --fn-mtp-split ep",
+        super::boot_geom().family.model_type()
+    );
     for r in 0..2 {
         doc(p, r)?;
     }
@@ -306,5 +336,56 @@ mod tests {
         assert_eq!(stem(Some(300)), "mtp.layer.0.expert.300.x4");
         assert_eq!(stem(None), "mtp.layer.0.shared_expert.x4");
         assert_eq!(SUBS[3], "down.w");
+    }
+
+    /// QW4-WP6e: the slab's EP entries by geometry -- Flash-Next (512 experts) resolves EXACTLY as
+    /// the fixed `ELOC` did (256 a rank, shared at 256 on rank 0); Qwen4 (256) is 128 a rank with
+    /// the shared expert at entry 128 on rank 0 (WP2d's host law), and when the served pack is on
+    /// this box its `mtp_x4.json` names exactly these stems (rank 0: 0..127 + shared, rank 1:
+    /// 128..255).
+    #[test]
+    fn qw4_mtp_slab_entries_follow_the_geometry() {
+        assert_eq!(eloc_for(512), ELOC);
+        for r in 0..2u32 {
+            let e = entries(r, eloc_for(512));
+            // the pre-WP6e construction, verbatim
+            let mut old: Vec<(usize, String)> = (0..ELOC)
+                .map(|i| (i as usize, stem(Some(r * ELOC + i))))
+                .collect();
+            if r == 0 {
+                old.push((ELOC as usize, stem(None)));
+            }
+            assert_eq!(e, old, "Flash-Next rank {r}");
+        }
+        assert_eq!(eloc_for(256), 128);
+        let q0 = entries(0, 128);
+        assert_eq!(q0.len(), 129);
+        assert_eq!(q0[127].1, stem(Some(127)));
+        assert_eq!(q0[128], (128, stem(None)));
+        let q1 = entries(1, 128);
+        assert_eq!(q1.len(), 128);
+        assert_eq!(q1[0].1, stem(Some(128)));
+        assert_eq!(q1[127].1, stem(Some(255)));
+        let pack = std::path::Path::new("/mnt/nvme/saber-packs/qwen4-35b-macaq-tp2-trunk8");
+        for r in 0..2u32 {
+            let f = pack.join(format!("rank{r}/{STEM}.json"));
+            let Ok(t) = std::fs::read_to_string(&f) else {
+                continue;
+            };
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+            let mut have: Vec<String> = v["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x["name"].as_str().unwrap().to_string())
+                .collect();
+            have.sort();
+            let mut want: Vec<String> = entries(r, 128)
+                .iter()
+                .flat_map(|(_, s)| SUBS.iter().map(move |k| format!("{s}.{k}")))
+                .collect();
+            want.sort();
+            assert_eq!(have, want, "{}", f.display());
+        }
     }
 }

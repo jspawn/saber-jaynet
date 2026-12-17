@@ -69,6 +69,8 @@ pub enum MemcpyKind {
     DeviceToDevice = 3,
     /// `hipMemcpyDefault` -- inferred from the pointers' address ranges.
     Default = 4,
+    /// `hipMemcpyDeviceToDeviceNoCU` -- hardware SDMA copy with zero CU contention (ROCm HIP).
+    DeviceToDeviceNoCU = 1024,
 }
 
 /// `hipStreamCreateWithFlags` flags.
@@ -233,6 +235,8 @@ type FnDeviceSynchronize = unsafe extern "C" fn() -> c_int;
 type FnStreamWaitEvent = unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> c_int;
 type FnStreamWaitValue32 =
     unsafe extern "C" fn(*mut c_void, *mut c_void, u32, c_uint, u32) -> c_int;
+type FnStreamWriteValue32 = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, c_uint) -> c_int;
+type FnStreamIsCapturing = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
 type FnMemcpyPeerAsync =
     unsafe extern "C" fn(*mut c_void, c_int, *const c_void, c_int, usize, *mut c_void) -> c_int;
 type FnIpcGetMemHandle = unsafe extern "C" fn(*mut IpcMemHandle, *mut c_void) -> c_int;
@@ -308,6 +312,8 @@ pub(crate) struct Lib {
     stream_query: FnPtrIn,
     stream_wait_event: FnStreamWaitEvent,
     stream_wait_value32: FnStreamWaitValue32,
+    stream_write_value32: FnStreamWriteValue32,
+    stream_is_capturing: FnStreamIsCapturing,
 
     event_create_with_flags: FnEventCreateWithFlags,
     event_record: FnEventRecord,
@@ -411,6 +417,8 @@ impl Lib {
             stream_query: load!(lib, soname, "hipStreamQuery"),
             stream_wait_event: load!(lib, soname, "hipStreamWaitEvent"),
             stream_wait_value32: load!(lib, soname, "hipStreamWaitValue32"),
+            stream_write_value32: load!(lib, soname, "hipStreamWriteValue32"),
+            stream_is_capturing: load!(lib, soname, "hipStreamIsCapturing"),
 
             event_create_with_flags: load!(lib, soname, "hipEventCreateWithFlags"),
             event_record: load!(lib, soname, "hipEventRecord"),
@@ -845,6 +853,37 @@ impl Lib {
         self.check("hipStreamWaitValue32", unsafe {
             (self.stream_wait_value32)(s, ptr, value, 0, mask)
         })
+    }
+
+    /// `hipStreamWriteValue32(s, ptr, value, 0)`: the COMMAND PROCESSOR writes `value` to the
+    /// 4-byte word at `ptr` once every command queued before it on `s` has completed (DMA-WIRE:
+    /// the ready / peer-flag / ack words of [`crate::DmaWire`]; FN72b's CP-written words).
+    ///
+    /// # Safety
+    /// `s` must be a live stream from this runtime and `ptr` a device-visible 4-byte word (local
+    /// or a peer's, peer access enabled) that outlives the write.
+    pub(crate) unsafe fn stream_write_value32(
+        &self,
+        _c: &Ctx,
+        s: *mut c_void,
+        ptr: *mut c_void,
+        value: u32,
+    ) -> Result<()> {
+        self.check("hipStreamWriteValue32", unsafe {
+            (self.stream_write_value32)(s, ptr, value, 0)
+        })
+    }
+
+    /// `hipStreamIsCapturing`: whether `s` is in a graph capture (status != None).
+    ///
+    /// # Safety
+    /// `s` must be a live stream from this runtime.
+    pub(crate) unsafe fn stream_is_capturing(&self, _c: &Ctx, s: *mut c_void) -> Result<bool> {
+        let mut st: c_int = 0;
+        self.check("hipStreamIsCapturing", unsafe {
+            (self.stream_is_capturing)(s, &mut st)
+        })?;
+        Ok(st != 0)
     }
 
     pub(crate) fn event_create(&self, _c: &Ctx, flags: EventFlags) -> Result<*mut c_void> {

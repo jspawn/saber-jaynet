@@ -131,6 +131,14 @@ impl Ov112 {
     }
 
     /// The tier end's route log for a step of `m` rows, if this step queued it (consumed).
+    pub fn discard_log(&mut self, m: u32) {
+        if let Some(p) = self.pend.as_mut() {
+            if p.log_m == Some(m) {
+                p.log_m = None;
+            }
+        }
+    }
+
     pub fn take_log(&mut self, m: u32) -> Option<Vec<u8>> {
         let p = self.pend.as_mut()?;
         if p.log_m != Some(m) {

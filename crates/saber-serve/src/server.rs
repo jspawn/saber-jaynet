@@ -47,9 +47,27 @@ pub enum ServeError {
     Io(#[from] std::io::Error),
 }
 
+/// axum's default request-body cap (2 MiB): the floor of [`body_limit`].
+pub const BODY_LIMIT_FLOOR: usize = 2 << 20;
+
+/// Request-body bytes a context token is given by [`body_limit`]: a token-id prompt is at most
+/// 8 B a token in JSON (`248045, `), a text prompt ~4 B (escapes included), with room for the
+/// rest of the request.
+pub const BODY_BYTES_PER_TOKEN: usize = 16;
+
+/// QW4-WP6d: the request-body cap at `max_model_len` -- `max(2 MiB, 16 B x max_model_len)`. axum's
+/// fixed 2 MiB default refused (413 + a connection reset mid-upload) any prompt past ~270k token
+/// ids, so a 1M-context boot could not be SENT a 1M prompt; every boot of <= 131,072 context keeps
+/// the 2 MiB cap exactly.
+#[must_use]
+pub fn body_limit(max_model_len: usize) -> usize {
+    BODY_LIMIT_FLOOR.max(max_model_len.saturating_mul(BODY_BYTES_PER_TOKEN))
+}
+
 /// The whole `/v1` surface.
 pub fn router(state: Arc<ServerState>) -> Router {
     let auth = state.auth.clone();
+    let limit = body_limit(state.limits.max_model_len);
     let r = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
@@ -58,6 +76,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/v1/requests", get(recent_requests))
         .route("/health", get(health))
         .route("/metrics", get(metrics))
+        .layer(axum::extract::DefaultBodyLimit::max(limit))
         .with_state(state);
     // Bearer keys, only when configured (off by default).
     match auth {
@@ -294,7 +313,16 @@ fn sampling_from_chat(
     // `ChatCompletionRequest.to_sampling_params` fills an omitted temperature, top_p,
     // top_k, min_p or repetition_penalty from `default_sampling_params` — the merged
     // `generation_config.json` — NOT from OpenAI's defaults. Prod's are 0.7 / 0.95 / 20.
-    let defaults = state.default_sampling;
+    // QW4-WP5: the Qwen4 plane's defaults follow the request's effort (the card's two sets).
+    let (defaults, presence_default) = match &state.qwen4 {
+        Some(plane) => {
+            let effort = crate::qwen4::effort_of(&chat_kwargs(state, req))
+                .unwrap_or(saber_model::qwen4chat::Effort::High);
+            let (d, p, _) = plane.for_effort(effort);
+            (d, p)
+        }
+        None => (state.default_sampling, 0.0),
+    };
     let top_k = req.top_k.unwrap_or(i64::from(defaults.top_k));
     if !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&top_k) {
         return Err(ApiError::bad_request(
@@ -347,7 +375,7 @@ fn sampling_from_chat(
         seed: req.seed.map(|s| s as u64),
         logprobs: logprobs.map(|v| v as i32),
         prompt_logprobs: req.prompt_logprobs.map(|v| v as i32),
-        presence_penalty: f64_to_f32(req.presence_penalty, 0.0),
+        presence_penalty: f64_to_f32(req.presence_penalty, presence_default),
         frequency_penalty: f64_to_f32(req.frequency_penalty, 0.0),
         repetition_penalty: f64_to_f32(req.repetition_penalty, defaults.repetition_penalty),
         ignore_eos: req.ignore_eos.unwrap_or(false),
@@ -399,6 +427,8 @@ fn sampling_from_completion(
 /// outlives the handler that read the request.
 #[derive(Debug, Clone)]
 struct ParseSpec {
+    /// QW4-WP5: the Qwen4 plane's parser answers.
+    qwen4: bool,
     profile: crate::parse::compose::ParserProfile,
     tools: Option<Vec<Value>>,
     tool_choice: Option<Value>,
@@ -408,14 +438,24 @@ struct ParseSpec {
 
 impl ParseSpec {
     fn new(state: &ServerState, req: &ChatCompletionRequest, kwargs: &Map<String, Value>) -> Self {
-        Self {
-            profile: state.parser_profile(),
-            tools: req.tools.clone(),
-            tool_choice: req.tool_choice.clone(),
-            enable_thinking: kwargs
+        // QW4-WP5: on the Qwen4 plane thinking is "the effort is not off" (an invalid pair is
+        // refused by the encoder before any reply is parsed).
+        let enable_thinking = match &state.qwen4 {
+            Some(_) => !matches!(
+                crate::qwen4::effort_of(kwargs),
+                Ok(saber_model::qwen4chat::Effort::Off)
+            ),
+            None => kwargs
                 .get("enable_thinking")
                 .and_then(Value::as_bool)
                 .unwrap_or(state.default_enable_thinking),
+        };
+        Self {
+            qwen4: state.qwen4.is_some(),
+            profile: state.parser_profile(),
+            tools: req.tools.clone(),
+            tool_choice: req.tool_choice.clone(),
+            enable_thinking,
             drop_tokens: state.drop_tokens.clone(),
         }
     }
@@ -431,6 +471,9 @@ impl ParseSpec {
 
     /// One choice's parser; `None` when the server runs no parser (the reply is the raw text).
     fn parser(&self) -> Option<ServeParser> {
+        if self.qwen4 {
+            return ServeParser::new_qwen4(&self.profile, &self.shape());
+        }
         ServeParser::new(&self.profile, &self.shape())
     }
 }
@@ -932,9 +975,17 @@ pub(crate) fn chat_kwargs(state: &ServerState, req: &ChatCompletionRequest) -> M
     // not only the parser: a request that does not say renders with `enable_thinking=false`. The
     // default-on server (every 27B boot) leaves the kwargs as sent.
     if !state.default_enable_thinking {
-        kwargs
-            .entry("enable_thinking")
-            .or_insert(Value::Bool(false));
+        if state.qwen4.is_some() {
+            // QW4-WP5: Qwen4's off is an EFFORT; a request that names neither control gets it
+            // (an injected `enable_thinking=false` would conflict with a requested effort).
+            if !kwargs.contains_key("enable_thinking") && !kwargs.contains_key("reasoning_effort") {
+                kwargs.insert("reasoning_effort".into(), Value::String("off".into()));
+            }
+        } else {
+            kwargs
+                .entry("enable_thinking")
+                .or_insert(Value::Bool(false));
+        }
     }
     kwargs
 }
@@ -1022,6 +1073,14 @@ fn render_chat_ids_unguarded(
         .add_generation_prompt
         .or_else(|| kwargs.get("add_generation_prompt").and_then(Value::as_bool))
         .unwrap_or(true);
+    // QW4-WP5: a segment-tokenizing renderer hands back the ids itself.
+    if let Some(ids) =
+        state
+            .renderer
+            .render_ids(messages, req.tools.as_deref(), add_gen, kwargs)
+    {
+        return Ok((ids?, None, None));
+    }
     let prompt = state
         .renderer
         .render(messages, req.tools.as_deref(), add_gen, kwargs)?;
@@ -1114,7 +1173,14 @@ async fn chat_completions(
         state.metrics.record_image_refusal(r.label);
         r.error
     };
-    let extracted = crate::images::extract(&req.messages, &state.vision).map_err(refuse)?;
+    // QW4-WP5: the Qwen4 encoder renders tool results in call order, so its images are
+    // collected in THAT order (each pad meets its own pixels).
+    let q4_order = state
+        .qwen4
+        .as_ref()
+        .and_then(|_| saber_model::qwen4chat::encoder::media_order(&req.messages));
+    let source = q4_order.as_ref().unwrap_or(&req.messages);
+    let extracted = crate::images::extract(source, &state.vision).map_err(refuse)?;
     let images = match &extracted {
         None => None,
         Some(e) => {
@@ -1129,7 +1195,7 @@ async fn chat_completions(
             Some((l.batch, l.tokens))
         }
     };
-    let messages = extracted.as_ref().map_or(&req.messages, |e| &e.messages);
+    let messages = extracted.as_ref().map_or(source, |e| &e.messages);
     let (mut prompt_ids, system_len, conversation_len) =
         render_chat_ids_with_conversation(&state, messages, &req, &kwargs, images.is_none())?;
     if let Some((_, tokens)) = &images {
@@ -1137,7 +1203,17 @@ async fn chat_completions(
         prompt_ids = saber_vision_input::expand_image_pads(&prompt_ids, tokens)
             .map_err(|e| refuse(e.into()))?;
     }
-    let params = sampling_from_chat(&req, &state)?;
+    let mut params = sampling_from_chat(&req, &state)?;
+    // QW4-WP5: a Qwen4 request that names no budget gets the card's (reasoning + response, or
+    // the response alone with the effort off) when the context leaves more than that.
+    if let (Some(plane), None) = (&state.qwen4, params.max_tokens) {
+        let effort =
+            crate::qwen4::effort_of(&kwargs).unwrap_or(saber_model::qwen4chat::Effort::High);
+        let cap = plane.for_effort(effort).2;
+        if state.limits.max_model_len.saturating_sub(prompt_ids.len()) > cap {
+            params.max_tokens = Some(cap);
+        }
+    }
     params.check_context(prompt_ids.len(), state.limits)?;
 
     // One submission, whatever `n` is. The request is a **sequence group**: the engine

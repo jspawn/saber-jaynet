@@ -4,9 +4,9 @@ arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_qsa124.hip"
 source_sha256 = "a2aebfe2778c36576503b1c301d8e29353a49c0ed40d7eb8e064b3d35c6c04f0"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "26ca5bb41698f67b09173391fd69a1d05323d3d9df8797c45ca2aa72a308a2ec"
+build_hash = "0baec0b9dae99a5a6cc96980e907fd8cd38f7edad27dd5b0f7f30e19a9acef58"
 hsaco = "flashnext_qsa124.hsaco"
-hsaco_sha256 = "95662ca2b46b823a837ac7fc5e962d39db05e4ff197115bcfbb45cfafee60351"
+hsaco_sha256 = "11a87900cba0dac827f31b53efb51099959089d9cc8683abff1cd11b3d235bad"
 
 [[kernel]]
 name = "fn124_cmp_u32"
@@ -50,9 +50,9 @@ symbol = "fn124_qsa_attn_prefill_h256_gqa12_fp8kv_skip.kd"
 kernarg_segment_size = 424
 kernarg_segment_align = 8
 group_segment_fixed_size = 54016
-private_segment_fixed_size = 16
-vgpr_count = 240
-sgpr_count = 31
+private_segment_fixed_size = 0
+vgpr_count = 231
+sgpr_count = 36
 wavefront_size = 32
 max_flat_workgroup_size = 768
 
@@ -74,9 +74,9 @@ symbol = "fn124_qsa_attn_prefill_h256_gqa12_fp8kv_skipctl.kd"
 kernarg_segment_size = 424
 kernarg_segment_align = 8
 group_segment_fixed_size = 54016
-private_segment_fixed_size = 16
-vgpr_count = 240
-sgpr_count = 32
+private_segment_fixed_size = 0
+vgpr_count = 231
+sgpr_count = 36
 wavefront_size = 32
 max_flat_workgroup_size = 768
 

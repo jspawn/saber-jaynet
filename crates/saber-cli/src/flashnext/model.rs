@@ -11,7 +11,7 @@ use anyhow::{ensure, Context};
 use saber_hip::{DevicePtr, HipThread, Stream};
 use saber_mem::xtier::XtierHeader;
 
-use super::exec::{HcW, LayerW, MixerW, PleW, H};
+use super::exec::{geo_h, HcW, LayerW, MixerW, PleW};
 use super::store::{Ckpt, PackRecs};
 
 pub const P: &str = "model.language_model.";
@@ -273,7 +273,7 @@ pub fn mtp_weights(
         let mut b = p.raw(0, n)?;
         b.extend(p.raw(1, n)?);
         ensure!(
-            b.len() as u64 == H * H * 2,
+            b.len() as u64 == geo_h() * geo_h() * 2,
             "{n}: both halves = [2560, 2560]"
         );
         Ok(b)
@@ -329,7 +329,9 @@ pub fn mtp_weights(
         st,
         &src.get(&format!("{pre}mlp.shared_expert_gate.weight"))?,
     )?;
-    let eloc = 256u64;
+    // QW4-WP6b: the EP half at the boot geometry (Flash-Next 512 / 2 = 256; Qwen4 256 / 2 = 128 --
+    // a fixed 256 made rank 0 look for rank 1's expert 128 and rank 1 for expert 256)
+    let eloc = u64::from(super::boot_geom().experts) / 2;
     let b = |v: &[u64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
     if x.slab4() {
         // FN110: the MXFP4 records (the tier's native form) at three pointers an entry, the
@@ -346,7 +348,7 @@ pub fn mtp_weights(
             fce,
             fch,
             lw: LayerW {
-                l: 48,
+                l: super::boot_geom().mtp_index(),
                 ahc,
                 mhc,
                 mixer,
@@ -412,7 +414,7 @@ pub fn mtp_weights(
         )?;
     }
     let lw = LayerW {
-        l: 48,
+        l: super::boot_geom().mtp_index(),
         ahc,
         mhc,
         mixer,
@@ -520,7 +522,7 @@ pub fn embed_half(
 ) -> anyhow::Result<(EmbedHalf, u64, u64)> {
     let b = p.raw(rank, &format!("{P}embed_tokens.weight"))?;
     ensure!(
-        b.len() as u64 == 124_160 * H * 2,
+        b.len() as u64 == 124_160 * geo_h() * 2,
         "embed half: {} B",
         b.len()
     );
@@ -551,6 +553,7 @@ pub fn embed_half(
 /// k, v concatenated along N -- the preshuffled `[N/16, K*16]` rows and the `[N/128, K/128]` scales
 /// both concatenate) + the out / o projection. The QSA prefix's bf16 source records are checked
 /// equal to the merged bf16 record's rows (the order the W8 prefix replaces).
+#[allow(clippy::too_many_arguments)]
 pub fn trunk8_layer(
     p: &PackRecs,
     rank: u32,
@@ -559,9 +562,38 @@ pub fn trunk8_layer(
     st: &Stream,
     l: u32,
     drop: bool,
+    ov: Option<&super::trunk8i::Overlay>,
 ) -> anyhow::Result<super::exec::T8W> {
     use super::trunk8::names;
     let pre = format!("{P}layers.{l}.");
+    // I8-TRUNK-B2: (int8 weight, f32 row scales, N) of the overlay records `srcs` at depth `k`,
+    // concatenated along N (16-row preshuffled blocks concatenate as the e4m3 ones do)
+    let up_i8 = |o: &mut Owned, ov: &super::trunk8i::Overlay, srcs: &[String], k: u64| {
+        let (mut w, mut s, mut n) = (Vec::new(), Vec::new(), 0u64);
+        for src in srcs {
+            let wb = ov.get(&format!("{src}.i8r.w"))?;
+            let sb = ov.get(&format!("{src}.i8r.ws"))?;
+            let rn = wb.len() as u64 / k;
+            ensure!(
+                rn * k == wb.len() as u64 && rn % 64 == 0 && sb.len() as u64 == rn * 4,
+                "{src}.i8r: [{rn}, {k}] int8 + [{rn}] f32 row scales ({} B)",
+                sb.len()
+            );
+            n += rn;
+            w.extend(wb);
+            s.extend(sb);
+        }
+        anyhow::Ok((o.up(hip, st, &w)?, o.up(hip, st, &s)?, n))
+    };
+    let signs = |o: &mut Owned, ov: &super::trunk8i::Overlay, g: &str, k: u64| {
+        let b = ov.get(g)?;
+        ensure!(
+            b.len() as u64 == k * 4,
+            "{g}: {} B (want f32 [{k}])",
+            b.len()
+        );
+        o.up(hip, st, &b)
+    };
     // (weight, scales, N) of the records `srcs` at depth `k`, concatenated along N
     let up2 = |o: &mut Owned, srcs: &[String], k: u64| -> anyhow::Result<(u64, u64, u64)> {
         let (mut w, mut s, mut n) = (Vec::new(), Vec::new(), 0u64);
@@ -585,29 +617,56 @@ pub fn trunk8_layer(
         }
         Ok((o.up(hip, st, &w)?, o.up(hip, st, &s)?, n))
     };
+    // QW4-WP6: the out / o projections' K a rank at the boot geometry (`tp ∈ {1, 2}`)
+    let g = super::boot_geom();
+    let tp_u = u64::from(p.tp());
+    let k_gdn = u64::from(g.gdn_v_heads * g.gdn_v_dim) / tp_u;
+    let k_qsa = u64::from(g.attn_heads * g.head_dim) / tp_u;
     if l % 4 == 3 {
         let a = format!("{pre}self_attn.");
         let qkv: Vec<String> = ["q_proj", "k_proj", "v_proj"]
             .iter()
             .map(|n| format!("{a}{n}.weight"))
             .collect();
-        // the merged bf16 record's prefix rows ARE q|gate, k, v (the W8 rows replace them)
-        let merged = p.raw(rank, &format!("{a}qkv_idx.weight"))?;
-        let mut cat = Vec::new();
-        for n in &qkv {
-            cat.extend(p.raw(rank, n)?);
-        }
-        ensure!(
-            merged.len() > cat.len() && merged[..cat.len()] == cat[..],
-            "layer {l}: qkv_idx's prefix != q|k|v (the W8 prefix order)"
-        );
-        let (w, s, n) = up2(o, &qkv, H)?;
-        let (wo, so, _) = up2(o, &[format!("{a}o_proj.weight")], 3072)?;
-        // FN61e: the merged record's rows past q|k|v (the indexer) as their own upload
-        let sfx = if drop {
-            o.up(hip, st, &merged[cat.len()..])?
+        // Option A native FITQ / EXL3: read the indexer suffix directly without materializing dropped bf16 qkv_idx.
+        let sfx_bytes = if p.fitq().is_some() || p.exl3().is_some() {
+            if drop {
+                Some(p.raw(rank, &format!("{a}indexer.index_qk_proj.weight"))?)
+            } else {
+                None
+            }
         } else {
-            0
+            // the merged bf16 record's prefix rows ARE q|gate, k, v (the W8 rows replace them)
+            let merged = p.raw(rank, &format!("{a}qkv_idx.weight"))?;
+            let mut cat = Vec::new();
+            for n in &qkv {
+                cat.extend(p.raw(rank, n)?);
+            }
+            ensure!(
+                merged.len() > cat.len() && merged[..cat.len()] == cat[..],
+                "layer {l}: qkv_idx's prefix != q|k|v (the W8 prefix order)"
+            );
+            drop.then(|| merged[cat.len()..].to_vec())
+        };
+        let ((w, s, n), (wo, so, _), sg, sgo) = if let Some(ov) = ov {
+            (
+                up_i8(o, ov, &qkv, geo_h())?,
+                up_i8(o, ov, &[format!("{a}o_proj.weight")], k_qsa)?,
+                signs(o, ov, &super::trunk8i::group_in(l, true), geo_h())?,
+                signs(o, ov, &super::trunk8i::group_out(l, true), k_qsa)?,
+            )
+        } else {
+            (
+                up2(o, &qkv, geo_h())?,
+                up2(o, &[format!("{a}o_proj.weight")], k_qsa)?,
+                0,
+                0,
+            )
+        };
+        // FN61e: the merged record's rows past q|k|v (the indexer) as their own upload
+        let sfx = match sfx_bytes {
+            Some(b) => o.up(hip, st, &b)?,
+            None => 0,
         };
         Ok(super::exec::T8W {
             w,
@@ -616,10 +675,24 @@ pub fn trunk8_layer(
             wo,
             so,
             sfx,
+            sg,
+            sgo,
         })
     } else {
-        let (w, s, n) = up2(o, &[format!("layer.{l}.gdn.in_proj_qkvz.w")], H)?;
-        let (wo, so, _) = up2(o, &[format!("{pre}linear_attn.out_proj.weight")], 3072)?;
+        let srcs = (
+            [format!("layer.{l}.gdn.in_proj_qkvz.w")],
+            [format!("{pre}linear_attn.out_proj.weight")],
+        );
+        let ((w, s, n), (wo, so, _), sg, sgo) = if let Some(ov) = ov {
+            (
+                up_i8(o, ov, &srcs.0, geo_h())?,
+                up_i8(o, ov, &srcs.1, k_gdn)?,
+                signs(o, ov, &super::trunk8i::group_in(l, false), geo_h())?,
+                signs(o, ov, &super::trunk8i::group_out(l, false), k_gdn)?,
+            )
+        } else {
+            (up2(o, &srcs.0, geo_h())?, up2(o, &srcs.1, k_gdn)?, 0, 0)
+        };
         // FN61e: in_proj_ba (the merged GDN row's bf16 suffix) as its own upload
         let sfx = if drop {
             o.up(
@@ -637,6 +710,8 @@ pub fn trunk8_layer(
             wo,
             so,
             sfx,
+            sg,
+            sgo,
         })
     }
 }
@@ -656,10 +731,46 @@ pub fn trunk8_head(
     ))
 }
 
+/// WS-7: this rank's rotated int8 (`plain8`) head from the `trunk8i` overlay (vocab half):
+/// `(preshuffled int8 weight, f32 row scales, f32 head.in signs)`.
+pub fn trunk8i_head(
+    ov: &super::trunk8i::Overlay,
+    o: &mut Owned,
+    hip: &HipThread,
+    st: &Stream,
+) -> anyhow::Result<(u64, u64, u64)> {
+    trunk8i_head_tp(ov, o, hip, st, 2)
+}
+
+/// Rotated int8 (`plain8`) head from the `trunk8i` overlay for `tp ∈ {1, 2}`:
+/// `(preshuffled int8 weight, f32 row scales, f32 head.in signs)`.
+pub fn trunk8i_head_tp(
+    ov: &super::trunk8i::Overlay,
+    o: &mut Owned,
+    hip: &HipThread,
+    st: &Stream,
+    tp: u32,
+) -> anyhow::Result<(u64, u64, u64)> {
+    let w = ov.get("lm_head.weight.i8r.w")?;
+    let ws = ov.get("lm_head.weight.i8r.ws")?;
+    let sg = ov.get("signs.head.in")?;
+    let v_loc = super::exec::VOCAB / u64::from(tp);
+    ensure!(
+        w.len() as u64 == v_loc * geo_h()
+            && ws.len() as u64 == v_loc * 4
+            && sg.len() as u64 == geo_h() * 4,
+        "trunk8i head (tp={tp}): w {} B, ws {} B, sg {} B",
+        w.len(),
+        ws.len(),
+        sg.len()
+    );
+    Ok((o.up(hip, st, &w)?, o.up(hip, st, &ws)?, o.up(hip, st, &sg)?))
+}
+
 /// The head rows of this rank (TP=1: all 248,320; TP=2: the rank's vocab half).
 pub fn head(src: &Src<'_>, o: &mut Owned, hip: &HipThread, st: &Stream) -> anyhow::Result<u64> {
     let b = src.get("lm_head.weight")?;
-    ensure!(b.len() as u64 % (H * 2) == 0, "lm_head rows");
+    ensure!(b.len() as u64 % (geo_h() * 2) == 0, "lm_head rows");
     o.up(hip, st, &b)
 }
 

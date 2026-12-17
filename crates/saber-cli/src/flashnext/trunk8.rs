@@ -87,9 +87,12 @@ fn dropped_by_class(v: &serde_json::Value) -> anyhow::Result<Vec<(String, u64)>>
             n += 1;
         }
     }
+    // QW4-WP6: at the boot geometry (Flash-Next 36 x 2 + 12 x 4 = 120; Qwen4 30 x 2 + 10 x 4)
+    let g = super::boot_geom();
+    let (gdn, qsa) = (g.gdn_layers(), g.qsa_layers());
     ensure!(
-        n == 120,
-        "{n} dropped bf16 trunk records (want 36 x 2 + 12 x 4)"
+        n == 2 * u64::from(gdn) + 4 * u64::from(qsa),
+        "{n} dropped bf16 trunk records (want {gdn} x 2 + {qsa} x 4)"
     );
     Ok(by.into_iter().collect())
 }
@@ -129,7 +132,16 @@ fn head_bf16_of(v: &serde_json::Value) -> anyhow::Result<(String, u64)> {
 /// resident on the card. Returns (codes `[n, ROW_BYTES]`, S `[n, NG]` bf16, ZS `[n, NG]` bf16) in
 /// the card pack's layout.
 pub fn int2_pack_host(w: &[u8]) -> anyhow::Result<[Vec<u8>; 3]> {
-    use saber_kernels::fn33::{quant_row, K, NG, ROW_BYTES};
+    int2_pack_host_at(w, super::exec::geo_h() as usize)
+}
+
+/// QW4-WP6: [`int2_pack_host`] at hidden `k` (the boot hidden; Flash-Next's 2,560 is FN61g's
+/// pack exactly: `quant_row_at` == `quant_row` there).
+pub fn int2_pack_host_at(w: &[u8], k: usize) -> anyhow::Result<[Vec<u8>; 3]> {
+    use saber_kernels::fn33::{ng_at, quant_row_at, row_bytes_at};
+    #[allow(non_snake_case)]
+    let (K, NG, ROW_BYTES) = (k, ng_at(k), row_bytes_at(k));
+    let quant_row = quant_row_at;
     let rb = 2 * K;
     ensure!(
         !w.is_empty() && w.len() % rb == 0,
@@ -281,7 +293,9 @@ pub fn build(src: &Path, out: &Path) -> anyhow::Result<[(usize, u64); 2]> {
                 .collect();
             ensure!(shape.len() == 2, "{name}: shape {shape:?}");
             let (n, k) = (shape[0], shape[1]);
-            if !fits(n, k) {
+            // The HC mixers are FN108's hc8 member, never trunk8 (Flash-Next's never fit the
+            // 128 x 128 tile; Qwen4's [256, 8192] / [8192, 256] do: kept bf16 by family, QW4-WP3).
+            if !fits(n, k) || fam == "hc" {
                 kept.push(name.to_string());
                 continue;
             }

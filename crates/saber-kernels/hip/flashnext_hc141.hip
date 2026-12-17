@@ -15,9 +15,26 @@ __device__ __forceinline__ float ld(const __bf16 *p) { return (float)*p; }
 __device__ __forceinline__ floatx8 vg_wmma(bf16x8 a, bf16x8 b, floatx8 c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 }
+__device__ __forceinline__ void hc141_lds_bar() {
+#ifdef FN_GEOM_QW4
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+  __syncthreads();
+#endif
+}
 union FnVec8 { uint4 u4; __bf16 h[8]; bf16x8 v; };
 
 // ------------------------------------------------------------------------------ constants
+// QW4-WP2b: THE GEOMETRY. Flash-Next's is the default and its every symbol compiles to the same
+// instructions as before this block existed (ISA-diffed); a translation unit that defines
+// FN_GEOM_QW4 before including this file (crates/saber-kernels/hip/*_qw4.hip) gets Qwen4-35B-A3B's
+// 4 x 2,048 at rank 256: 256 + 4 columns = 17 column tiles (16 lora + 1 inject), partial stride
+// 272. The cfg knobs below carry each geometry's A-slab chunk / ring depth (kw % KC == 0 at the
+// sps the cfg serves, (KC / 16) % PF == 0); the cfg NAMES (waves x tiles) are the same in both,
+// only gridDim.z (G = ceil(tiles / (NW x T))) and these chunk sizes differ.
+#ifndef FN_GEOM_QW4
 #define FN_H 2560                  // hidden per stream
 #define FN_S 4                     // hc_count
 #define FN_W (FN_H * FN_S)         // 10,240
@@ -26,6 +43,28 @@ union FnVec8 { uint4 u4; __bf16 h[8]; bf16x8 v; };
 #define FN_PSTR 336                // partial row stride (21 column tiles x 16)
 #define FN_A_WAVES 7               // down: 21 tiles = 3 per wave
 #define FN_A_TPW 3
+#define FN_KC1 320                 // the 320-chunk cfgs (m1w3t1*, m2w7t3, m2w21t1): kw 640 at sps 4
+#define FN_PF1 10                  //   their ring (half a chunk)
+#define FN_PF1Q 20                 //   m1w3t1q's ring (the whole chunk)
+#define FN_KC2 640                 // the 640-chunk cfgs (m1w7t1*): kw 1,280 at sps 2
+#define FN8_UG 80                  // the hc8 up's scale group along K (K / 4, FN108's law)
+#define FN8_UGS 5                  //   in 16-k steps
+#else
+#define FN_H 2048                  // hidden per stream
+#define FN_S 4                     // hc_count
+#define FN_W (FN_H * FN_S)         // 8,192
+#define FN_R 256                   // hc_lowrank
+#define FN_NI 4                    // injection logits
+#define FN_PSTR 272                // partial row stride (17 column tiles x 16)
+#define FN_A_WAVES 7               // down (FN5 control arm): 21 slots >= 17 tiles (dead slots clamp)
+#define FN_A_TPW 3
+#define FN_KC1 256                 // kw 512 at sps 4 (and 256 / 1,024 / 2,048 at sps 8 / 2 / 1)
+#define FN_PF1 8
+#define FN_PF1Q 16
+#define FN_KC2 512                 // kw 1,024 at sps 2
+#define FN8_UG 64                  // K / 4 = 64 (hc8::group: K < 1,024 -> K / 4)
+#define FN8_UGS 4
+#endif
 
 // ------------------------------------------------------------------------------ exp / sigmoid
 // hc_ref.hexp, op for op: clamp, Cody-Waite with a 16-bit ln2_hi, degree-7 Horner, ldexpf. The
@@ -626,7 +665,7 @@ __device__ __forceinline__ void fn_hc8_up2s_body(
       for (int mf = 0; mf < MF; ++mf) af[u][mf] = *(const bf16x8 *)(ap[mf] + (h + u) * 16);
       {
         const uint2 c = *(const uint2 *)(cp + (h + u) * 16);
-        wf[u] = fn8_deq(c.x, c.y, sp[((h + u) * 16 + kh) / 80]);
+        wf[u] = fn8_deq(c.x, c.y, sp[((h + u) * 16 + kh) / FN8_UG]);
       }
     }
 #pragma unroll
@@ -645,7 +684,7 @@ __device__ __forceinline__ void fn_hc8_up2s_body(
       const float xn = bf(tt + tt * wcol);
       s_p[s][rl][lane & 15] = fn_sigmoid(g) * xn;
     }
-  __syncthreads();
+  hc141_lds_bar();
 #pragma unroll
   for (int it = 0; it < MB * 16 / NT; ++it) {
     const int idx = it * NT + tid, rl = idx >> 4, cc = idx & 15, r = m0 + rl;
@@ -764,7 +803,7 @@ __device__ __forceinline__ void fn_hc8_up2p_body(
     for (int s = 0; s < FN_S; ++s) {
       const uint2 c = *(const uint2 *)(cp0 + (long)s * FN_H * FN_R + ks * 16);
       wv[s] = make_uint4(c.x, c.y,
-                         __float_as_uint(sp0[s * FN_H * 4 + (ks * 16 + kh) / 80]), 0u);
+                         __float_as_uint(sp0[s * FN_H * 4 + (ks * 16 + kh) / FN8_UG]), 0u);
     }
   };
   auto fm = [&](const bf16x8 *av, const uint4 *wq) {
@@ -913,7 +952,7 @@ __device__ __forceinline__ void fn141_up_tail(const __bf16 *__restrict__ bi,
     q0[u].u4 = *(const uint4 *)(bi + (long)(m0 + r) * FN_H + g * 8);
   }
   for (int i = tid; i < MB; i += NT) s_mx[i] = 0u;
-  __syncthreads();
+  hc141_lds_bar();
 #pragma unroll
   for (int u = 0; u < AU; ++u)
     if (u * NT + tid < tot) atomicMax(&s_mx[rl[u]], __float_as_uint(v[u]));
@@ -928,14 +967,14 @@ __device__ __forceinline__ void fn141_up_tail(const __bf16 *__restrict__ bi,
     for (int u = 0; u < AU; ++u)
       if (base + u * NT + tid < tot) atomicMax(&s_mx[rl[u]], __float_as_uint(v[u]));
   }
-  __syncthreads();
+  hc141_lds_bar();
   for (int r = tid; r < nrow; r += NT) {
     const float vv = __uint_as_float(s_mx[r]);
     const float sc = fmaxf(vv * (1.f / 448.f), 1.f / (448.f * 512.f));
     scale[m0 + r] = sc;
     s_rs[r] = 1.f / sc;
   }
-  __syncthreads();
+  hc141_lds_bar();
   for (int base = 0; base < nq; base += NT * QU) {
     FnVec8 w[QU];
     if (base == 0) {
@@ -1057,7 +1096,7 @@ __device__ __forceinline__ void fn141_up_body(
     for (int e = 0; e < 8; ++e) acc[mf][e] = 0.f;
 #pragma unroll
   for (int u = 0; u < KS; ++u) {
-    const bf16x8 wf = NN ? fn141_deq_nn(cr[u].x, cr[u].y, sc[u / 5]) : fn8_deq(cr[u].x, cr[u].y, sc[u / 5]);
+    const bf16x8 wf = NN ? fn141_deq_nn(cr[u].x, cr[u].y, sc[u / FN8_UGS]) : fn8_deq(cr[u].x, cr[u].y, sc[u / FN8_UGS]);
 #pragma unroll
     for (int mf = 0; mf < MF; ++mf) acc[mf] = vg_wmma(af[u % AD][mf], wf, acc[mf]);
     if (u + AD < KS) {
@@ -1077,7 +1116,7 @@ __device__ __forceinline__ void fn141_up_body(
       const float xn = bf(tt + tt * wcol);
       s_p[s][rl][lane & 15] = fn_sigmoid(g) * xn;
     }
-  __syncthreads();
+  hc141_lds_bar();
 #pragma unroll
   for (int it = 0; it < MB * 16 / NT; ++it) {
     const int idx = it * NT + tid, rl = idx >> 4, cc = idx & 15, r = m0 + rl;
@@ -1221,8 +1260,10 @@ extern "C" __global__ __launch_bounds__(128) void fn141_up_q8_v2_s1d_h8(
   fn141_up_body<1, 1, 1, 1>(hid, rr, nw, lora, wup, bi, q8, scale, amax, cnt, m);
 }
 
+#ifndef FN_GEOM_QW4
 extern "C" __global__ __launch_bounds__(128) void fn141_bgemm_sk_m16_d16k80(
     const __bf16 *__restrict__ a, const __bf16 *__restrict__ w, float *__restrict__ part,
     int *__restrict__ cnt, __bf16 *__restrict__ c, int m, int n, int k) {
   fn141_bgemm_sk16_body<16, 1>(a, w, part, cnt, c, m, n, k);
 }
+#endif  // FN_GEOM_QW4

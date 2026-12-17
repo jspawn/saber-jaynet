@@ -72,9 +72,10 @@ has_flag() {
 }
 
 if [ "${FN_AGENT_DEFAULTS:-1}" = 1 ]; then
+  # 26.12.4.1: --fn-prefix-tree-ram-gib defaults to `auto` in the engine (auto-sized from
+  # live MemAvailable up to 4.5 GiB/rank, min-agreed across TP=2 ranks).
   DEFAULTS=(
     --fn-kv-lazy 1024
-    --fn-prefix-tree-ram-gib 4.5
     --fn-prefix-tree-cuts "$FN_PREFIX_TREE_CUTS"
     --fn-prefill-yield 1
     --fn-ring-idle ''
@@ -166,6 +167,7 @@ echo "== starting native Flash-Next on $HOST:$PORT (TP=2, HIP_VISIBLE_DEVICES=$H
 exec env \
   HIP_VISIBLE_DEVICES="$HIP_DEVICES" \
   GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" \
+  SABER_NVME="$NVME" \
   CUDA_VISIBLE_DEVICES= \
   TOKENIZERS_PARALLELISM=false \
   PYTHONDONTWRITEBYTECODE=1 \

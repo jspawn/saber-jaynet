@@ -1,4 +1,7 @@
-//! Qwen3.8 Flash-Next (`model_type qwen4_exp`): the model facts and the pack plan.
+//! Qwen3.8 Flash-Next (`model_type qwen4_exp`) and Qwen4-35B-A3B (`qwen4_moe`, the same family at
+//! smaller dims, QW4-WP1): the model facts and the pack plan.
+//!
+//! * [`geom`] — QW4-WP1's `QwGeom`: the family's one runtime geometry (config + manifest `dims`).
 //!
 //! * [`config`] — `config.json` as typed data, refusing unknown and missing fields by name
 //!   (`docs/FLASHNEXT-PLAN.md` §2, workstream FN2).
@@ -16,6 +19,7 @@
 
 pub mod config;
 pub(crate) mod fields;
+pub mod geom;
 pub mod layer_graph;
 pub mod nvfp4_csf;
 pub mod pack_plan;
@@ -23,5 +27,6 @@ pub mod ple_hash;
 pub mod st;
 
 pub use config::{
-    LayerKind, ModeloptAlgo, ModeloptLayer, QuantConfig, Qwen4ExpConfig, ScaleEncoding,
+    LayerKind, ModelFamily, ModeloptAlgo, ModeloptLayer, QuantConfig, Qwen4ExpConfig, ScaleEncoding,
 };
+pub use geom::{GeomError, QwGeom, RankDims};

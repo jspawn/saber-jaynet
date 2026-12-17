@@ -35,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import flashnext_mx as mx  # noqa: E402
 
 STEM = "mtp_x4"
+# Flash-Next's dims; a pack whose manifest carries a `dims` block (QW4-WP3) sets them in main().
 H, I, ELOC = 2560, 640, 256
 E2M1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float32)
 
@@ -44,6 +45,9 @@ class St:
         self.model = model
         self.map = json.load(open(os.path.join(model, "model.safetensors.index.json")))["weight_map"]
         self.hdr = {}
+
+    def has(self, name):
+        return name in self.map
 
     def get(self, name):
         f = self.map[name]
@@ -113,7 +117,16 @@ def main():
     ap.add_argument("--model", required=True, help="the amd/Qwen3.8-Flash-Next-Quark-MXFP4 checkpoint directory")
     ap.add_argument("--pack", required=True)
     a = ap.parse_args()
+    global H, I, ELOC
+    dims = json.load(open(os.path.join(a.pack, "manifest.json"))).get("dims")
+    if dims:  # QW4-WP3: the pack's geometry (Qwen4: 2048 / 512 / 128 a rank)
+        H, I, ELOC = int(dims["hidden"]), int(dims["moe_inter"]), int(dims["experts"]) // 2
     st = St(a.model)
+    fused = st.has("mtp.layers.0.mlp.experts.gate_up_proj")
+    gu_all = st.get("mtp.layers.0.mlp.experts.gate_up_proj") if fused else None
+    dn_all = st.get("mtp.layers.0.mlp.experts.down_proj") if fused else None
+    if fused:
+        assert gu_all.shape == (2 * ELOC, 2 * I, H) and dn_all.shape == (2 * ELOC, H, I), (gu_all.shape, dn_all.shape)
     for r in (0, 1):
         d = os.path.join(a.pack, f"rank{r}")
         pf, jf = os.path.join(d, STEM + ".pack"), os.path.join(d, STEM + ".json")
@@ -127,7 +140,12 @@ def main():
             if r == 0:
                 items.append(("mtp.layer.0.shared_expert.x4", "mtp.layers.0.mlp.shared_expert."))
             for j, (name, src) in enumerate(items):
-                ws = [st.get(src + p + "_proj.weight") for p in ("gate", "up", "down")]
+                if fused and ".experts." in src:
+                    # QW4-WP3: the FUSED tensors (one expert = one dim-0 row; gate rows then up rows).
+                    e = int(src.split(".experts.")[1].rstrip("."))
+                    ws = [gu_all[e, :I], gu_all[e, I:], dn_all[e]]
+                else:
+                    ws = [st.get(src + p + "_proj.weight") for p in ("gate", "up", "down")]
                 for k, b in record_parts(*ws).items():
                     recs.append({"name": f"{name}.{k}", "class": "mtp.experts", "storage": {
                         "pack": STEM + ".pack", "data_off": off, "length": len(b),

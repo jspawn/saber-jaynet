@@ -53,16 +53,21 @@
 
 pub mod affinity;
 mod device;
+mod dma_wire;
 mod error;
 mod ffi;
 mod handles;
 mod lane;
 pub mod pinned;
+pub mod pool;
 pub mod process;
 pub mod shmline;
 mod thread;
 
 pub use device::{ArchSource, DeviceAttribute, DeviceInfo, HipVersion, Topology};
+pub use dma_wire::{
+    cut as dw_cut, DmaWire, DwStats, SlabPlan, WireSeq, DW_ALIGN, DW_KMAX, DW_PULLED,
+};
 pub use error::{Error, HipError, Result};
 pub use ffi::{
     DeviceSchedule, EventFlags, IpcMemHandle, MallocFlags, MemcpyKind, StreamCaptureMode,
@@ -74,6 +79,7 @@ pub use handles::{
 };
 pub use lane::BatchTicket;
 pub use pinned::PinnedPages;
+pub use pool::CpuPool;
 pub use thread::{full_cu_mask, Ctx, HipThread, Job, RuntimeInfo};
 
 #[cfg(test)]

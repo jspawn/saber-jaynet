@@ -46,22 +46,32 @@ __device__ __forceinline__ void exact_oneshot(const int4* in, int4* peer_scratch
   const long slot_bytes = (long)stride16 * 16;
   unsigned h = 0u;
 
-  // push: four words in flight a thread
+  // push: four words in flight a thread; cache up to 4 words in registers across the spin-wait so
+  // decode-band ARs (<= 128 KiB) never re-read `in[k]` from global memory during reduce.
+  int4 c0, c1, c2, c3;
   int k = run.start + tid;
-  for (; k + 3 * nt < run.end; k += 4 * nt) {
-    const int4 v0 = in[k], v1 = in[k + nt], v2 = in[k + 2 * nt], v3 = in[k + 3 * nt];
-    peer[k] = v0;
-    peer[k + nt] = v1;
-    peer[k + 2 * nt] = v2;
-    peer[k + 3 * nt] = v3;
-    if constexpr (CHK != kNoCheck)
-      h ^= chk_word(v0, (unsigned)k) ^ chk_word(v1, (unsigned)(k + nt)) ^ chk_word(v2, (unsigned)(k + 2 * nt)) ^
-           chk_word(v3, (unsigned)(k + 3 * nt));
-  }
-  for (; k < run.end; k += nt) {
-    const int4 v = in[k];
-    peer[k] = v;
-    if constexpr (CHK != kNoCheck) h ^= chk_word(v, (unsigned)k);
+  const int n_mine = k < run.end ? ((run.end - 1 - k) / nt + 1) : 0;
+  if (n_mine <= 4) {
+    if (n_mine >= 1) { c0 = in[k]; peer[k] = c0; if constexpr (CHK != kNoCheck) h ^= chk_word(c0, (unsigned)k); }
+    if (n_mine >= 2) { c1 = in[k + nt]; peer[k + nt] = c1; if constexpr (CHK != kNoCheck) h ^= chk_word(c1, (unsigned)(k + nt)); }
+    if (n_mine >= 3) { c2 = in[k + 2 * nt]; peer[k + 2 * nt] = c2; if constexpr (CHK != kNoCheck) h ^= chk_word(c2, (unsigned)(k + 2 * nt)); }
+    if (n_mine >= 4) { c3 = in[k + 3 * nt]; peer[k + 3 * nt] = c3; if constexpr (CHK != kNoCheck) h ^= chk_word(c3, (unsigned)(k + 3 * nt)); }
+  } else {
+    for (; k + 3 * nt < run.end; k += 4 * nt) {
+      const int4 v0 = in[k], v1 = in[k + nt], v2 = in[k + 2 * nt], v3 = in[k + 3 * nt];
+      peer[k] = v0;
+      peer[k + nt] = v1;
+      peer[k + 2 * nt] = v2;
+      peer[k + 3 * nt] = v3;
+      if constexpr (CHK != kNoCheck)
+        h ^= chk_word(v0, (unsigned)k) ^ chk_word(v1, (unsigned)(k + nt)) ^ chk_word(v2, (unsigned)(k + 2 * nt)) ^
+             chk_word(v3, (unsigned)(k + 3 * nt));
+    }
+    for (; k < run.end; k += nt) {
+      const int4 v = in[k];
+      peer[k] = v;
+      if constexpr (CHK != kNoCheck) h ^= chk_word(v, (unsigned)k);
+    }
   }
   if constexpr (CHK != kNoCheck) {
     if constexpr (PAR == kGlobal) {
@@ -92,22 +102,34 @@ __device__ __forceinline__ void exact_oneshot(const int4* in, int4* peer_scratch
   // reduce: my words + what the peer pushed, four words in flight a thread
   h = 0u;
   k = run.start + tid;
-  for (; k + 3 * nt < run.end; k += 4 * nt) {
-    const int4 a0 = in[k], a1 = in[k + nt], a2 = in[k + 2 * nt], a3 = in[k + 3 * nt];
-    const int4 p0 = mine[k], p1 = mine[k + nt], p2 = mine[k + 2 * nt], p3 = mine[k + 3 * nt];
-    out[k] = add_word<E>(a0, p0);
-    out[k + nt] = add_word<E>(a1, p1);
-    out[k + 2 * nt] = add_word<E>(a2, p2);
-    out[k + 3 * nt] = add_word<E>(a3, p3);
-    if constexpr (CHK != kNoCheck)
-      h ^= chk_word(p0, (unsigned)k) ^ chk_word(p1, (unsigned)(k + nt)) ^ chk_word(p2, (unsigned)(k + 2 * nt)) ^
-           chk_word(p3, (unsigned)(k + 3 * nt));
-  }
-  for (; k < run.end; k += nt) {
-    const int4 a = in[k];
-    const int4 p = mine[k];
-    out[k] = add_word<E>(a, p);
-    if constexpr (CHK != kNoCheck) h ^= chk_word(p, (unsigned)k);
+  if (n_mine <= 4) {
+    int4 p0, p1, p2, p3;
+    if (n_mine >= 1) p0 = mine[k];
+    if (n_mine >= 2) p1 = mine[k + nt];
+    if (n_mine >= 3) p2 = mine[k + 2 * nt];
+    if (n_mine >= 4) p3 = mine[k + 3 * nt];
+    if (n_mine >= 1) { out[k] = add_word<E>(c0, p0); if constexpr (CHK != kNoCheck) h ^= chk_word(p0, (unsigned)k); }
+    if (n_mine >= 2) { out[k + nt] = add_word<E>(c1, p1); if constexpr (CHK != kNoCheck) h ^= chk_word(p1, (unsigned)(k + nt)); }
+    if (n_mine >= 3) { out[k + 2 * nt] = add_word<E>(c2, p2); if constexpr (CHK != kNoCheck) h ^= chk_word(p2, (unsigned)(k + 2 * nt)); }
+    if (n_mine >= 4) { out[k + 3 * nt] = add_word<E>(c3, p3); if constexpr (CHK != kNoCheck) h ^= chk_word(p3, (unsigned)(k + 3 * nt)); }
+  } else {
+    for (; k + 3 * nt < run.end; k += 4 * nt) {
+      const int4 a0 = in[k], a1 = in[k + nt], a2 = in[k + 2 * nt], a3 = in[k + 3 * nt];
+      const int4 p0 = mine[k], p1 = mine[k + nt], p2 = mine[k + 2 * nt], p3 = mine[k + 3 * nt];
+      out[k] = add_word<E>(a0, p0);
+      out[k + nt] = add_word<E>(a1, p1);
+      out[k + 2 * nt] = add_word<E>(a2, p2);
+      out[k + 3 * nt] = add_word<E>(a3, p3);
+      if constexpr (CHK != kNoCheck)
+        h ^= chk_word(p0, (unsigned)k) ^ chk_word(p1, (unsigned)(k + nt)) ^ chk_word(p2, (unsigned)(k + 2 * nt)) ^
+             chk_word(p3, (unsigned)(k + 3 * nt));
+    }
+    for (; k < run.end; k += nt) {
+      const int4 a = in[k];
+      const int4 p = mine[k];
+      out[k] = add_word<E>(a, p);
+      if constexpr (CHK != kNoCheck) h ^= chk_word(p, (unsigned)k);
+    }
   }
   if constexpr (CHK != kNoCheck)
     chk_recv(h, mine, run.start, run.end, (unsigned)b, 0u, s, slot_bytes, seq + CHK_DIAG, false);

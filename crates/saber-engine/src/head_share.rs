@@ -248,13 +248,17 @@ pub fn check_target_head(
 /// # Errors
 /// The pack cannot be opened, or the resolution refuses.
 pub fn resolve_pack(head: TargetHead, pack: &Path, rank: u32) -> Result<TargetHead, String> {
-    let file = if pack.is_dir() {
-        pack.join(format!("rank{rank}.pack"))
+    let reader = if saber_mem::fitq::is_fitq_source(pack) {
+        PackReader::open_fitq_for(pack, rank, 2, None)
+            .map_err(|e| format!("opening fitq `{}`: {e}", pack.display()))?
     } else {
-        pack.to_path_buf()
+        let file = if pack.is_dir() {
+            pack.join(format!("rank{rank}.pack"))
+        } else {
+            pack.to_path_buf()
+        };
+        PackReader::open(&file).map_err(|e| format!("opening `{}`: {e}", file.display()))?
     };
-    let reader =
-        PackReader::open(&file).map_err(|e| format!("opening `{}`: {e}", file.display()))?;
     resolve_target_head(
         head,
         HeadRecord::of(&reader, TARGET_HEAD).as_ref(),

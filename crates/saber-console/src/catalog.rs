@@ -870,7 +870,10 @@ mod tests {
         let c = Catalog::embedded();
         assert_eq!(c.version, 1);
         let ids: Vec<_> = c.models.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["27b", "flashnext", "flashnext-mxfp4", "mock"]);
+        assert_eq!(
+            ids,
+            ["27b", "flashnext", "flashnext-mxfp4", "qwen4-fitq", "mock"]
+        );
         // the two Flash-Next expert formats (CAT1): MACaQ is the launcher's default
         let fnx = c.model("flashnext").unwrap();
         assert_eq!(fnx.preset, Preset::Flashnext);

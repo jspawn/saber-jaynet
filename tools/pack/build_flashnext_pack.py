@@ -592,6 +592,13 @@ def build_ple_index(plan, meta, model, out, fp8_path, workers, dry, hash_it):
 # ------------------------------------------------------------------------------------------
 
 
+def plan_dims(plan):
+    """(hidden, expert intermediate) of the plan: the `dims` block when the plan carries one (QW4),
+    else Flash-Next's (2560, 640) -- a Flash-Next plan has no block and its bytes are unchanged."""
+    d = plan.get("dims")
+    return (int(d["hidden"]), int(d["moe_inter"])) if d else (2560, 640)
+
+
 def check_plan_against_checkpoint(plan, meta):
     """Every source exists with the plan's shape and a dtype its kind accepts, and every checkpoint
     tensor is consumed exactly once (dense records, the expert tier, the PLE index, vision)."""
@@ -628,6 +635,17 @@ def check_plan_against_checkpoint(plan, meta):
                         if n not in meta or meta[n].dtype != "U8":
                             raise SystemExit(f"{n}: missing or not U8")
                         used.setdefault(n, []).append(("all", [0, 0]))
+    # QW4-WP3: a bf16 checkpoint's routed experts (FUSED tensors) are the MACaQ tier's source:
+    # the quantizer reads them, this builder does not; the coverage law still counts them once.
+    mq = plan.get("macaq")
+    if mq:
+        for layer in range(mq["layers"]):
+            p = f"model.language_model.layers.{layer}.mlp.experts"
+            for n, shp in ((f"{p}.gate_up_proj", [mq["experts"], mq["inter"] * 2, mq["hidden"]]),
+                           (f"{p}.down_proj", [mq["experts"], mq["hidden"], mq["inter"]])):
+                if n not in meta or meta[n].dtype != "BF16" or meta[n].shape != shp:
+                    raise SystemExit(f"{n}: missing, not BF16 or not {shp}")
+                used.setdefault(n, []).append(("all", [0, 0]))
     for k in range(plan["ple"]["shards"]):
         used.setdefault(f"{plan['ple']['tensor_prefix']}{k}.weight", []).append(("all", [0, 0]))
     # Coverage: every byte of every tensor once. Slices of one tensor must tile it exactly.
@@ -703,7 +721,7 @@ def main(argv=None) -> int:
         base_raw = open(args.only_aliases, "rb").read()
         if hashlib.sha256(base_raw).hexdigest() != manifest["plan_sha256"]:
             raise SystemExit("--only-aliases: BASE_PLAN is not the plan the pack was built from")
-        base = json.loads(base_raw)
+        base = {k: v for k, v in json.loads(base_raw).items() if k != "aliases"}  # a plan that already carries them
         new = {k: v for k, v in plan.items() if k not in ("aliases", "_sha")}
         if base != new:
             diff = sorted(k for k in set(base) | set(new) if base.get(k) != new.get(k))
@@ -765,10 +783,10 @@ def main(argv=None) -> int:
              "tensors": 0, "verified": 0, "controls": 0, "control_escaped": 0,
              "shared_verified": 0}
     manifest_tiers = []
-    lo, hi = 0, plan["experts"][0]["layers"]
+    lo, hi = 0, (plan["experts"][0]["layers"] if plan["experts"] else 0)
     if args.layers:
         lo, hi = (int(x) for x in args.layers.split(":"))
-    if not args.skip_experts:
+    if not args.skip_experts and plan["experts"]:
         meta_min = {n: (t.path, t.offset, t.nbytes, tuple(t.shape)) for n, t in meta.items()
                     if ".mlp.experts." in n and n.startswith("model.language_model.")}
         jobs = []
@@ -783,8 +801,9 @@ def main(argv=None) -> int:
                 os.posix_fallocate(fd, 0, file_bytes)
             os.close(fd)
             rec = {k: tuple(v) for k, v in t["record"].items() if isinstance(v, list)}
+            hid, inter = plan_dims(plan)
             for layer in range(lo, hi):
-                jobs.append((t["rank"], layer, t["first_expert"], t["experts"], 2560, 640, rec,
+                jobs.append((t["rank"], layer, t["first_expert"], t["experts"], hid, inter, rec,
                              t["record"]["stride"], path, data_off,
                              "model.language_model.layers.{layer}.mlp.experts.{expert}"))
         log(f"== expert tier: {len(jobs)} (rank, layer) tasks on {args.workers} workers")
@@ -814,7 +833,7 @@ def main(argv=None) -> int:
             os.fsync(fd)
             os.close(fd)
             write_tier_header(path, t, bytes.fromhex(plan["_sha"]), hashlib.sha256(table).digest(),
-                              table_off, table_bytes, data_off, file_bytes, 2560, 640)
+                              table_off, table_bytes, data_off, file_bytes, *plan_dims(plan))
             manifest_tiers.append({
                 "rank": t["rank"], "file": f"rank{t['rank']}/experts.xtier",
                 "first_expert": t["first_expert"], "experts": t["experts"], "layers": t["layers"],
@@ -831,7 +850,7 @@ def main(argv=None) -> int:
     nz = lambda a: {int(i): int(v) for i, v in enumerate(a) if v}  # noqa: E731
     manifest = {
         "pack": os.path.basename(os.path.abspath(args.out)),
-        "model": "qwen4_exp",
+        "model": plan.get("model", "qwen4_exp"),
         "checkpoint": {"dir": os.path.abspath(args.model), "shards": file_meta},
         "plan_sha256": plan["_sha"],
         "layout": plan["layout"],
@@ -855,10 +874,14 @@ def main(argv=None) -> int:
             "negative_controls_matched": stats["control_escaped"],
         },
         "built_unix": int(time.time()),
+        **({"dims": plan["dims"]} if plan.get("dims") else {}),
+        **({"source": plan["source"], "macaq": plan["macaq"]} if plan.get("macaq") else {}),
         "build_seconds": round(time.time() - t_start, 1),
     }
     with open(os.path.join(args.out, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1)
+    with open(os.path.join(args.out, "plan.json"), "wb") as f:  # the plan the manifest's plan_sha256 names
+        f.write(raw_plan)
     log(f"== done in {time.time() - t_start:.0f} s: {json.dumps(manifest['verification'])}")
     return 0
 

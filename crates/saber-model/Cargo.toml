@@ -15,6 +15,10 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 minijinja = { version = "2.24", features = ["loop_controls", "preserve_order"] }
 minijinja-contrib = { version = "2.24", features = ["pycompat"] }
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+# QW4-WP5: Qwen4-35B-A3B's tokenizer (`qwen4chat::bpe`): its pre-tokenizer pattern has a
+# lookahead (`\s+(?!\S)`), and the vocabulary file is base64 lines.
+fancy-regex = "0.14"
+base64 = "0.22"
 # The layer graph asks the kernel plane whether a route EXISTS for each op, rather than keeping
 # its own list of what is ported: `saber::Registry::select` over the committed `[[registry]]` rows
 # and `rules::resolve` over the committed MXFP4 bands, with `prebuilt::ALL` as the artifact

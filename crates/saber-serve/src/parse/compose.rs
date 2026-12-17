@@ -161,9 +161,37 @@ pub struct ServeParser {
     /// Tool calls never reach the client: `tool_choice: "none"`, or a request without `tools` (the
     /// adapter still parses the markup out of `content`; the calls are dropped).
     strip_calls: bool,
+    /// QW4-WP5: the Qwen4-35B-A3B plane's parser; when set it answers every call (the qwen3
+    /// adapters above are not constructed).
+    qwen4: Option<crate::qwen4::Qwen4Parse>,
 }
 
 impl ServeParser {
+    /// QW4-WP5: the Qwen4 plane's composition. The profile's flags still decide which phase runs
+    /// (a reasoning parser -> the reasoning phase unless the effort is `off`; a tool parser -> the
+    /// model's detector), with the same `tool_choice` / no-`tools` stripping.
+    pub fn new_qwen4(profile: &ParserProfile, shape: &RequestShape<'_>) -> Option<Self> {
+        if !profile.any() {
+            return None;
+        }
+        let tools: Vec<Value> = shape.tools.map(<[Value]>::to_vec).unwrap_or_default();
+        let strip_calls = shape.choice_is_none() || !shape.has_tools();
+        Some(Self {
+            single: None,
+            reasoning: None,
+            tool: None,
+            ended: true,
+            tool_started: true,
+            strip_calls,
+            qwen4: Some(crate::qwen4::Qwen4Parse::new(
+                profile.reasoning.is_some() && shape.enable_thinking,
+                profile.tool.is_some(),
+                tools,
+                strip_calls,
+            )),
+        })
+    }
+
     /// `None` when the profile has no parser: the reply is the raw text.
     pub fn new(profile: &ParserProfile, shape: &RequestShape<'_>) -> Option<Self> {
         if !profile.any() {
@@ -221,12 +249,16 @@ impl ServeParser {
             tool,
             tool_started: false,
             strip_calls: shape.choice_is_none() || !shape.has_tools(),
+            qwen4: None,
         })
     }
 
     /// The non-streaming reply: `(reasoning, content, tool_calls)` after the reference server's
     /// `DelegatingParser.parse` AND the message branch of `chat_completion_full_generator`.
     pub fn parse(&mut self, text: &str) -> (Option<String>, Option<String>, Vec<ToolCall>) {
+        if let Some(q) = self.qwen4.as_mut() {
+            return q.parse(text);
+        }
         if let Some(single) = self.single.as_mut() {
             let (reasoning, content, calls) = single.parse(text);
             let calls = if self.strip_calls { Vec::new() } else { calls };
@@ -256,6 +288,9 @@ impl ServeParser {
     /// One engine step's text, streaming (the reference server's `DelegatingParser.parse_delta`); `finished` on the
     /// last step.
     pub fn parse_delta(&mut self, delta_text: &str, finished: bool) -> Option<DeltaMessage> {
+        if let Some(q) = self.qwen4.as_mut() {
+            return q.parse_delta(delta_text, finished);
+        }
         let mut delta: Option<DeltaMessage> = None;
         let mut transitioned = false;
         // What the tool phase is fed if it starts in this step: the whole text so far when there

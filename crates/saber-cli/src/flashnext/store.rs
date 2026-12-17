@@ -6,10 +6,12 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, ensure, Context};
 use saber_kernels::manifest::sha256_hex;
+use saber_mem::exl3::Exl3Ckpt;
+use saber_mem::fitq::{bf16_bytes_to_f32_bytes, FitqFile};
 use serde_json::Value;
 
 /// One safetensors tensor: file, absolute byte range, dtype, shape.
@@ -139,6 +141,29 @@ pub struct PackRecs {
     /// ranks' identity records' bytes, rank 0's then rank 1's = row `t` at `t x 5,120`), read once
     /// at boot; [`embed_rows`] copies from it instead of a page-cache read of the checkpoint file.
     emb_ram: EmbRam,
+    /// FITQ-I4 (`--fn-ple-fmt int8row`): the FITQ container's int8row embedding in host RAM
+    /// (`u` [V][H] + fp16 scale [V]); [`embed_rows`] dequantizes a row on the gather.
+    emb_i8: EmbI8,
+    /// Native FITQ container (Option A zero-repack direct boot).
+    fitq: Option<Arc<FitqFile>>,
+    /// Native EXL3 v2 checkpoint directory (zero-repack direct boot).
+    exl3: Option<Arc<Exl3Ckpt>>,
+    /// Tensor-parallel degree (`2` default, `1` for single-GPU FITQ).
+    tp: u32,
+}
+
+/// FITQ-I4: the int8row embedding table (its `Debug` prints the size, never the bytes).
+#[derive(Default)]
+pub struct EmbI8(std::sync::OnceLock<(Vec<u8>, Vec<u16>)>);
+
+impl std::fmt::Debug for EmbI8 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "EmbI8({:?} B)",
+            self.0.get().map(|(u, s)| u.len() + 2 * s.len())
+        )
+    }
 }
 
 /// FN121: the host-RAM embedding table (its `Debug` prints the size, never the bytes).
@@ -153,8 +178,12 @@ impl std::fmt::Debug for EmbRam {
 
 /// The embedding table's rows a rank's identity record holds (the vocab half).
 pub const EMBED_HALF: u32 = 124_160;
-/// One embedding row's bytes (2,560 bf16).
-pub const EMBED_ROW_BYTES: u64 = 5120;
+/// QW4-WP6: one embedding row's bytes at the boot hidden (was the const `EMBED_ROW_BYTES` 5,120 =
+/// Flash-Next's 2,560 bf16; 4,096 at Qwen4's 2,048).
+#[must_use]
+pub fn embed_row_bytes() -> u64 {
+    super::exec::geo_h() * 2
+}
 
 impl PackRecs {
     pub fn open(dir: &Path, ckpt_dir: &Path) -> anyhow::Result<PackRecs> {
@@ -216,7 +245,98 @@ impl PackRecs {
             ranks,
             shared,
             emb_ram: EmbRam::default(),
+            emb_i8: EmbI8::default(),
+            fitq: None,
+            exl3: None,
+            tp: 2,
         })
+    }
+
+    /// Open a native FITQ container directly as a zero-repack weight store (TP=2 default).
+    pub fn open_fitq(fitq: Arc<FitqFile>, model_dir: &Path) -> PackRecs {
+        Self::open_fitq_tp(fitq, model_dir, 2)
+    }
+
+    /// Open a native FITQ container directly as a zero-repack weight store for `tp ∈ {1, 2}`.
+    pub fn open_fitq_tp(fitq: Arc<FitqFile>, model_dir: &Path, tp: u32) -> PackRecs {
+        PackRecs {
+            dir: model_dir.to_path_buf(),
+            ckpt_dir: model_dir.to_path_buf(),
+            ranks: [HashMap::new(), HashMap::new()],
+            shared: HashMap::new(),
+            emb_ram: EmbRam::default(),
+            emb_i8: EmbI8::default(),
+            fitq: Some(fitq),
+            exl3: None,
+            tp,
+        }
+    }
+
+    /// Open a native EXL3 v2 checkpoint directory directly as a zero-repack weight store.
+    pub fn open_exl3(exl3: Arc<Exl3Ckpt>, model_dir: &Path) -> PackRecs {
+        PackRecs {
+            dir: model_dir.to_path_buf(),
+            ckpt_dir: model_dir.to_path_buf(),
+            ranks: [HashMap::new(), HashMap::new()],
+            shared: HashMap::new(),
+            emb_ram: EmbRam::default(),
+            emb_i8: EmbI8::default(),
+            fitq: None,
+            exl3: Some(exl3),
+            tp: 2,
+        }
+    }
+
+    /// Tensor-parallel degree of this pack store (`1` or `2`).
+    #[must_use]
+    pub fn tp(&self) -> u32 {
+        self.tp
+    }
+
+    /// The underlying native FITQ container, if this store is FITQ-backed.
+    #[must_use]
+    pub fn fitq(&self) -> Option<&Arc<FitqFile>> {
+        self.fitq.as_ref()
+    }
+
+    /// The underlying native EXL3 checkpoint, if this store is EXL3-backed.
+    #[must_use]
+    pub fn exl3(&self) -> Option<&Arc<Exl3Ckpt>> {
+        self.exl3.as_ref()
+    }
+
+    /// Load the `int8row` embedding directly from the opened FITQ container into host RAM.
+    pub fn embed_int8row_from_fitq(&self) -> anyhow::Result<u64> {
+        if let Some((u, sc)) = self.emb_i8.0.get() {
+            return Ok((u.len() + 2 * sc.len()) as u64);
+        }
+        let fq = self
+            .fitq
+            .as_ref()
+            .context("embed_int8row_from_fitq: not a FITQ store")?;
+        let nm = "model.language_model.embed_tokens.weight";
+        let t = fq.tensor(nm)?;
+        ensure!(
+            t.shape.len() == 2
+                && t.shape[0] == u64::from(2 * EMBED_HALF)
+                && t.shape[1] * 2 == embed_row_bytes(),
+            "FITQ native: int8row embedding {:?} is not [{}, {}]",
+            t.shape,
+            2 * EMBED_HALF,
+            embed_row_bytes() / 2
+        );
+        let u = fq.read_part(nm, "u8")?;
+        let sb = fq.read_part(nm, "scale")?;
+        let sc: Vec<u16> = sb
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let n = (u.len() + 2 * sc.len()) as u64;
+        self.emb_i8
+            .0
+            .set((u, sc))
+            .map_err(|_| anyhow::anyhow!("FITQ native: int8row embedding was set twice"))?;
+        Ok(n)
     }
 
     /// FN121 (`--fn-ple-prefetch embed`): read the whole embedding table into host RAM (once;
@@ -225,7 +345,22 @@ impl PackRecs {
         if let Some(t) = self.emb_ram.0.get() {
             return Ok(t.len() as u64);
         }
-        let half = u64::from(EMBED_HALF) * EMBED_ROW_BYTES;
+        let half = u64::from(EMBED_HALF) * embed_row_bytes();
+        if let Some(exl3) = &self.exl3 {
+            let (t, _) = exl3.read_bf16_bytes("model.language_model.embed_tokens.weight")?;
+            ensure!(
+                t.len() as u64 == 2 * half,
+                "EXL3 native: embed_tokens.weight is {} B != {}",
+                t.len(),
+                2 * half
+            );
+            let n = t.len() as u64;
+            self.emb_ram
+                .0
+                .set(t)
+                .map_err(|_| anyhow::anyhow!("EXL3 native: RAM embedding table set twice"))?;
+            return Ok(n);
+        }
         let mut t = vec![0u8; (2 * half) as usize];
         for r in 0..2u32 {
             let (f, off, len) = self.extent(r, "model.language_model.embed_tokens.weight")?;
@@ -243,7 +378,7 @@ impl PackRecs {
             .chain([0, EMBED_HALF - 1, EMBED_HALF, vocab - 1])
             .collect();
         let want = embed_rows(self, &ids)?;
-        let rb = EMBED_ROW_BYTES as usize;
+        let rb = embed_row_bytes() as usize;
         for (i, &id) in ids.iter().enumerate() {
             ensure!(
                 t[id as usize * rb..(id as usize + 1) * rb] == want[i * rb..(i + 1) * rb],
@@ -258,6 +393,57 @@ impl PackRecs {
         Ok(n)
     }
 
+    /// FITQ-I4 (`--fn-ple-fmt int8row`): read the FITQ container's int8row embedding (named by
+    /// `ple/ple_index.json`'s `sources.fitq_int8row.embedding`: file, u8_offset, scale_offset, rows,
+    /// dim) into host RAM. Returns the bytes held. The container's hashes were checked at import.
+    pub fn embed_int8row_to_ram(&self, ple_index: &Path) -> anyhow::Result<u64> {
+        if let Some((u, sc)) = self.emb_i8.0.get() {
+            return Ok((u.len() + 2 * sc.len()) as u64);
+        }
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(ple_index)?)?;
+        let e = &v["sources"]["fitq_int8row"]["embedding"];
+        let file = PathBuf::from(e["file"].as_str().context("fitq_int8row.embedding.file")?);
+        let num = |k: &str| {
+            e[k].as_u64()
+                .with_context(|| format!("fitq_int8row.embedding.{k}"))
+        };
+        let (rows, dim) = (num("rows")?, num("dim")?);
+        ensure!(
+            rows == u64::from(2 * EMBED_HALF) && dim * 2 == embed_row_bytes(),
+            "FITQ-I4: int8row embedding [{rows}, {dim}] is not the boot's [{}, {}]",
+            2 * EMBED_HALF,
+            embed_row_bytes() / 2
+        );
+        let fh = File::open(&file).with_context(|| file.display().to_string())?;
+        let mut u = vec![0u8; (rows * dim) as usize];
+        let off = num("u8_offset")?;
+        for (k, c) in u.chunks_mut(64 << 20).enumerate() {
+            fh.read_exact_at(c, off + (k as u64) * (64 << 20))?;
+        }
+        let mut sb = vec![0u8; (rows * 2) as usize];
+        fh.read_exact_at(&mut sb, num("scale_offset")?)?;
+        let sc: Vec<u16> = sb
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let n = (u.len() + 2 * sc.len()) as u64;
+        self.emb_i8
+            .0
+            .set((u, sc))
+            .map_err(|_| anyhow::anyhow!("FITQ-I4: the int8row embedding was set twice"))?;
+        Ok(n)
+    }
+
+    /// Wave 2B: expose the resident int8row embedding table (`u8 [V * D]`, `fp16 [V]`) for
+    /// zero-VRAM pinned UVA GPU dequantization in DFlash2 issue-ahead.
+    #[must_use]
+    pub fn emb_i8_slices(&self) -> Option<(&[u8], &[u16])> {
+        self.emb_i8
+            .0
+            .get()
+            .map(|(u, sc)| (u.as_slice(), sc.as_slice()))
+    }
+
     /// The record `name` for `rank` (the rank's own first, then `shared/`), and where it lives.
     pub fn record(&self, rank: u32, name: &str) -> anyhow::Result<(&Value, PathBuf)> {
         if let Some(r) = self.ranks[rank as usize].get(name) {
@@ -269,8 +455,15 @@ impl PackRecs {
         bail!("{name}: no record for rank {rank} or shared")
     }
 
-    /// A record's bytes, checked against its sha256.
+    /// A record's bytes, checked against its sha256 (or sliced directly from the native FITQ
+    /// container when FITQ-backed).
     pub fn raw(&self, rank: u32, name: &str) -> anyhow::Result<Vec<u8>> {
+        if let Some(fq) = &self.fitq {
+            return fitq_dense_record(fq, rank, self.tp, name);
+        }
+        if let Some(exl3) = &self.exl3 {
+            return exl3_dense_record(exl3, rank, name);
+        }
         let (rec, home) = self.record(rank, name)?;
         let st = &rec["storage"];
         let mut out = Vec::new();
@@ -325,17 +518,125 @@ impl PackRecs {
 /// (`rank0` rows 0..124,160, `rank1` the rest), bf16 `[T, 2560]`. The embedding is a HOST gather
 /// at prefill (a copy, not a launch).
 pub fn embed_rows(p: &PackRecs, ids: &[u32]) -> anyhow::Result<Vec<u8>> {
+    let mut out = vec![0u8; ids.len() * embed_row_bytes() as usize];
+    embed_rows_into(p, ids, &mut out)?;
+    Ok(out)
+}
+
+/// [`embed_rows`] into `out` (`ids.len()` rows of [`embed_row_bytes`]; FN187: a pinned ring slot).
+pub fn embed_rows_into(p: &PackRecs, ids: &[u32], out: &mut [u8]) -> anyhow::Result<()> {
+    embed_rows_into_pool(p, ids, out, None)
+}
+
+/// [`embed_rows_into`] backed by an optional shared persistent [`saber_hip::CpuPool`].
+pub fn embed_rows_into_pool(
+    p: &PackRecs,
+    ids: &[u32],
+    out: &mut [u8],
+    pool: Option<&saber_hip::CpuPool>,
+) -> anyhow::Result<()> {
     const HALF: u32 = EMBED_HALF;
-    const RB: u64 = EMBED_ROW_BYTES;
+    #[allow(non_snake_case)]
+    let RB: u64 = embed_row_bytes();
+    ensure!(
+        out.len() == ids.len() * RB as usize,
+        "embedding rows: {} B for {} rows",
+        out.len(),
+        ids.len()
+    );
+    // FITQ-I4 (`--fn-ple-fmt int8row`): one fp16 multiply a row into bf16
+    if let Some((u, sc)) = p.emb_i8.0.get() {
+        let rb = RB as usize;
+        let d = rb / 2;
+        let limit = 2 * HALF;
+        for &id in ids {
+            ensure!(id < limit, "token {id} outside the vocab");
+        }
+        if ids.len() >= 128 {
+            let nthreads = pool.map_or_else(
+                || {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get().min(8))
+                        .unwrap_or(4)
+                },
+                saber_hip::CpuPool::threads,
+            );
+            let chunk = ids.len().div_ceil(nthreads).max(32);
+            let work = |ci: usize, out_chunk: &mut [u8]| {
+                let i0 = ci * chunk;
+                let id_slice = &ids[i0..i0 + out_chunk.len() / rb];
+                for (i, &id) in id_slice.iter().enumerate() {
+                    let id = id as usize;
+                    saber_mem::ple_tier::dequant_int8row(
+                        &u[id * d..(id + 1) * d],
+                        sc[id],
+                        &mut out_chunk[i * rb..(i + 1) * rb],
+                    );
+                }
+            };
+            if let Some(cp) = pool {
+                cp.parallel_chunks_mut(out, chunk * rb, work);
+            } else {
+                std::thread::scope(|s| {
+                    for (ci, out_chunk) in out.chunks_mut(chunk * rb).enumerate() {
+                        s.spawn(move || work(ci, out_chunk));
+                    }
+                });
+            }
+        } else {
+            for (i, &id) in ids.iter().enumerate() {
+                let id = id as usize;
+                saber_mem::ple_tier::dequant_int8row(
+                    &u[id * d..(id + 1) * d],
+                    sc[id],
+                    &mut out[i * rb..(i + 1) * rb],
+                );
+            }
+        }
+        return Ok(());
+    }
     // FN121 (`--fn-ple-prefetch embed`): the same bytes from the host-RAM table
     if let Some(t) = p.emb_ram.0.get() {
         let rb = RB as usize;
-        let mut out = vec![0u8; ids.len() * rb];
-        for (i, &id) in ids.iter().enumerate() {
-            ensure!(id < 2 * HALF, "token {id} outside the vocab");
-            out[i * rb..(i + 1) * rb].copy_from_slice(&t[id as usize * rb..(id as usize + 1) * rb]);
+        let limit = 2 * HALF;
+        for &id in ids {
+            ensure!(id < limit, "token {id} outside the vocab");
         }
-        return Ok(out);
+        if ids.len() >= 256 {
+            let nthreads = pool.map_or_else(
+                || {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get().min(8))
+                        .unwrap_or(4)
+                },
+                saber_hip::CpuPool::threads,
+            );
+            let chunk = ids.len().div_ceil(nthreads).max(64);
+            let work = |ci: usize, out_chunk: &mut [u8]| {
+                let i0 = ci * chunk;
+                let id_slice = &ids[i0..i0 + out_chunk.len() / rb];
+                for (i, &id) in id_slice.iter().enumerate() {
+                    let id = id as usize;
+                    out_chunk[i * rb..(i + 1) * rb]
+                        .copy_from_slice(&t[id * rb..(id + 1) * rb]);
+                }
+            };
+            if let Some(cp) = pool {
+                cp.parallel_chunks_mut(out, chunk * rb, work);
+            } else {
+                std::thread::scope(|s| {
+                    for (ci, out_chunk) in out.chunks_mut(chunk * rb).enumerate() {
+                        s.spawn(move || work(ci, out_chunk));
+                    }
+                });
+            }
+        } else {
+            for (i, &id) in ids.iter().enumerate() {
+                out[i * rb..(i + 1) * rb]
+                    .copy_from_slice(&t[id as usize * rb..(id as usize + 1) * rb]);
+            }
+        }
+        return Ok(());
     }
     let mut ext = Vec::new();
     for r in 0..2 {
@@ -343,7 +644,6 @@ pub fn embed_rows(p: &PackRecs, ids: &[u32]) -> anyhow::Result<Vec<u8>> {
         ensure!(len == u64::from(HALF) * RB, "embed record rank{r}: {len} B");
         ext.push((File::open(&f)?, off));
     }
-    let mut out = vec![0u8; ids.len() * RB as usize];
     for (i, &t) in ids.iter().enumerate() {
         let (r, row) = if t < HALF { (0, t) } else { (1, t - HALF) };
         ensure!(row < HALF, "token {t} outside the vocab");
@@ -352,5 +652,167 @@ pub fn embed_rows(p: &PackRecs, ids: &[u32]) -> anyhow::Result<Vec<u8>> {
             ext[r].1 + u64::from(row) * RB,
         )?;
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Option A native FITQ dense-record resolver: slices `tp`-sharded exact tensors (`tp ∈ {1, 2}`)
+/// and quantizes HC8 mixers on the fly directly from the opened `.fitq` container.
+fn fitq_dense_record(fq: &FitqFile, rank: u32, tp: u32, name: &str) -> anyhow::Result<Vec<u8>> {
+    let r = rank as usize;
+    let tp_u = tp as usize;
+    let g = super::boot_geom();
+
+    // 1. HC8 mixer matrices (`<src>.hc8`): quantize exact BF16 mixer on the fly (`hc8::quantize`).
+    if let Some(src) = name.strip_suffix(".hc8") {
+        let t = fq.tensor(src)?;
+        ensure!(
+            t.shape.len() == 2,
+            "{src}: hc8 expects 2D shape {:?}",
+            t.shape
+        );
+        let raw = fq.decode_tensor_bf16(src)?;
+        return super::hc8::quantize(&raw, t.shape[0] as usize, t.shape[1] as usize);
+    }
+
+    // 2. Merged GDN `layer.<L>.gdn.in_proj_ba.w`: concat rank r's shard of `in_proj_b` + `in_proj_a`.
+    if let Some(rest) = name.strip_prefix("layer.") {
+        if let Some(ls) = rest.strip_suffix(".gdn.in_proj_ba.w") {
+            let l: u32 = ls.parse().with_context(|| format!("bad layer in {name}"))?;
+            let pre = format!("model.language_model.layers.{l}.linear_attn.");
+            let vh = g.gdn_v_heads as usize;
+            let hh = vh / tp_u;
+            let row_bytes = g.hidden as usize * 2;
+            let mut out = Vec::with_capacity(2 * hh * row_bytes);
+            for suf in ["in_proj_b.weight", "in_proj_a.weight"] {
+                let raw = fq.read_part(&format!("{pre}{suf}"), "data")?;
+                ensure!(raw.len() == vh * row_bytes, "{pre}{suf}: {} B", raw.len());
+                out.extend_from_slice(&raw[r * hh * row_bytes..(r + 1) * hh * row_bytes]);
+            }
+            return Ok(out);
+        }
+    }
+
+    // 3. GDN `linear_attn.conv1d.weight`: `tp` slice of Q, K, V channel ranges.
+    if name.ends_with(".linear_attn.conv1d.weight") {
+        let raw = fq.read_part(name, "data")?;
+        let kd = (g.gdn_k_heads * g.gdn_k_dim) as usize;
+        let vd = (g.gdn_v_heads * g.gdn_v_dim) as usize;
+        let ck = g.gdn_conv_kernel as usize;
+        let elem = ck * 2; // bf16 [C, 1, K]
+        ensure!(
+            raw.len() == (2 * kd + vd) * elem,
+            "{name}: {} B != {} * {elem}",
+            raw.len(),
+            2 * kd + vd
+        );
+        if tp == 1 {
+            return Ok(raw);
+        }
+        let hkd = kd / tp_u;
+        let hvd = vd / tp_u;
+        let mut out = Vec::with_capacity((2 * hkd + hvd) * elem);
+        out.extend_from_slice(&raw[(r * hkd) * elem..((r + 1) * hkd) * elem]);
+        out.extend_from_slice(&raw[(kd + r * hkd) * elem..(kd + (r + 1) * hkd) * elem]);
+        out.extend_from_slice(&raw[(2 * kd + r * hvd) * elem..(2 * kd + (r + 1) * hvd) * elem]);
+        return Ok(out);
+    }
+
+    // 4. GDN `linear_attn.A_log` and `dt_bias`: `tp` shard widened BF16 -> F32.
+    if name.ends_with(".linear_attn.A_log") || name.ends_with(".linear_attn.dt_bias") {
+        let raw = fq.read_part(name, "data")?;
+        let vh = g.gdn_v_heads as usize;
+        let hh = vh / tp_u;
+        ensure!(raw.len() == vh * 2, "{name}: {} B != {}", raw.len(), vh * 2);
+        return Ok(bf16_bytes_to_f32_bytes(&raw[r * hh * 2..(r + 1) * hh * 2]));
+    }
+
+    // 5. All other replicated dense tensors (norms, routers, HC inject/norm, indexer, PLE dense/consts).
+    let t = fq.tensor(name)?;
+    if t.kind == saber_mem::fitq::FitqKind::Exact {
+        return Ok(fq.read_part(name, "data")?);
+    }
+    Ok(fq.decode_tensor_bf16(name)?)
+}
+
+/// Native EXL3 v2 dense-record resolver: reads BF16/F16/F32/trellis tensors directly from the
+/// EXL3 checkpoint directory, slicing TP=2 tensors and quantizing HC8 mixers on the fly.
+fn exl3_dense_record(exl3: &Exl3Ckpt, rank: u32, name: &str) -> anyhow::Result<Vec<u8>> {
+    let r = rank as usize;
+    let g = super::boot_geom();
+
+    // 1. HC8 mixer matrices (`<src>.hc8`): quantize BF16/F16 mixer on the fly (`hc8::quantize`).
+    if let Some(src) = name.strip_suffix(".hc8") {
+        let (raw, shape) = exl3.read_bf16_bytes(src)?;
+        ensure!(
+            shape.len() == 2,
+            "{src}: hc8 expects 2D shape {:?}",
+            shape
+        );
+        return super::hc8::quantize(&raw, shape[0] as usize, shape[1] as usize);
+    }
+
+    // 2. Merged GDN `layer.<L>.gdn.in_proj_ba.w`: concat rank r's half of `in_proj_b` + `in_proj_a`.
+    if let Some(rest) = name.strip_prefix("layer.") {
+        if let Some(ls) = rest.strip_suffix(".gdn.in_proj_ba.w") {
+            let l: u32 = ls.parse().with_context(|| format!("bad layer in {name}"))?;
+            let pre = format!("model.language_model.layers.{l}.linear_attn.");
+            let vh = g.gdn_v_heads as usize;
+            let hh = vh / 2;
+            let row_bytes = g.hidden as usize * 2;
+            let mut out = Vec::with_capacity(2 * hh * row_bytes);
+            for suf in ["in_proj_b.weight", "in_proj_a.weight"] {
+                let (raw, _) = exl3.read_bf16_bytes(&format!("{pre}{suf}"))?;
+                ensure!(raw.len() == vh * row_bytes, "{pre}{suf}: {} B", raw.len());
+                out.extend_from_slice(&raw[r * hh * row_bytes..(r + 1) * hh * row_bytes]);
+            }
+            return Ok(out);
+        }
+    }
+
+    // 3. GDN `linear_attn.conv1d.weight`: TP=2 slice of Q, K, V channel ranges.
+    if name.ends_with(".linear_attn.conv1d.weight") {
+        let (raw, _) = exl3.read_bf16_bytes(name)?;
+        let kd = (g.gdn_k_heads * g.gdn_k_dim) as usize;
+        let vd = (g.gdn_v_heads * g.gdn_v_dim) as usize;
+        let ck = g.gdn_conv_kernel as usize;
+        let elem = ck * 2;
+        ensure!(
+            raw.len() == (2 * kd + vd) * elem,
+            "{name}: {} B != {} * {elem}",
+            raw.len(),
+            2 * kd + vd
+        );
+        let hkd = kd / 2;
+        let hvd = vd / 2;
+        let mut out = Vec::with_capacity((kd + hvd) * elem);
+        out.extend_from_slice(&raw[(r * hkd) * elem..((r + 1) * hkd) * elem]);
+        out.extend_from_slice(&raw[(kd + r * hkd) * elem..(kd + (r + 1) * hkd) * elem]);
+        out.extend_from_slice(&raw[(2 * kd + r * hvd) * elem..(2 * kd + (r + 1) * hvd) * elem]);
+        return Ok(out);
+    }
+
+    // 4. GDN `linear_attn.A_log` and `dt_bias`: TP=2 half widened to F32.
+    if name.ends_with(".linear_attn.A_log") || name.ends_with(".linear_attn.dt_bias") {
+        let (vals, _) = exl3.read_f32(name)?;
+        let vh = g.gdn_v_heads as usize;
+        let hh = vh / 2;
+        ensure!(vals.len() == vh, "{name}: {} elems != {vh}", vals.len());
+        let mut out = Vec::with_capacity(hh * 4);
+        for &v in &vals[r * hh..(r + 1) * hh] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        return Ok(out);
+    }
+
+    // 5. Token embedding half (`embed_tokens.weight`) when requested by rank.
+    if name == "model.language_model.embed_tokens.weight" {
+        let (raw, _) = exl3.read_bf16_bytes(name)?;
+        let half = (EMBED_HALF as usize) * (embed_row_bytes() as usize);
+        ensure!(raw.len() == 2 * half, "{name}: {} B != {}", raw.len(), 2 * half);
+        return Ok(raw[r * half..(r + 1) * half].to_vec());
+    }
+
+    // 6. All other replicated dense tensors (norms, routers, HC inject/norm, indexer, PLE dense).
+    let (raw, _) = exl3.read_bf16_bytes(name)?;
+    Ok(raw)
 }

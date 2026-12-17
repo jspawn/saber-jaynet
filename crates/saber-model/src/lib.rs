@@ -28,6 +28,7 @@ pub mod kolibri;
 pub mod qwen3_5_moe;
 pub mod qwen4_exp;
 pub mod qwen4_moe;
+pub mod qwen4chat;
 pub mod ripple;
 pub mod template;
 pub mod tokenizer;

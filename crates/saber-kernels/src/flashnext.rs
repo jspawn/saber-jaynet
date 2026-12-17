@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, Result};
 
 pub const PROD_RULES_TEXT: &str = include_str!("../rules/flashnext_gfx1201.toml");
+/// QW4-WP2c: Qwen4-35B-A3B's table (hidden 2,048 / HC rank 256; the `_qw4` HC objects, the bf16 bands at
+/// Qwen4's N / K), measured on card 1 at its own shapes. Flash-Next's table above is untouched.
+pub const QW4_RULES_TEXT: &str = include_str!("../rules/flashnext_qw4_gfx1201.toml");
 pub const PLUGIN: &str = "flashnext_hc";
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -117,6 +120,11 @@ pub struct HcPolicy {
     /// shipped down (`default`, the control).
     #[serde(default)]
     pub down131: u32,
+    /// FN179 (the lean prefill HC down): the dq downs whose ADDED symbol runs ([`down179`]). Not a
+    /// rules-table row: the boot sets it from `--fn-prefill-hc-down`; 0 = the shipped dq down
+    /// (`none`, the control).
+    #[serde(default)]
+    pub down179: u32,
     /// FN141 (the drained-ring twins): the families whose ADDED symbol runs ([`k141`]). Not a
     /// rules-table row: the boot sets it from `--fn-k141`; 0 = every shipped symbol (the control).
     #[serde(default)]
@@ -126,6 +134,335 @@ pub struct HcPolicy {
     /// shipped symbol (`none`, the control).
     #[serde(default)]
     pub route163: u32,
+    /// I8-TRUNK-B2 (`--fn-trunk w8i-hc8-head`): the target trunk's W8 GEMMs (GDN in / out, QSA
+    /// q|k|v / o) run the rotated int8 form (`flashnext_trunk8i`: had_2048 + signs producer, iu8
+    /// GEMM on the overlay's records). Not a rules-table row: the boot sets it from `--fn-trunk`
+    /// (every emitter and dry run starts from it); false = the e4m3 trunk (the default).
+    #[serde(default)]
+    pub i8r: bool,
+    /// I8-TRUNK-B6 (`--fn-i8r-rot had128`, only with [`Self::i8r`]): the rotation is the had_128
+    /// BLOCK (one 1 x 128 activation group) -- the producers / rq8 cells run their `b128` twins
+    /// (`flashnext_trunk8i_b128`, `flashnext_attnfuse_r8b`, `flashnext_gdn_fc_r8b`); false = had_2048.
+    #[serde(default)]
+    pub i8r_b128: bool,
+    /// I8-TRUNK-B7 (`--fn-i8r-inproj stage`, the had128 arm's default; only with [`Self::i8r_b128`]):
+    /// the merged in-projection runs `fn86i_t8_rq8gw8_sfx_n128_m<MR>_ldc` (`flashnext_trunk8i_s128`:
+    /// rotation + quant in the A staging, BN 128) -- byte-identical to B6's `rq8bw8` cell (`b6` = the
+    /// control).
+    #[serde(default)]
+    pub i8r_s128: bool,
+}
+
+/// QW4-WP2b: THE HC GEOMETRY -> CODE OBJECT TABLE (docs/QWEN4-35B.md §8.wp2b). Every HC object
+/// (`flashnext_hc` and its generated twins) compiles from one source per geometry: Flash-Next's
+/// 4 x 2,560 rank 320 is the default build, `<object>_qw4` is the SAME source with `FN_GEOM_QW4`
+/// (Qwen4-35B-A3B: 4 x 2,048 rank 256). The SYMBOL NAMES are identical in both objects (the cfg name
+/// is the wave layout `m<MF>w<NW>t<T>`, never the geometry); what differs per geometry is the
+/// object, the column tiles (and so a cfg's column groups G = gridDim.z), the A-slab chunk `kc`, the
+/// ups' `grid_x` and the hc8 up's scale group. A caller picks the row by the model's
+/// `(hc_count, hidden, lowrank)` and launches the planned symbol in that row's object.
+pub mod hcgeom {
+    /// One compiled HC geometry.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct HcGeom {
+        pub hc_count: u32,
+        pub hidden: u32,
+        pub lowrank: u32,
+        /// The objects (stems): FN5/FN11/FN21 bf16 parent, FN108 `_h8`, FN122b prefill tiles + the
+        /// dequant, FN131 decode downs, FN141 decode ups.
+        pub hc: &'static str,
+        pub hc8: &'static str,
+        pub hc8p: &'static str,
+        pub hc131: &'static str,
+        pub hc141: &'static str,
+        /// FN179 (an arm, not the default): built for Flash-Next only.
+        pub hc179: Option<&'static str>,
+        /// (cfg, kc): the v2 down cfgs' A-slab chunk at this geometry (FN_KC1 / FN_KC2 / k<KC>).
+        pub down_kc: &'static [(&'static str, u32)],
+        /// The K slices a stream the compiled cfgs admit (hidden / sps whole 64-k groups).
+        pub sps_allowed: &'static [u32],
+    }
+
+    const FN_KC: &[(&str, u32)] = &[
+        ("m1w3t1", 320),
+        ("m1w3t1d", 320),
+        ("m1w3t1p", 320),
+        ("m1w3t1q", 320),
+        ("m2w7t3", 320),
+        ("m2w21t1", 320),
+        ("m1w7t1", 640),
+        ("m1w7t1d", 640),
+        ("m1w7t1p", 640),
+        ("m8w21t1k64q", 64),
+        ("m8w21t1k64qb", 64),
+    ];
+    const QW4_KC: &[(&str, u32)] = &[
+        ("m1w3t1", 256),
+        ("m1w3t1d", 256),
+        ("m1w3t1p", 256),
+        ("m1w3t1q", 256),
+        ("m2w7t3", 256),
+        ("m2w21t1", 256),
+        ("m1w7t1", 512),
+        ("m1w7t1d", 512),
+        ("m1w7t1p", 512),
+        ("m8w21t1k64q", 64),
+        ("m8w21t1k64qb", 64),
+    ];
+
+    /// Flash-Next (`qwen4_exp`, the shipped objects).
+    pub const FLASHNEXT: HcGeom = HcGeom {
+        hc_count: 4,
+        hidden: 2560,
+        lowrank: 320,
+        hc: "flashnext_hc",
+        hc8: "flashnext_hc8",
+        hc8p: "flashnext_hc8p",
+        hc131: "flashnext_hc131",
+        hc141: "flashnext_hc141",
+        hc179: Some("flashnext_hc179"),
+        down_kc: FN_KC,
+        sps_allowed: &[1, 2, 4, 5, 8, 10],
+    };
+    /// Qwen4-35B-A3B (`qwen4_moe`): the `_qw4` objects.
+    pub const QWEN4: HcGeom = HcGeom {
+        hc_count: 4,
+        hidden: 2048,
+        lowrank: 256,
+        hc: "flashnext_hc_qw4",
+        hc8: "flashnext_hc8_qw4",
+        hc8p: "flashnext_hc8p_qw4",
+        hc131: "flashnext_hc131_qw4",
+        hc141: "flashnext_hc141_qw4",
+        hc179: Some("flashnext_hc179_qw4"),
+        down_kc: QW4_KC,
+        sps_allowed: &[1, 2, 4, 8],
+    };
+    pub const ALL: [HcGeom; 2] = [FLASHNEXT, QWEN4];
+
+    /// The compiled row for a model's HC config; `None` = no object holds it (a refusal).
+    #[must_use]
+    pub fn for_model(hc_count: u32, hidden: u32, lowrank: u32) -> Option<HcGeom> {
+        ALL.into_iter()
+            .find(|g| (g.hc_count, g.hidden, g.lowrank) == (hc_count, hidden, lowrank))
+    }
+
+    impl HcGeom {
+        /// The down's output columns: lowrank + the hc_count injection logits (the final mixer:
+        /// lowrank only).
+        #[must_use]
+        pub fn ncol(&self, final_mix: bool) -> u32 {
+            self.lowrank + if final_mix { 0 } else { self.hc_count }
+        }
+        /// 16-column tiles (Flash-Next 21, Qwen4 17).
+        #[must_use]
+        pub fn tiles(&self, final_mix: bool) -> u32 {
+            self.ncol(final_mix).div_ceil(16)
+        }
+        /// The partials' row stride (floats): the mix's tiles x 16 (336 / 272).
+        #[must_use]
+        pub fn partial_stride(&self) -> u32 {
+            self.tiles(false) * 16
+        }
+        /// A v2 down cfg's column groups (gridDim.z): ceil(tiles / (waves x tiles a wave)).
+        #[must_use]
+        pub fn groups(&self, waves: u32, tpw: u32, final_mix: bool) -> u32 {
+            self.tiles(final_mix).div_ceil(waves * tpw)
+        }
+        /// A v2 down cfg's A-slab chunk at this geometry.
+        #[must_use]
+        pub fn kc(&self, cfg: &str) -> Option<u32> {
+            self.down_kc.iter().find(|r| r.0 == cfg).map(|r| r.1)
+        }
+        /// A v2 up cfg's grid x: `s*` one stream a wave over 16 columns, `w*` 4 waves x 16, `p*` 8 x 16.
+        #[must_use]
+        pub fn up_grid_x(&self, cfg: &str) -> Option<u32> {
+            match cfg.as_bytes().first()? {
+                b's' => Some(self.hidden / 16),
+                b'w' => Some(self.hidden / 64),
+                b'p' => Some(self.hidden / 128),
+                _ => None,
+            }
+        }
+        /// The hc8 (FN108) record groups along K: 128 for a down (K = W), K / 4 for an up (K <
+        /// 1,024) -- `hc8::group`'s law.
+        #[must_use]
+        pub fn hc8_groups(&self) -> (u32, u32) {
+            (128, self.lowrank / 4)
+        }
+        /// Every object stem of this geometry.
+        #[must_use]
+        pub fn objects(&self) -> Vec<&'static str> {
+            let mut v = vec![self.hc, self.hc8, self.hc8p, self.hc131, self.hc141];
+            v.extend(self.hc179);
+            v
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::flashnext::FlashNextRules;
+
+        #[test]
+        fn qw4wp2b_flashnext_row_is_the_rules_tables_and_qwen4_is_17_tiles() {
+            let r = FlashNextRules::prod().unwrap();
+            let g = for_model(r.model.hc_count, r.model.hidden, r.model.lowrank).unwrap();
+            assert_eq!(g, FLASHNEXT);
+            assert_eq!(g.partial_stride(), r.hc.partial_stride);
+            assert_eq!(g.sps_allowed, r.hc.sps_allowed.as_slice());
+            for d in &r.hc.down_v2 {
+                assert_eq!(g.kc(&d.cfg), Some(d.kc), "{}", d.cfg);
+                assert_eq!(g.groups(d.waves, d.tiles, false), d.groups, "{}", d.cfg);
+            }
+            for u in &r.hc.up_v2 {
+                assert_eq!(g.up_grid_x(&u.cfg), Some(u.grid_x), "{}", u.cfg);
+            }
+            assert_eq!(g.hc8_groups(), (128, 80));
+            let q = for_model(4, 2048, 256).unwrap();
+            assert_eq!(q, QWEN4);
+            assert_eq!(
+                (q.tiles(false), q.tiles(true), q.partial_stride()),
+                (17, 16, 272)
+            );
+            assert_eq!(q.hc8_groups(), (128, 64));
+            // NEGATIVE CONTROL: an uncompiled geometry is refused
+            assert!(for_model(4, 2048, 320).is_none() && for_model(4, 3072, 256).is_none());
+        }
+
+        #[test]
+        fn qw4wp2b_every_qwen4_cfg_tiles_its_band_k_slice_and_covers_its_columns() {
+            let q = QWEN4;
+            // (cfg, NW, T, the sps it serves): the rules bands (1: sps 4, <= 64: sps 2, prefill sps 1)
+            for (cfg, nw, t, sps) in [
+                ("m1w3t1d", 3, 1, 4),
+                ("m1w3t1", 3, 1, 4),
+                ("m1w7t1", 7, 1, 2),
+                ("m1w7t1d", 7, 1, 2),
+                ("m2w21t1", 21, 1, 1),
+                ("m2w7t3", 7, 3, 1),
+                ("m8w21t1k64q", 21, 1, 1),
+                ("m8w21t1k64qb", 21, 1, 1),
+            ] {
+                let kc = q.kc(cfg).unwrap();
+                assert!(q.sps_allowed.contains(&sps));
+                let kw = q.hidden / sps;
+                assert_eq!(kw % kc, 0, "{cfg}: kw {kw} kc {kc}");
+                for fin in [false, true] {
+                    assert!(q.groups(nw, t, fin) * nw * t >= q.tiles(fin), "{cfg}");
+                }
+            }
+            for s in q.sps_allowed {
+                assert_eq!((q.hidden / s) % 64, 0);
+            }
+            assert_eq!(q.groups(3, 1, false), 6);
+            assert_eq!(q.groups(7, 1, false), 3);
+            assert_eq!(q.up_grid_x("s1d"), Some(128));
+            assert_eq!(q.up_grid_x("p4s"), Some(16));
+            // the FN131 phase-split decode downs: kw = KW (the whole slab) at the routed sps
+            for (cfg, sps, _, _) in crate::flashnext::down131::ROUTE {
+                assert_eq!(q.hidden % sps, 0, "{cfg}");
+            }
+            assert_eq!(QWEN4.objects().len(), 6);
+            assert!(QWEN4.objects().iter().all(|o| o.ends_with("_qw4")));
+        }
+    }
+}
+
+/// FN179: the LEAN prefill HC down (LEDGER FN179). The NEW object `flashnext_hc179` (generated by
+/// `tools/gen_fn179_hc179.py`) holds `fn179_down_<mode>_v2_<cfg>`: flashnext_hc8p's dq down body
+/// (`m8w21t1k64qb`, FN122c) at 64-row blocks (MF 4), specialized to sps 1 (every workgroup its
+/// stream's writer, the four-slice sum unrolled), the weight ring's head read after the norm and a
+/// 12-waves-a-SIMD register budget (110 VGPRs, no scratch: two 21-wave workgroups a WGP) -- the
+/// parent's arguments, grid x / z and per-element chains; byte-equal by the card-1 oracle
+/// (`tools/capture/fn179/fn179_twin.py`, M 513..8,192, four modes, NaN codes, controls caught).
+pub mod down179 {
+    /// lean: the dq downs on the lean body.
+    pub const LEAN: u32 = 1 << 0;
+    pub const ALL: u32 = LEAN;
+    pub const NAMES: [&str; 1] = ["lean"];
+    /// The parent (the dq down, `prefill122::DQ_DOWN`'s cfg) and the added cfg + its row
+    /// fragments (MF) and waves. MEASURED (LEDGER FN179 t3, card 1, IC-cold, combine): 0.861 /
+    /// 0.835 / 0.837 / 0.871 x the parent at 1,024 / 2,048 / 4,096 / 8,192 rows.
+    pub const PARENT_CFG: &str = "m8w21t1k64qb";
+    pub const CFG: &str = "m4w21t1k64p4qa4so12l";
+    pub const MF: u32 = 4;
+    pub const WAVES: u32 = 21;
+    pub const WAVES_QW4: u32 = 17;
+    pub const MODES: [&str; 4] = ["mix", "expand", "combine", "final"];
+
+    /// Waves per workgroup for `hc_lowrank` (17 for Qwen4's 256+4 columns, 21 for Flash-Next's 320+4).
+    #[must_use]
+    pub const fn waves_for(hc_lowrank: u32) -> u32 {
+        if hc_lowrank == 256 { WAVES_QW4 } else { WAVES }
+    }
+
+    /// The added symbol for a planned dq down `sym` (`fn_hc_down_<mode>_v2_m8w21t1k64qb`) at
+    /// `sps` slices; `None` = keep it (another cfg / mode / sps: S1 is only the sps 1 class).
+    #[must_use]
+    pub fn route(sym: &str, sps: u32) -> Option<String> {
+        let rest = sym.strip_prefix("fn_hc_down_")?;
+        let (mode, cfg) = rest.split_once("_v2_")?;
+        (sps == 1 && cfg == PARENT_CFG && MODES.contains(&mode))
+            .then(|| format!("fn179_down_{mode}_v2_{CFG}"))
+    }
+
+    /// The shipped parent of an added symbol.
+    #[must_use]
+    pub fn parent(sym: &str) -> Option<String> {
+        let rest = sym.strip_prefix("fn179_down_")?;
+        let (mode, cfg) = rest.split_once("_v2_")?;
+        (cfg == CFG && MODES.contains(&mode)).then(|| format!("fn_hc_down_{mode}_v2_{PARENT_CFG}"))
+    }
+
+    /// `--fn-prefill-hc-down none|default|lean|all`.
+    ///
+    /// # Errors
+    /// An unknown name.
+    pub fn parse(s: &str) -> Result<u32, String> {
+        match s.trim() {
+            "default" | "none" | "" => Ok(0),
+            "all" | "lean" => Ok(LEAN),
+            t => Err(format!(
+                "--fn-prefill-hc-down: unknown form {t:?} (lean, none)"
+            )),
+        }
+    }
+
+    #[must_use]
+    pub fn names(m: u32) -> String {
+        if m & LEAN != 0 { "lean" } else { "none" }.into()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn fn179_the_route_takes_the_dq_downs_at_sps1_only_and_parent_inverts_it() {
+            for mode in MODES {
+                let ship = format!("fn_hc_down_{mode}_v2_{PARENT_CFG}");
+                let new = route(&ship, 1).unwrap();
+                assert_eq!(new, format!("fn179_down_{mode}_v2_{CFG}"));
+                assert_eq!(parent(&new), Some(ship.clone()));
+                assert!(route(&ship, 2).is_none(), "S1 is the sps 1 class only");
+            }
+            // NEGATIVE CONTROLS: the fp8 q down, the shipped prefill cfg, the rr twins, an up
+            for s in [
+                "fn_hc_down_combine_v2_m8w21t1k64q_h8",
+                "fn_hc_down_combine_v2_m2w21t1_h8",
+                "fn_hc_down_combinerr_v2_m8w21t1k64qb",
+                "fn_hc_up_bf16_v2_p4s",
+            ] {
+                assert!(route(s, 1).is_none(), "{s}");
+            }
+            assert_eq!(parse("none"), Ok(0));
+            assert_eq!(parse("lean"), Ok(LEAN));
+            assert!(parse("split").is_err());
+            assert_eq!(names(LEAN), "lean");
+            assert_eq!(names(0), "none");
+        }
+    }
 }
 
 /// FN131: the fp8-mixer HC DOWN at the decode forms RE-TILED BY PHASE (LEDGER FN131). The NEW object
@@ -374,8 +711,12 @@ pub mod sel128 {
     pub const MAX_ROWS: u32 = 8;
     /// Threads a workgroup.
     pub const UNION_THREADS: u32 = 1024;
+    pub const UNION_BM_THREADS: u32 = 512;
+    pub const UNION_BM_MAX_ROWS: u32 = 16;
+    pub const UNION_BM_MAX_GROUPS: u64 = 16_384;
     pub const SCORE_THREADS: u32 = 64;
     pub const UNION_SYMBOL: &str = "fn128_qsa_union_s1k";
+    pub const UNION_BM_SYMBOL: &str = "fn128_qsa_union_bm";
     pub const SCORE_SYMBOL: &str = "fn128_qsa_score_s1";
     /// The top-k's instantiations: (keys a thread, threads, symbol), smallest first.
     /// (the 262,144 band = 128 keys a thread at 512: not built, that band keeps the parent; 64
@@ -397,14 +738,29 @@ pub mod sel128 {
             .map(|(_, nt, s)| (*s, *nt))
     }
 
+    /// QW4-W6c: 8-bit LDS histogram top-512 at 256 threads for `sstride <= 8192` (6.4x faster at
+    /// 8k, 2.1x at 16k, 1.8x at 32k; bit-exact), falling back to `topk_cell` above 8192.
+    #[must_use]
+    pub fn topk_cell_h8(sstride: u64) -> Option<(&'static str, u32)> {
+        if sstride <= 2048 {
+            Some(("fn128_qsa_topk512_h8_k8", 256))
+        } else if sstride <= 4096 {
+            Some(("fn128_qsa_topk512_h8_k16", 256))
+        } else if sstride <= 8192 {
+            Some(("fn128_qsa_topk512_h8_k32", 256))
+        } else {
+            topk_cell(sstride)
+        }
+    }
+
     /// Is `sym` one of the added symbols (its parent's class: byte-equal by the oracle)?
     #[must_use]
     pub fn parent(sym: &str) -> Option<&'static str> {
-        if TOPK_CELLS.iter().any(|c| c.2 == sym) {
+        if TOPK_CELLS.iter().any(|c| c.2 == sym) || sym.starts_with("fn128_qsa_topk512_h8_") {
             Some(crate::fn19::TOPK_SYMBOL)
-        } else if sym.starts_with("fn128_qsa_union_s") {
+        } else if sym.starts_with("fn128_qsa_union_s") || sym == UNION_BM_SYMBOL {
             Some(crate::fn19::UNION_SYMBOL)
-        } else if sym == SCORE_SYMBOL {
+        } else if sym == SCORE_SYMBOL || sym.starts_with("fn128_qsa_score_wmma_r32") {
             Some(crate::fn19::SCORE_SYMBOL)
         } else {
             None
@@ -875,9 +1231,10 @@ pub mod fuse86 {
     pub const F6_MAX_W: u32 = 5;
     /// Launches family 6 removes at a site.
     pub const F6_SAVED: u32 = 2;
-    /// Family 6's symbols (bf16 / e4m3 KV pages).
+    /// Family 6's symbols (bf16 / e4m3 / int8 KV pages).
     pub const F6_FRONT_BF16: &str = "fn_attnfuse_front_h256_bf16";
     pub const F6_FRONT_FP8: &str = "fn_attnfuse_front_h256_fp8";
+    pub const F6_FRONT_I8: &str = "fn_attnfuse_front_h256_i8";
     /// Family 7 (ATTN-OPT-3): a TARGET QSA layer's split-KV combine + family 1's gate + act quant at a
     /// decode / verify step as ONE launch (`fn_attnfuse_combine_gate_q8_h256`, 2 -> 1; byte-equal to
     /// the pair); its site is family 1's (the q8 gate), so `f7` needs `f1`. In [`ALL`] since the
@@ -1086,6 +1443,23 @@ impl FlashNextRules {
         Self::from_toml(PROD_RULES_TEXT)
     }
 
+    /// QW4-WP2c: the committed table of a model's HC geometry (`hcgeom::for_model`): Flash-Next's
+    /// (4, 2560, 320) is [`Self::prod`] exactly, Qwen4's (4, 2048, 256) is [`QW4_RULES_TEXT`]; any
+    /// other geometry is refused by name (no object holds it).
+    pub fn for_geom(hc_count: u32, hidden: u32, lowrank: u32) -> Result<Self> {
+        let g = hcgeom::for_model(hc_count, hidden, lowrank).ok_or_else(|| {
+            Error::Rule(format!(
+                "flashnext HC geometry {hc_count} x {hidden} rank {lowrank} has no compiled objects \
+                 (hcgeom: 4 x 2560 rank 320, 4 x 2048 rank 256)"
+            ))
+        })?;
+        if g == hcgeom::QWEN4 {
+            Self::from_toml(QW4_RULES_TEXT)
+        } else {
+            Self::prod()
+        }
+    }
+
     pub fn from_toml(text: &str) -> Result<Self> {
         let r: FlashNextRules = toml::from_str(text).map_err(|e| Error::Parse(e.to_string()))?;
         if r.schema_version != 1 {
@@ -1095,11 +1469,34 @@ impl FlashNextRules {
             )));
         }
         let (m, hc) = (&r.model, &r.hc);
-        if (m.hc_count, m.hidden, m.lowrank) != (4, 2560, 320) {
+        // QW4-WP2c: the geometry is a row of `hcgeom` (the objects that exist), not one constant.
+        let Some(geom) = hcgeom::for_model(m.hc_count, m.hidden, m.lowrank) else {
             return Err(Error::Rule(format!(
-                "flashnext HC geometry {} x {} rank {} is not the compiled 4 x 2560 rank 320",
+                "flashnext HC geometry {} x {} rank {} is not a compiled geometry (4 x 2560 rank \
+                 320, 4 x 2048 rank 256)",
                 m.hc_count, m.hidden, m.lowrank
             )));
+        };
+        if hc.partial_stride != geom.partial_stride()
+            || hc.sps_allowed.iter().any(|s| !geom.sps_allowed.contains(s))
+        {
+            return Err(Error::Rule(format!(
+                "flashnext HC table: partial_stride {} / sps {:?} are not the compiled {} / {:?}",
+                hc.partial_stride,
+                hc.sps_allowed,
+                geom.partial_stride(),
+                geom.sps_allowed
+            )));
+        }
+        for d in &hc.down_v2 {
+            if geom.kc(&d.cfg) != Some(d.kc) {
+                return Err(Error::Rule(format!(
+                    "flashnext hc.down_v2 `{}`: kc {} is not the compiled {:?}",
+                    d.cfg,
+                    d.kc,
+                    geom.kc(&d.cfg)
+                )));
+            }
         }
         if hc.launches_per_mix != 2 || hc.launches_per_layer != 2 * hc.launches_per_mix {
             return Err(Error::Rule(format!(
@@ -1461,6 +1858,146 @@ pub fn band_rows(sym: &str) -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// QW4-WP2c: every bf16 shape name of a table at its N, the HC plan of every mode / out at the
+    /// band edges and inside them -- the table's whole resolution as data.
+    fn resolution(r: &FlashNextRules) -> Vec<String> {
+        let mut v = Vec::new();
+        for m in [
+            1u32, 2, 3, 8, 16, 17, 31, 64, 65, 200, 512, 513, 1024, 2048, 4096, 8192,
+        ] {
+            for mode in [
+                MixMode::Mix,
+                MixMode::Expand,
+                MixMode::Combine,
+                MixMode::Final,
+            ] {
+                for out in [MixOut::Bf16, MixOut::Q8, MixOut::Q8Tiled] {
+                    v.push(format!(
+                        "{m} {mode:?} {out:?} {:?}",
+                        r.mix_plan(mode, out, m)
+                    ));
+                }
+            }
+            for g in &r.bgemm {
+                for &n in &g.n {
+                    v.push(format!(
+                        "{} {m} {:?}",
+                        g.shape,
+                        r.bgemm_route(&g.shape, m, n)
+                    ));
+                }
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn qw4wp2c_flashnext_table_resolves_exactly_as_before() {
+        // `for_geom` at Flash-Next's geometry IS the committed table (the file is untouched by
+        // QW4-WP2c) and resolves every mix / GEMM the same, row for row
+        let fn_ = FlashNextRules::for_geom(4, 2560, 320).unwrap();
+        let prod = FlashNextRules::prod().unwrap();
+        assert_eq!(fn_, prod);
+        assert_eq!(resolution(&fn_), resolution(&prod));
+        // and the Qwen4 table is another table (the controls: not Flash-Next's rows)
+        let q = FlashNextRules::for_geom(4, 2048, 256).unwrap();
+        assert_ne!(resolution(&q), resolution(&prod));
+        assert!(FlashNextRules::for_geom(4, 2048, 320).is_err());
+        assert!(FlashNextRules::for_geom(4, 3072, 256).is_err());
+    }
+
+    #[test]
+    fn qw4wp2c_qwen4_table_is_hcgeom_qwen4_and_covers_every_row_count_and_shape() {
+        let r = FlashNextRules::for_geom(4, 2048, 256).unwrap();
+        let g = hcgeom::QWEN4;
+        assert_eq!(
+            (r.model.hc_count, r.model.hidden, r.model.lowrank),
+            (4, 2048, 256)
+        );
+        assert_eq!(r.hc.partial_stride, g.partial_stride());
+        assert_eq!(r.hc.sps_allowed.as_slice(), g.sps_allowed);
+        for d in &r.hc.down_v2 {
+            assert_eq!(g.kc(&d.cfg), Some(d.kc), "{}", d.cfg);
+            assert_eq!(g.groups(d.waves, d.tiles, false), d.groups, "{}", d.cfg);
+        }
+        for u in &r.hc.up_v2 {
+            assert_eq!(g.up_grid_x(&u.cfg), Some(u.grid_x), "{}", u.cfg);
+        }
+        for m in 1..=8192 {
+            let b = r.hc_band(m).unwrap();
+            assert_eq!((2048 / b.sps) % 64, 0);
+            let p = r.mix_plan(MixMode::Combine, MixOut::Q8, m).unwrap();
+            assert_eq!(p.part_bytes, 4 * u64::from(p.sps) * u64::from(m) * 272 * 4);
+        }
+        // every Qwen4 bf16 shape at its N (config.json + shapes.json): rows 1..=64 and the top band
+        for (shape, n, top) in [
+            ("gdn.in_proj.tp1", 12352, 8192),
+            ("gdn.in_proj.tp2", 6176, 8192),
+            ("gdn.out_proj.tp1", 2048, 8192),
+            ("gdn.out_proj.tp2", 2048, 8192),
+            ("qsa.q_proj.tp1", 8192, 8192),
+            ("qsa.q_proj.tp2", 4096, 8192),
+            ("qsa.kv_proj.tp1", 512, 8192),
+            ("qsa.kv_proj.tp2", 256, 8192),
+            ("qsa.index_qk", 640, 8192),
+            ("qsa.proj.tp1", 9856, 8192),
+            ("qsa.proj.tp2", 5248, 8192),
+            ("moe.router", 256, 8192),
+            ("mtp.fc", 2048, 2048),
+            ("ple.value_proj", 2048, 8192),
+            ("ple.key_proj", 8192, 8192),
+            ("vision.merger.fc2", 2048, 2048),
+            ("head.tp2", 124160, 64),
+        ] {
+            for m in (1..=64).chain([top]) {
+                let (l, sp) = r
+                    .bgemm_route(shape, m, n)
+                    .unwrap_or_else(|e| panic!("{shape} M{m}: {e}"));
+                assert_eq!(l.grid[2], sp);
+            }
+            assert!(
+                r.bgemm_route(shape, top + 1, n).is_err(),
+                "{shape}: past the top band"
+            );
+            // the CONTROL: Flash-Next's N is not a Qwen4 row (where the two models' N differ; the kv /
+            // indexer projections share N and differ in K only)
+            let fn_n = FlashNextRules::prod()
+                .unwrap()
+                .bgemm
+                .iter()
+                .find(|g| g.shape == shape)
+                .unwrap()
+                .n[0];
+            assert!(
+                fn_n == n || r.bgemm_route(shape, 1, fn_n).is_err(),
+                "{shape}"
+            );
+        }
+    }
+
+    #[test]
+    fn qw4wp2c_a_table_off_its_geometry_is_refused() {
+        // Flash-Next's stride / an uncompiled sps / Flash-Next's kc in the Qwen4 table: refused by name
+        for (from, to) in [
+            ("partial_stride = 272", "partial_stride = 336"),
+            (
+                "sps_allowed = [1, 2, 4, 8]",
+                "sps_allowed = [1, 2, 4, 5, 8]",
+            ),
+            ("kc = 512", "kc = 640"),
+            ("lowrank = 256", "lowrank = 320"),
+        ] {
+            let t = QW4_RULES_TEXT.replacen(from, to, 1);
+            assert_ne!(t, QW4_RULES_TEXT, "{from}");
+            assert!(
+                FlashNextRules::from_toml(&t).is_err(),
+                "{to} must be refused"
+            );
+        }
+        let t = PROD_RULES_TEXT.replacen("hidden = 2560", "hidden = 2048", 1);
+        assert!(FlashNextRules::from_toml(&t).is_err());
+    }
 
     #[test]
     fn the_prod_table_parses_and_covers_every_row_count() {

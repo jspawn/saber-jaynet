@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "flashnext_gdn"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_gdn.hip"
-source_sha256 = "4583d9ad9ac575feb513ef1ff6e1b1e783ed0f75e4d8246d1d229e157e17fa01"
+source_sha256 = "fd8ef412f94cb6034590cf7717f50c0c20283f8bc0c2699500d5ba90b1d5af11"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "74da35cdea7cd95f2908b6e71327a552d92d1bbe6a8a31d7d0631c03f32c448f"
+build_hash = "b3a0a050ea0fe2433be7e8cd7ff35d8e45322354ad37368f2b5ee67def696c92"
 hsaco = "flashnext_gdn.hsaco"
-hsaco_sha256 = "a1e0ed3139377dd4fc04b4de3aabb2db5465193def705ba6d67d74f7a7f9bed9"
+hsaco_sha256 = "17a4c7a72ecb7d1dda8b571ec358cd2bf8015ae0fcd11d5ab042b14575344f25"
 
 [[kernel]]
 name = "fn_gdn_chunk_scan_xg0_f16s_k128_v128_c64"
@@ -15,7 +15,7 @@ kernarg_segment_size = 92
 kernarg_segment_align = 8
 group_segment_fixed_size = 60928
 private_segment_fixed_size = 0
-vgpr_count = 246
+vgpr_count = 212
 sgpr_count = 56
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -105,7 +105,7 @@ kernarg_segment_size = 92
 kernarg_segment_align = 8
 group_segment_fixed_size = 60928
 private_segment_fixed_size = 0
-vgpr_count = 245
+vgpr_count = 211
 sgpr_count = 56
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -195,7 +195,7 @@ kernarg_segment_size = 92
 kernarg_segment_align = 8
 group_segment_fixed_size = 60928
 private_segment_fixed_size = 0
-vgpr_count = 247
+vgpr_count = 213
 sgpr_count = 56
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -285,7 +285,7 @@ kernarg_segment_size = 92
 kernarg_segment_align = 8
 group_segment_fixed_size = 60928
 private_segment_fixed_size = 0
-vgpr_count = 246
+vgpr_count = 212
 sgpr_count = 56
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -375,7 +375,7 @@ kernarg_segment_size = 92
 kernarg_segment_align = 8
 group_segment_fixed_size = 60928
 private_segment_fixed_size = 0
-vgpr_count = 247
+vgpr_count = 213
 sgpr_count = 56
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -459,14 +459,602 @@ value_kind = "by_value"
 name = "scale"
 
 [[kernel]]
+name = "fn_gdn_chunk_scan_xg_f16s_k128_v32_c64"
+symbol = "fn_gdn_chunk_scan_xg_f16s_k128_v32_c64.kd"
+kernarg_segment_size = 92
+kernarg_segment_align = 8
+group_segment_fixed_size = 44032
+private_segment_fixed_size = 0
+vgpr_count = 211
+sgpr_count = 54
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "k"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "v"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "a_mat"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "gcs"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "beta"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "h0"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "global_buffer"
+name = "o"
+
+[[kernel.arg]]
+offset = 64
+size = 8
+value_kind = "global_buffer"
+name = "ht"
+
+[[kernel.arg]]
+offset = 72
+size = 8
+value_kind = "global_buffer"
+name = "cu"
+
+[[kernel.arg]]
+offset = 80
+size = 4
+value_kind = "by_value"
+name = "h"
+
+[[kernel.arg]]
+offset = 84
+size = 4
+value_kind = "by_value"
+name = "hg"
+
+[[kernel.arg]]
+offset = 88
+size = 4
+value_kind = "by_value"
+name = "scale"
+
+[[kernel]]
+name = "fn_gdn_chunk_scan_xg_idx_f16s_k128_v128_c64"
+symbol = "fn_gdn_chunk_scan_xg_idx_f16s_k128_v128_c64.kd"
+kernarg_segment_size = 112
+kernarg_segment_align = 8
+group_segment_fixed_size = 60928
+private_segment_fixed_size = 0
+vgpr_count = 213
+sgpr_count = 56
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "k"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "v"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "a_mat"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "gcs"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "beta"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "h0"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "global_buffer"
+name = "o"
+
+[[kernel.arg]]
+offset = 64
+size = 8
+value_kind = "global_buffer"
+name = "ht"
+
+[[kernel.arg]]
+offset = 72
+size = 8
+value_kind = "global_buffer"
+name = "cu"
+
+[[kernel.arg]]
+offset = 80
+size = 4
+value_kind = "by_value"
+name = "h"
+
+[[kernel.arg]]
+offset = 84
+size = 4
+value_kind = "by_value"
+name = "hg"
+
+[[kernel.arg]]
+offset = 88
+size = 4
+value_kind = "by_value"
+name = "scale"
+
+[[kernel.arg]]
+offset = 96
+size = 8
+value_kind = "global_buffer"
+name = "h0_idx"
+
+[[kernel.arg]]
+offset = 104
+size = 8
+value_kind = "global_buffer"
+name = "ht_idx"
+
+[[kernel]]
+name = "fn_gdn_chunk_scan_xg_idx_f16s_k128_v32_c64"
+symbol = "fn_gdn_chunk_scan_xg_idx_f16s_k128_v32_c64.kd"
+kernarg_segment_size = 112
+kernarg_segment_align = 8
+group_segment_fixed_size = 44032
+private_segment_fixed_size = 0
+vgpr_count = 211
+sgpr_count = 55
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "k"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "v"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "a_mat"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "gcs"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "beta"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "h0"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "global_buffer"
+name = "o"
+
+[[kernel.arg]]
+offset = 64
+size = 8
+value_kind = "global_buffer"
+name = "ht"
+
+[[kernel.arg]]
+offset = 72
+size = 8
+value_kind = "global_buffer"
+name = "cu"
+
+[[kernel.arg]]
+offset = 80
+size = 4
+value_kind = "by_value"
+name = "h"
+
+[[kernel.arg]]
+offset = 84
+size = 4
+value_kind = "by_value"
+name = "hg"
+
+[[kernel.arg]]
+offset = 88
+size = 4
+value_kind = "by_value"
+name = "scale"
+
+[[kernel.arg]]
+offset = 96
+size = 8
+value_kind = "global_buffer"
+name = "h0_idx"
+
+[[kernel.arg]]
+offset = 104
+size = 8
+value_kind = "global_buffer"
+name = "ht_idx"
+
+[[kernel]]
+name = "fn_gdn_chunk_scan_xg_idx_k128_v128_c64"
+symbol = "fn_gdn_chunk_scan_xg_idx_k128_v128_c64.kd"
+kernarg_segment_size = 112
+kernarg_segment_align = 8
+group_segment_fixed_size = 60928
+private_segment_fixed_size = 0
+vgpr_count = 212
+sgpr_count = 56
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "k"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "v"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "a_mat"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "gcs"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "beta"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "h0"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "global_buffer"
+name = "o"
+
+[[kernel.arg]]
+offset = 64
+size = 8
+value_kind = "global_buffer"
+name = "ht"
+
+[[kernel.arg]]
+offset = 72
+size = 8
+value_kind = "global_buffer"
+name = "cu"
+
+[[kernel.arg]]
+offset = 80
+size = 4
+value_kind = "by_value"
+name = "h"
+
+[[kernel.arg]]
+offset = 84
+size = 4
+value_kind = "by_value"
+name = "hg"
+
+[[kernel.arg]]
+offset = 88
+size = 4
+value_kind = "by_value"
+name = "scale"
+
+[[kernel.arg]]
+offset = 96
+size = 8
+value_kind = "global_buffer"
+name = "h0_idx"
+
+[[kernel.arg]]
+offset = 104
+size = 8
+value_kind = "global_buffer"
+name = "ht_idx"
+
+[[kernel]]
+name = "fn_gdn_chunk_scan_xg_idx_k128_v32_c64"
+symbol = "fn_gdn_chunk_scan_xg_idx_k128_v32_c64.kd"
+kernarg_segment_size = 112
+kernarg_segment_align = 8
+group_segment_fixed_size = 44032
+private_segment_fixed_size = 0
+vgpr_count = 210
+sgpr_count = 54
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "k"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "v"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "a_mat"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "gcs"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "beta"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "h0"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "global_buffer"
+name = "o"
+
+[[kernel.arg]]
+offset = 64
+size = 8
+value_kind = "global_buffer"
+name = "ht"
+
+[[kernel.arg]]
+offset = 72
+size = 8
+value_kind = "global_buffer"
+name = "cu"
+
+[[kernel.arg]]
+offset = 80
+size = 4
+value_kind = "by_value"
+name = "h"
+
+[[kernel.arg]]
+offset = 84
+size = 4
+value_kind = "by_value"
+name = "hg"
+
+[[kernel.arg]]
+offset = 88
+size = 4
+value_kind = "by_value"
+name = "scale"
+
+[[kernel.arg]]
+offset = 96
+size = 8
+value_kind = "global_buffer"
+name = "h0_idx"
+
+[[kernel.arg]]
+offset = 104
+size = 8
+value_kind = "global_buffer"
+name = "ht_idx"
+
+[[kernel]]
 name = "fn_gdn_chunk_scan_xg_k128_v128_c64"
 symbol = "fn_gdn_chunk_scan_xg_k128_v128_c64.kd"
 kernarg_segment_size = 92
 kernarg_segment_align = 8
 group_segment_fixed_size = 60928
 private_segment_fixed_size = 0
-vgpr_count = 246
+vgpr_count = 212
 sgpr_count = 56
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "k"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "v"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "a_mat"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "gcs"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "beta"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "h0"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "global_buffer"
+name = "o"
+
+[[kernel.arg]]
+offset = 64
+size = 8
+value_kind = "global_buffer"
+name = "ht"
+
+[[kernel.arg]]
+offset = 72
+size = 8
+value_kind = "global_buffer"
+name = "cu"
+
+[[kernel.arg]]
+offset = 80
+size = 4
+value_kind = "by_value"
+name = "h"
+
+[[kernel.arg]]
+offset = 84
+size = 4
+value_kind = "by_value"
+name = "hg"
+
+[[kernel.arg]]
+offset = 88
+size = 4
+value_kind = "by_value"
+name = "scale"
+
+[[kernel]]
+name = "fn_gdn_chunk_scan_xg_k128_v32_c64"
+symbol = "fn_gdn_chunk_scan_xg_k128_v32_c64.kd"
+kernarg_segment_size = 92
+kernarg_segment_align = 8
+group_segment_fixed_size = 44032
+private_segment_fixed_size = 0
+vgpr_count = 210
+sgpr_count = 54
 wavefront_size = 32
 max_flat_workgroup_size = 256
 

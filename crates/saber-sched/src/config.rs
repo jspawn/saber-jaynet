@@ -180,6 +180,17 @@ pub struct PrefillChunking {
     /// decoder waits at most one chunk. The chunk sequence (the cut) is unchanged, and each step is
     /// an ordinary unmixed step (disjoint sequences), so no row's bytes move.
     pub yield_steps: u32,
+    /// Q27-AR (`q27wt`, an ARM; 0 = off): the 27B wavefront pair's PARTIAL B. With the fill rule on
+    /// and the top rung a pair's (`2 x` the padded maximum P), a prompt's TAIL of
+    /// `P + pair_tail ..= 2P - 1` rows is offered as ONE step of `remaining` rows (bucket = the
+    /// top rung) instead of P filled + the rest padded. The engine re-cuts it at the grid (P, then
+    /// the rest: the default's own cut, so no prompt's chunk boundary moves) and pairs the two.
+    /// `pair_tail` is the smallest B the pair carries (its reduces must take the wire: 512).
+    /// The busy cap (P while something decodes) keeps the default's cut beside decode.
+    pub pair_tail: u32,
+    /// Item 1 (Batched Ragged Prefill): max dense-band prompts (`done_before + chunk <= 2051`)
+    /// packed into one prefill step (1 = off, default; FlashNext/Qwen4 sets 8).
+    pub batch_max: u32,
 }
 
 impl PrefillChunking {
@@ -192,7 +203,23 @@ impl PrefillChunking {
             fill_above: 0,
             busy_max: 0,
             yield_steps: 0,
+            pair_tail: 0,
+            batch_max: 1,
         }
+    }
+
+    /// Item 1: max dense-band prompts packed into one prefill step (`1` = off).
+    #[must_use]
+    pub fn with_batch_max(mut self, max_seqs: u32) -> Self {
+        self.batch_max = max_seqs.max(1);
+        self
+    }
+
+    /// Q27-AR: the pair's partial B (see [`PrefillChunking::pair_tail`]); 0 = off.
+    #[must_use]
+    pub fn with_pair_tail(mut self, min_b: u32) -> Self {
+        self.pair_tail = min_b;
+        self
     }
 
     /// LR-B: `n` decode steps between two prefill chunks while something decodes (0 = off).
@@ -261,6 +288,16 @@ impl PrefillChunking {
             return None;
         }
         let padded = self.padded_max();
+        let top = self.max_chunk();
+        if self.fill_above > 0
+            && self.pair_tail > 0
+            && top == 2 * padded
+            && remaining < top
+            && remaining >= padded + self.pair_tail
+        {
+            // Q27-AR: a pair's tail (P + the rest, re-cut by the engine at P): one step.
+            return Some((remaining, top));
+        }
         if self.fill_above > 0 && remaining > padded {
             // A FILLED chunk: the largest rung the rest of the prompt fills. `padded` itself is
             // one (it is <= remaining), so this always finds a rung.
@@ -838,5 +875,58 @@ mod chunk_law_tests {
         let main = PrefillChunking::from_sizes(vec![256, 2048]);
         assert_eq!(main.steps_for(32000), 16);
         assert_eq!(main.chunk_for(5000), Some((2048, 2048)));
+    }
+}
+
+#[cfg(test)]
+mod q27ar_tail_tests {
+    use super::PrefillChunking;
+
+    /// Q27-AR: the pair's partial B re-offers a tail of P + 512 ..= 2P - 1 rows as ONE step; the
+    /// engine re-cuts it at P, so every chunk boundary equals the fill rule's (the control).
+    #[test]
+    fn q27ar_the_tail_pairs_without_moving_a_chunk_boundary() {
+        let ladder = vec![512, 768, 1024, 1536, 2048, 4096];
+        let base = PrefillChunking::from_sizes(ladder.clone()).with_fill_above(2048);
+        let tail = base.clone().with_pair_tail(512);
+        // the boundaries the engine runs: a step > P is re-cut at P
+        let bounds = |law: &PrefillChunking, n: u32| {
+            let mut v = Vec::new();
+            for (c, _) in law.cut(n) {
+                if c > 2048 {
+                    v.push(2048);
+                    v.push(c - 2048);
+                } else {
+                    v.push(c);
+                }
+            }
+            v
+        };
+        for n in [
+            300, 2048, 2559, 2560, 2983, 3068, 4095, 4096, 4817, 11_830, 19_228, 23_548, 38_439,
+            65_000,
+        ] {
+            assert_eq!(bounds(&base, n), bounds(&tail, n), "{n}: a boundary moved");
+        }
+        assert_eq!(base.cut(2983), vec![(2048, 2048), (935, 1024)]);
+        assert_eq!(tail.cut(2983), vec![(2983, 4096)]);
+        assert_eq!(
+            tail.cut(23_548).last(),
+            Some(&(3068, 4096)),
+            "23,548 = 5 x 4096 + a 3,068-row paired tail"
+        );
+        // B below 512: the default's cut
+        assert_eq!(tail.cut(2559), base.cut(2559));
+        assert_eq!(tail.cut(4817), base.cut(4817));
+        // the top rung not a pair's: inert
+        let odd = PrefillChunking::from_sizes(vec![512, 2048, 3072])
+            .with_fill_above(2048)
+            .with_pair_tail(512);
+        assert_eq!(
+            odd.cut(2983),
+            PrefillChunking::from_sizes(vec![512, 2048, 3072])
+                .with_fill_above(2048)
+                .cut(2983)
+        );
     }
 }

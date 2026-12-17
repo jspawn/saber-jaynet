@@ -1,0 +1,153 @@
+schema_version = 1
+plugin = "ink_rot"
+arch = "gfx1201"
+source = "crates/saber-kernels/hip/ink_rot.hip"
+source_sha256 = "1db57f220066caa6d029d31a5ad9e3a4de1eb6881e28d390338a1242c0fa5efa"
+flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
+build_hash = "75b1fead09800f221d8b5c9bd0ecd957b79a3c720dfd755bd7aa2f0c11c5fcd1"
+hsaco = "ink_rot.hsaco"
+hsaco_sha256 = "cce7f55508d9855c80c3f95119fc52dbc3a054fd479ddb898513b66c7e783bad"
+
+[[kernel]]
+name = "ink_rot_q8g_h256"
+symbol = "ink_rot_q8g_h256.kd"
+kernarg_segment_size = 44
+kernarg_segment_align = 8
+group_segment_fixed_size = 0
+private_segment_fixed_size = 0
+vgpr_count = 28
+sgpr_count = 22
+wavefront_size = 32
+max_flat_workgroup_size = 1024
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 8
+size = 4
+value_kind = "by_value"
+name = "ldx"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "sg"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "qa"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "K"
+
+[[kernel]]
+name = "ink_rot_q8r_h128"
+symbol = "ink_rot_q8r_h128.kd"
+kernarg_segment_size = 44
+kernarg_segment_align = 8
+group_segment_fixed_size = 128
+private_segment_fixed_size = 0
+vgpr_count = 19
+sgpr_count = 18
+wavefront_size = 32
+max_flat_workgroup_size = 1024
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 8
+size = 4
+value_kind = "by_value"
+name = "ldx"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "sg"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "qa"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "K"
+
+[[kernel]]
+name = "ink_rot_q8r_h256"
+symbol = "ink_rot_q8r_h256.kd"
+kernarg_segment_size = 44
+kernarg_segment_align = 8
+group_segment_fixed_size = 128
+private_segment_fixed_size = 0
+vgpr_count = 30
+sgpr_count = 18
+wavefront_size = 32
+max_flat_workgroup_size = 1024
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 8
+size = 4
+value_kind = "by_value"
+name = "ldx"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "sg"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "qa"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "K"

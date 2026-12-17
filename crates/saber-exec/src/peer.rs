@@ -33,6 +33,28 @@ use saber_hip::IpcMemHandle;
 
 use crate::error::{Error, Result};
 
+/// Whether single-process dual-GPU TP=2 (`SABER_ONE_PROC=1|true|on|yes`) was requested via env.
+///
+/// Shared across Flash-Next (Qwen4), Dense 27B, and Inkling so every engine honors one uniform
+/// single-process switch over [`one_proc_pair`] + direct UVA P2P pointers.
+#[must_use]
+pub fn one_proc_requested() -> bool {
+    std::env::var("SABER_ONE_PROC").is_ok_and(|v| {
+        let s = v.trim();
+        s == "1"
+            || s.eq_ignore_ascii_case("true")
+            || s.eq_ignore_ascii_case("on")
+            || s.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Construct a matched in-process `(rank0, rank1)` [`IpcExchange`] pair for single-process TP=2.
+#[must_use]
+pub fn one_proc_pair() -> (Arc<dyn IpcExchange>, Arc<dyn IpcExchange>) {
+    let (a, b) = ThreadPairExchange::pair_unbounded();
+    (Arc::new(a), Arc::new(b))
+}
+
 /// How long a rendezvous waits before deciding the peer is not coming.
 ///
 /// A rendezvous that blocks forever is the same bug as a kernel that spins forever, moved to the
@@ -85,6 +107,12 @@ pub trait IpcExchange: Send + Sync {
     fn xchg_bytes(&self, name: &str, mine: &[u8]) -> Result<Vec<u8>>;
     /// Both ranks reach `tag` before either returns from it.
     fn rendezvous(&self, tag: &str) -> Result<()>;
+    /// Whether both ranks run inside the same OS process (`ThreadPairExchange`), where
+    /// `hipIpcOpenMemHandle` returns `hipErrorInvalidContext` and raw P2P addresses are swapped
+    /// directly after `hipDeviceEnablePeerAccess`.
+    fn is_in_process(&self) -> bool {
+        false
+    }
 }
 
 /// One rank's view of the pair.
@@ -122,6 +150,17 @@ impl RankPeer {
     /// Exchange one region's handle.
     pub fn swap_handle(&self, name: &str, mine: IpcMemHandle) -> Result<IpcMemHandle> {
         self.exchange.swap_handle(name, mine)
+    }
+
+    /// Exchange one raw device address (in-process P2P transport, zero `hipIpcOpenMemHandle`).
+    pub fn swap_addr(&self, name: &str, mine: u64) -> Result<u64> {
+        self.exchange.swap_digest(name, mine)
+    }
+
+    /// Whether both ranks share one OS process (direct UVA P2P instead of `hipIpcOpenMemHandle`).
+    #[must_use]
+    pub fn is_in_process(&self) -> bool {
+        self.exchange.is_in_process()
     }
 
     /// Both ranks reach this point before either goes on.
@@ -187,7 +226,7 @@ pub struct ThreadPairExchange {
     tx: Sender<Msg>,
     rx: Mutex<Receiver<Msg>>,
     barrier: Arc<Barrier>,
-    timeout: Duration,
+    timeout: Option<Duration>,
 }
 
 impl ThreadPairExchange {
@@ -197,10 +236,21 @@ impl ThreadPairExchange {
         Self::pair_with_timeout(RENDEZVOUS_TIMEOUT)
     }
 
+    /// Build both ends with no receive timeout — for long-lived single-process serving where
+    /// rank 1 may idle indefinitely between HTTP requests and wakes immediately on peer exit.
+    #[must_use]
+    pub fn pair_unbounded() -> (ThreadPairExchange, ThreadPairExchange) {
+        Self::pair_inner(None)
+    }
+
     /// [`ThreadPairExchange::pair`] with an explicit deadline, so a test can prove the wait is
     /// bounded without waiting the full production timeout to find out.
     #[must_use]
     pub fn pair_with_timeout(timeout: Duration) -> (ThreadPairExchange, ThreadPairExchange) {
+        Self::pair_inner(Some(timeout))
+    }
+
+    fn pair_inner(timeout: Option<Duration>) -> (ThreadPairExchange, ThreadPairExchange) {
         let (tx0, rx1) = std::sync::mpsc::channel();
         let (tx1, rx0) = std::sync::mpsc::channel();
         let barrier = Arc::new(Barrier::new(2));
@@ -226,16 +276,28 @@ impl ThreadPairExchange {
         let rx = self.rx.lock().map_err(|_| {
             Error::Refused("the peer exchange receiver was poisoned by a panicking rank".to_owned())
         })?;
-        rx.recv_timeout(self.timeout).map_err(|e| {
-            Error::Refused(format!(
-                "rank {}: waiting for the peer's `{want}` timed out after {:?} ({e})",
-                self.rank, self.timeout
-            ))
-        })
+        match self.timeout {
+            Some(to) => rx.recv_timeout(to).map_err(|e| {
+                Error::Refused(format!(
+                    "rank {}: waiting for the peer's `{want}` timed out after {to:?} ({e})",
+                    self.rank
+                ))
+            }),
+            None => rx.recv().map_err(|e| {
+                Error::Refused(format!(
+                    "rank {}: waiting for the peer's `{want}` failed ({e})",
+                    self.rank
+                ))
+            }),
+        }
     }
 }
 
 impl IpcExchange for ThreadPairExchange {
+    fn is_in_process(&self) -> bool {
+        true
+    }
+
     fn rank(&self) -> u32 {
         self.rank
     }

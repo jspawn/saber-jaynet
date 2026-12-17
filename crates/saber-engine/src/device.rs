@@ -228,6 +228,10 @@ pub enum DecodeFusion {
     /// P27-16 (`--engine-fuse gdnnq`): [`Self::All`] plus fusion-map row 5 alone (GDN fused
     /// update + `gdn_norm_quant`), without row 4. Forwarded to rank 1 as `gdnnq`.
     GdnNq,
+    /// Q27-FUS (`--decode-fusion nor3`, an ARM, opt-in): [`Self::All`] WITHOUT fusion-map row 3
+    /// (the split decode GEMM + reduce + `_nq` epilogue): rows 1-2 + 7. On the MACaQ iu8 pack
+    /// row 3 is `macaq_iu8f_arnq_*`; this arm prices it served (ST27's lead).
+    NoRow3,
 }
 
 impl DecodeFusion {
@@ -241,11 +245,12 @@ impl DecodeFusion {
         match v {
             None | Some("all") => Ok(Self::All),
             Some("h37") => Ok(Self::H37),
+            Some("nor3") => Ok(Self::NoRow3),
             Some("h40") => Ok(Self::H40),
             Some("h42") => Ok(Self::H42),
             Some(other) => Err(format!(
-                "--decode-fusion {other}: `all` (the default since 2026-09-23), `h37`, `h40` or \
-                 `h42`"
+                "--decode-fusion {other}: `all` (the default since 2026-09-23), `h37`, `nor3`, \
+                 `h40` or `h42`"
             )),
         }
     }
@@ -262,8 +267,9 @@ impl DecodeFusion {
             "h40" => Ok(Self::H40),
             "h42" => Ok(Self::H42),
             "gdnnq" => Ok(Self::GdnNq),
+            "nor3" => Ok(Self::NoRow3),
             other => Err(format!(
-                "`{other}` is not `off`, `h37`, `all`, `h40` or `h42`"
+                "`{other}` is not `off`, `h37`, `all`, `nor3`, `h40`, `h42` or `gdnnq`"
             )),
         }
     }
@@ -278,6 +284,7 @@ impl DecodeFusion {
             Self::H40 => "h40",
             Self::H42 => "h42",
             Self::GdnNq => "gdnnq",
+            Self::NoRow3 => "nor3",
         }
     }
 
@@ -297,6 +304,7 @@ impl DecodeFusion {
             Self::H40 => o.with_h40_fusion(),
             Self::H42 => o.with_h42_fusion(),
             Self::GdnNq => o.with_decode_fusion().with_gdn_nq(),
+            Self::NoRow3 => o.with_h37_fusion().with_rope_append(),
         }
     }
 }
@@ -1130,91 +1138,153 @@ mod canary;
 mod fused;
 mod shadow;
 
-fn engine_graph(cfg: &EngineConfig, width: u32) -> Result<Graph, saber_model::ModelError> {
-    let head = if cfg.head == crate::head_share::TargetHead::Exact {
-        crate::head_share::resolve_pack(cfg.head, &cfg.pack, cfg.rank)
-            .map_err(saber_model::ModelError::Config)?
-    } else {
-        cfg.head
-    };
-    let g = crate::head_share::target_graph(head, cfg.world, width)?;
-    let g = if cfg.gdn_state_f16 {
-        g.with_gdn_state_f16()?
-    } else {
-        g
-    };
-    // the Hadamard producers follow the pack (or the explicit flag, which must agree).
-    let had =
-        crate::macaq::resolve(cfg.macaq_had, &cfg.pack).map_err(saber_model::ModelError::Config)?;
-    {
-        // say once which producers this rank runs (the stack's boot proof).
-        static SAID_HAD: std::sync::Once = std::sync::Once::new();
-        SAID_HAD.call_once(|| {
-            eprintln!(
-                "macaqhad rank {}: {} (flag {}; the pack {} the `macaq_had32` records)",
-                cfg.rank,
-                if had {
-                    "ON -- the block-32 Hadamard + t producer twins"
-                } else {
-                    "off -- the parent producers"
-                },
-                match cfg.macaq_had {
-                    None => "absent: follows the pack",
-                    Some(true) => "on",
-                    Some(false) => "off",
-                },
-                if had { "carries" } else { "has none of" }
-            );
-        });
-    }
-    let g = if had { g.with_macaq_had()? } else { g };
-    // the form-c W8 promotions are the PACK's (`<op>.w8` records); an ordinary pack has none.
-    let w8 = crate::macaq::pack_w8_ops(&cfg.pack).map_err(saber_model::ModelError::Config)?;
-    if !w8.is_empty() {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            let n = |r: &str| w8.iter().filter(|o| o.ends_with(r)).count();
-            eprintln!(
-                "macaqw8  rank {}: {} form-c W8 promotions from the pack (gdn.out_proj {}, attn.o_proj {}, \
-                 mlp.down_proj {}); per-token W8A8 bodies, row-major A",
-                cfg.rank,
-                w8.len(),
-                n(".gdn.out_proj"),
-                n(".attn.o_proj"),
-                n(".mlp.down_proj")
-            );
-        });
-    }
-    let g = g.with_macaq_w8(&w8)?;
-    // the W4A8-iu8 pack (`<op>.wi4` / `.wi8` records + the manifest's format tag): every decoder
-    // linear an int8-WMMA GEMM, the W8 set the pack's; an ordinary pack has none (refusals by name).
-    let iu8 = crate::macaq::pack_iu8(&cfg.pack).map_err(saber_model::ModelError::Config)?;
-    let g = match iu8 {
-        None => g,
-        Some(w8i) => {
-            if !w8.is_empty() {
-                return Err(saber_model::ModelError::Config(format!(
-                    "pack `{}`: carries both e4m3 W8 promotion records and iu8 records",
-                    cfg.pack.display()
-                )));
-            }
-            let g = g.with_macaq_iu8(&w8i)?;
-            static SAID_IU8: std::sync::Once = std::sync::Once::new();
-            SAID_IU8.call_once(|| {
-                eprintln!(
-                    "macaqiu8 rank {}: {} ({} iu8 GEMMs: {} W4 per-row int4 + {} W8 per-row int8; per-token \
-                     int8 A-tiled activations; fused decode folds rows 2-3 on `macaq_iu8f`, the `_nq` \
-                     reduce on its int8 twin)",
-                    cfg.rank,
-                    saber_kernels::macaq_iu8::FORMAT,
-                    g.macaq_iu8().len(),
-                    g.macaq_iu8().len() - w8i.len(),
-                    w8i.len()
-                );
-            });
-            g
+/// **ST27: the launch-rule levers, in ONE place.** Every knob the engine binds into the committed
+/// rules (`LaunchRules::prod_mxfp4` / `SaberRules::prod_saber`) before any plan resolves, in the
+/// order the engine has always applied them (the rules' `name` carries the suffixes in this order).
+/// The engine reads them off its config ([`RuleLevers::of`]); `saber step-tp2` reads the launcher's
+/// defaults ([`RuleLevers::served`]), so the instrument plans the served kernels without a second
+/// list of knobs to drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RuleLevers {
+    /// G5 (`folded_mt`).
+    pub mid_chunk_gemm: bool,
+    /// G6 (`atiled_mid`).
+    pub mid_chunk_atiled: bool,
+    /// CMP27T `pf2` (`decode_pf_tm2`).
+    pub pf_tm2: bool,
+    /// CMP27X `dwn4` (`decode_pf_dwn4`).
+    pub dwn4: bool,
+    /// CMP27L `head` (`head_b1_nt`).
+    pub head_nt: bool,
+    /// CMP27L `conv` (`gdn_conv_rows`).
+    pub conv_rows: bool,
+    /// CMP27F (`head_m64`).
+    pub head_m64: bool,
+    /// CMP27E (`decode_pf`).
+    pub decode_pf: bool,
+    /// G6 (`skinny`).
+    pub skinny_gate: bool,
+    /// CMP27S: the wave-parallel wht6 body (`saber.ar.wpar`).
+    pub ar_wpar: bool,
+    /// T4: every all-reduce on its race-check twin (`saber.ar.race_check`).
+    pub race_check: bool,
+}
+
+impl RuleLevers {
+    /// The levers this engine config binds.
+    #[must_use]
+    pub fn of(cfg: &EngineConfig) -> Self {
+        Self {
+            mid_chunk_gemm: cfg.mid_chunk_gemm,
+            mid_chunk_atiled: cfg.mid_chunk_atiled,
+            pf_tm2: cfg.c4_arms.pf_tm2,
+            dwn4: cfg.step_arms.dwn4,
+            head_nt: cfg.b1_arms.head_nt,
+            conv_rows: cfg.b1_arms.conv_rows,
+            head_m64: cfg.head_m64,
+            decode_pf: cfg.decode_pf,
+            skinny_gate: cfg.skinny_gate,
+            ar_wpar: cfg.ar_wpar,
+            race_check: cfg.race_check,
         }
-    };
+    }
+
+    /// The SERVED levers: the launcher's defaults (`saber serve` with no lever flag: G5 / G6 /
+    /// skinny / CMP27E / CMP27F on by their flags' laws, the arm lists at their `DEFAULT_*`
+    /// strings, no race check). `saber-cli` pins this against its own flag laws in a host test.
+    ///
+    /// # Errors
+    /// A `DEFAULT_*` arm list that no longer parses.
+    pub fn served() -> Result<Self, String> {
+        let b1 = B1Arms::parse(DEFAULT_B1_ARMS)?;
+        Ok(Self {
+            mid_chunk_gemm: true,
+            mid_chunk_atiled: true,
+            pf_tm2: C4Arms::parse(DEFAULT_C4_ARMS)?.pf_tm2,
+            dwn4: StepArms::parse(DEFAULT_STEP_ARMS)?.dwn4,
+            head_nt: b1.head_nt,
+            conv_rows: b1.conv_rows,
+            head_m64: true,
+            decode_pf: true,
+            skinny_gate: true,
+            ar_wpar: DEFAULT_AR_WPAR == "on",
+            race_check: false,
+        })
+    }
+
+    /// The committed MXFP4 rules with these knobs bound (and named, in the engine's order).
+    ///
+    /// # Errors
+    /// The committed rules do not load.
+    pub fn mxfp4(&self) -> Result<LaunchRules, String> {
+        let mut r = LaunchRules::prod_mxfp4().map_err(|e| e.to_string())?;
+        let mut on = |cond: bool, set: fn(&mut LaunchRules), tag: &str| {
+            if cond {
+                set(&mut r);
+                r.name = format!("{}+{tag}", r.name);
+            }
+        };
+        on(
+            self.mid_chunk_gemm,
+            |r| r.knobs.folded_mt = true,
+            "g5-folded-mt",
+        );
+        on(
+            self.mid_chunk_atiled,
+            |r| r.knobs.atiled_mid = true,
+            "g6-atiled-mid",
+        );
+        on(self.pf_tm2, |r| r.knobs.decode_pf_tm2 = true, "cmp27t-pf2");
+        on(self.dwn4, |r| r.knobs.decode_pf_dwn4 = true, "cmp27x-dwn4");
+        on(
+            self.head_nt,
+            |r| r.knobs.head_b1_nt = true,
+            "cmp27l-head-nt",
+        );
+        on(
+            self.conv_rows,
+            |r| r.knobs.gdn_conv_rows = true,
+            "cmp27l-conv-rows",
+        );
+        on(
+            self.head_m64,
+            |r| r.knobs.head_m64 = true,
+            "cmp27f-head-m64",
+        );
+        on(
+            self.decode_pf,
+            |r| r.knobs.decode_pf = true,
+            "cmp27e-decode-pf",
+        );
+        on(self.skinny_gate, |r| r.knobs.skinny = true, "g6-skinny");
+        Ok(r)
+    }
+
+    /// The committed Saber rules with the reduce levers bound. T4: every all-reduce resolves to
+    /// its race-check twin, set before any plan resolves a reduce, so the target's, the drafter's
+    /// and row 3's fold all see the same answer.
+    ///
+    /// # Errors
+    /// The committed rules do not load.
+    pub fn saber(&self) -> Result<SaberRules, String> {
+        let mut s = SaberRules::prod_saber().map_err(|e| e.to_string())?;
+        s.ar.race_check = self.race_check;
+        s.ar.wpar = self.ar_wpar;
+        Ok(s)
+    }
+}
+
+fn engine_graph(cfg: &EngineConfig, width: u32) -> Result<Graph, saber_model::ModelError> {
+    let g = pack_target_graph(&PackGraph {
+        pack: &cfg.pack,
+        rank: cfg.rank,
+        world: cfg.world,
+        width,
+        gdn_state_f16: cfg.gdn_state_f16,
+        macaq_had: cfg.macaq_had,
+        head: cfg.head,
+    })?;
     // P27-W2-5: the replay arm runs the PAIR at every decode bucket (the fused update has no
     // replay form; the two are byte-identical, LEDGER 2026-09-19).
     let g = if cfg.gdn_replay {
@@ -1229,6 +1299,123 @@ fn engine_graph(cfg: &EngineConfig, width: u32) -> Result<Graph, saber_model::Mo
     } else {
         Ok(g)
     }
+}
+
+/// ST27: what [`pack_target_graph`] reads -- the pack and the plan inputs that shape the target's
+/// graph, nothing else.
+#[derive(Clone, Copy, Debug)]
+pub struct PackGraph<'a> {
+    /// The device-final pack (a directory, or the `rank<r>.pack` itself).
+    pub pack: &'a std::path::Path,
+    /// This rank.
+    pub rank: u32,
+    /// Ranks in the tier.
+    pub world: u32,
+    /// The verify width the graph is built at.
+    pub width: u32,
+    /// The GDN recurrent state stored as f16.
+    pub gdn_state_f16: bool,
+    /// `--macaq-had`: `None` follows the pack.
+    pub macaq_had: Option<bool>,
+    /// The target head; `Exact` resolves against the pack.
+    pub head: crate::head_share::TargetHead,
+}
+
+/// **ST27: the target's graph AS THE PACK DRIVES IT** -- the head kind the pack carries (N6), the
+/// MACaQ Hadamard producers, the form-c W8 promotions and the W4A8-iu8 GEMMs,
+/// every one read off the pack's records / manifest. The engine's graph is this plus its
+/// own step-form arms (the GDN replay pair, the tree conv rows); `saber step-tp2` plans this one,
+/// so the instrument binds the served pack's records through the same code (no second binding
+/// table to drift: LEDGER ST27).
+///
+/// # Errors
+/// A pack that cannot be read, or a flag that disagrees with the pack, by name.
+pub fn pack_target_graph(p: &PackGraph<'_>) -> Result<Graph, saber_model::ModelError> {
+    let head = if p.head == crate::head_share::TargetHead::Exact {
+        crate::head_share::resolve_pack(p.head, p.pack, p.rank)
+            .map_err(saber_model::ModelError::Config)?
+    } else {
+        p.head
+    };
+    let g = crate::head_share::target_graph(head, p.world, p.width)?;
+    let g = if p.gdn_state_f16 {
+        g.with_gdn_state_f16()?
+    } else {
+        g
+    };
+    // the Hadamard producers follow the pack (or the explicit flag, which must agree).
+    let had =
+        crate::macaq::resolve(p.macaq_had, p.pack).map_err(saber_model::ModelError::Config)?;
+    {
+        // say once which producers this rank runs (the stack's boot proof).
+        static SAID_HAD: std::sync::Once = std::sync::Once::new();
+        SAID_HAD.call_once(|| {
+            eprintln!(
+                "macaqhad rank {}: {} (flag {}; the pack {} the `macaq_had32` records)",
+                p.rank,
+                if had {
+                    "ON -- the block-32 Hadamard + t producer twins"
+                } else {
+                    "off -- the parent producers"
+                },
+                match p.macaq_had {
+                    None => "absent: follows the pack",
+                    Some(true) => "on",
+                    Some(false) => "off",
+                },
+                if had { "carries" } else { "has none of" }
+            );
+        });
+    }
+    let g = if had { g.with_macaq_had()? } else { g };
+    // the form-c W8 promotions are the PACK's (`<op>.w8` records); an ordinary pack has none.
+    let w8 = crate::macaq::pack_w8_ops(p.pack).map_err(saber_model::ModelError::Config)?;
+    if !w8.is_empty() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            let n = |r: &str| w8.iter().filter(|o| o.ends_with(r)).count();
+            eprintln!(
+                "macaqw8  rank {}: {} form-c W8 promotions from the pack (gdn.out_proj {}, attn.o_proj {}, \
+                 mlp.down_proj {}); per-token W8A8 bodies, row-major A",
+                p.rank,
+                w8.len(),
+                n(".gdn.out_proj"),
+                n(".attn.o_proj"),
+                n(".mlp.down_proj")
+            );
+        });
+    }
+    let g = g.with_macaq_w8(&w8)?;
+    // the W4A8-iu8 pack (`<op>.wi4` / `.wi8` records + the manifest's format tag): every decoder
+    // linear an int8-WMMA GEMM, the W8 set the pack's; an ordinary pack has none (refusals by name).
+    let iu8 = crate::macaq::pack_iu8(p.pack).map_err(saber_model::ModelError::Config)?;
+    let g = match iu8 {
+        None => g,
+        Some(w8i) => {
+            if !w8.is_empty() {
+                return Err(saber_model::ModelError::Config(format!(
+                    "pack `{}`: carries both e4m3 W8 promotion records and iu8 records",
+                    p.pack.display()
+                )));
+            }
+            let g = g.with_macaq_iu8(&w8i)?;
+            static SAID_IU8: std::sync::Once = std::sync::Once::new();
+            SAID_IU8.call_once(|| {
+                eprintln!(
+                    "macaqiu8 rank {}: {} ({} iu8 GEMMs: {} W4 per-row int4 + {} W8 per-row int8; per-token \
+                     int8 A-tiled activations; fused decode folds rows 2-3 on `macaq_iu8f`, the `_nq` \
+                     reduce on its int8 twin)",
+                    p.rank,
+                    saber_kernels::macaq_iu8::FORMAT,
+                    g.macaq_iu8().len(),
+                    g.macaq_iu8().len() - w8i.len(),
+                    w8i.len()
+                );
+            });
+            g
+        }
+    };
+    Ok(g)
 }
 
 /// N6: the default head ([`crate::head_share::TargetHead::Exact`]) becomes the kind this rank's
@@ -2154,7 +2341,7 @@ pub fn run_worker(
     // it, `recv` would fail loudly instead of blocking.
     let (idle_tx, rx) = mpsc::channel::<Req>();
     drop(idle_tx);
-    let hip = HipThread::spawn(&cfg.hip_lib).map_err(|e| {
+    let hip = HipThread::spawn_named(&cfg.hip_lib, &format!("saber-hip-{}", cfg.rank)).map_err(|e| {
         ForwardError::Device(format!("loading the HIP runtime `{}`: {e}", cfg.hip_lib))
     })?;
     let graph = engine_graph(
@@ -2913,6 +3100,9 @@ struct Planned<'g> {
     /// T9: the prefill ordering canary (`--race-check shadow`, prefill rungs only; ONE shared by
     /// every rung). `None` for every decode shape and whenever the shadow is off.
     canary: Option<std::rc::Rc<std::cell::RefCell<canary::PrefillCanary>>>,
+    /// Q27-WAVE2: the DMA leg of this prefill rung's wht6 reduces (`q27dw`), set at boot once the
+    /// peer is met; `None` for every decode shape, a rung below `Q27DW_MIN_ROWS`, at TP=1 and off.
+    dw: Option<std::rc::Rc<crate::q27dw::Q27Dw>>,
 }
 
 /// The smallest prefill bucket the overlap cuts (H36). Below it a chunk is one or two slices of a
@@ -3150,6 +3340,12 @@ struct AuxTap {
     descs: BTreeMap<u32, LaunchDescriptor>,
     /// Decoder layers in the TARGET, so the control can refuse a tap past the last one.
     layers_in_model: u32,
+    /// Q27-WAVE3: rows the buffer HOLDS -- `rows` (the logical width every store tiling reads),
+    /// doubled under `q27wv` so a pair's chunk A taps rows `rows..2 x rows` beside chunk B's.
+    buf_rows: u32,
+    /// Q27-WAVE3: a byte shift every copy's destination takes while a pair's chunk A is bound
+    /// (`rows` rows); 0 otherwise.
+    shift: std::cell::Cell<u64>,
 }
 
 impl AuxTap {
@@ -3157,7 +3353,7 @@ impl AuxTap {
     fn out(&self, k: usize) -> Result<DeviceAddr, ForwardError> {
         self.buf
             .addr()
-            .offset(self.plan.block_offset(k))
+            .offset(self.plan.block_offset(k) + self.shift.get())
             .ok_or_else(|| {
                 ForwardError::Device(format!("the aux tap's block {k} is past `aux.cat`"))
             })
@@ -3550,6 +3746,134 @@ impl Indices {
     fn frame(&self) -> &[u8] {
         &self.frame
     }
+
+    /// Q27-WAVE3: a second blob of this one's layout (a pair's chunk B stages its own tables while
+    /// chunk A's are still read): the constants staged and uploaded once, its OWN frame induction
+    /// (the first frame carries the whole step region), no replay arm, no dedup check.
+    fn twin(&self, hip: &HipThread, stream: &Stream) -> Result<Indices, ForwardError> {
+        let ptr = hip
+            .malloc(self.ptr.len())
+            .map_err(device_err("the pair's index blob"))?;
+        let mut host = hip
+            .host_malloc(self.host.len() as u64)
+            .map_err(device_err("the pair's pinned index staging"))?;
+        host.as_mut_slice()[..self.len].copy_from_slice(&self.host.as_slice()[..self.len]);
+        let view = host
+            .slice(0, self.len)
+            .ok_or_else(|| ForwardError::Device("the pair's index staging".to_owned()))?;
+        hip.memcpy_h2d_at(&ptr, 0, view, stream)
+            .map_err(device_err("uploading the pair's index blob"))?;
+        hip.sync_stream(stream)
+            .map_err(device_err("the pair's index upload"))?;
+        Ok(Indices {
+            ptr,
+            table: self.table.clone(),
+            host,
+            len: self.len,
+            dynamic_at: self.dynamic_at,
+            paged_at: self.paged_at,
+            paged_digest: None,
+            runs: Vec::new(),
+            whole_sent: false,
+            frame: Vec::new(),
+            whole_frames: self.whole_frames,
+            frame_digest: self.frame_digest,
+            paged_recipe: None,
+            record_recipe: self.record_recipe,
+            replay: None,
+            tree_only: self.tree_only.clone(),
+            tree_paged_digest: None,
+            tree_skipped: 0,
+            dedup: self.dedup,
+            dedup_check: None,
+        })
+    }
+}
+
+impl Tokens {
+    /// Q27-WAVE3: a second token plane of this one's size (a pair's chunk B).
+    fn twin(&self, hip: &HipThread, stream: &Stream) -> Result<Tokens, ForwardError> {
+        let ids = hip
+            .malloc(self.ids.len())
+            .map_err(device_err("the pair's ids"))?;
+        hip.memset(&ids, 0, stream)
+            .map_err(device_err("zeroing the pair's ids"))?;
+        let mut ring = Vec::with_capacity(self.ring.len());
+        let mut events = Vec::with_capacity(self.ring.len());
+        for r in &self.ring {
+            ring.push(
+                hip.host_malloc(r.len() as u64)
+                    .map_err(device_err("the pair's pinned token slot"))?,
+            );
+            events.push(
+                hip.create_event(EventFlags::Default)
+                    .map_err(device_err("the pair's token event"))?,
+            );
+        }
+        Ok(Tokens {
+            ids,
+            ring,
+            events,
+            upload: hip
+                .host_malloc(self.upload.len() as u64)
+                .map_err(device_err("the pair's pinned ids staging"))?,
+            next: 0,
+        })
+    }
+}
+
+/// Q27-WAVE3 (`q27wv`): chunk B's own copies of everything a prefill chunk binds -- the pair's
+/// second arena (`engine.arena.prefill.b`, the widest rung's), one plan per wire rung on it, a
+/// second index blob, token plane and input map -- so chunk A's and chunk B's walks are live at
+/// once on the one stream. Built on both ranks the same way (rank 1 runs the same pair).
+struct PairB<'g> {
+    /// The prefill rungs of >= `Q27DW_MIN_ROWS` rows, on the second arena.
+    plans: Vec<Planned<'g>>,
+    indices: Indices,
+    tokens: Tokens,
+    inputs: BlockInputs,
+    /// The top rung (chunk A's, the grid).
+    top: u32,
+    /// Pairs run, and two-chunk steps run serially (the pair stood down), on this rank.
+    pairs: u64,
+    serial: u64,
+    /// Device bytes the pair holds beyond the default (the second arena + blob + ids), the
+    /// boot line's.
+    bytes: u64,
+    rank: u32,
+}
+
+impl Drop for PairB<'_> {
+    fn drop(&mut self) {
+        println!(
+            "Q27WV end rank {}: pairs {} (wavefront), two-chunk steps run serially {}",
+            self.rank, self.pairs, self.serial
+        );
+    }
+}
+
+/// Q27-WAVE3: what a call of [`prefill_step`] / [`follow_step`] does of its chunk.
+enum PairMode<'p, 'g> {
+    /// The whole chunk, as before.
+    Whole,
+    /// Chunk A of a pair: its prep and lead (`width` 2 marks the pair on the wire), then chunk B's
+    /// prep (a nested [`PairMode::PrepOnly`] call over `b`'s copies), the PAIR's run, A's post.
+    A {
+        b: &'p mut PairB<'g>,
+        tokens: &'p [TokenId],
+        last: bool,
+        /// The follower's: chunk B's `Command::Step`, read inside A's call, for the loop's
+        /// [`PairMode::PostOnly`] call.
+        cmd: Option<Command>,
+    },
+    /// Chunk B's prep and lead only (staged, not run): `ahead` = chunk A's live rows (the session
+    /// has not counted them yet); `out` = (B's plan, whether its block table moved).
+    PrepOnly {
+        ahead: u32,
+        out: Option<(usize, bool)>,
+    },
+    /// Chunk B's post only (its run was the pair's).
+    PostOnly,
 }
 
 /// The token plane: one device buffer that is **both** the step's input ids and the step's argmax
@@ -3588,13 +3912,26 @@ fn device_err<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> Forward
     move |e| ForwardError::Device(format!("{what}: {e}"))
 }
 
-/// The pack file for a rank, whether `pack` names the directory or the file.
+/// The pack file for a rank, whether `pack` names the directory, a `.pack` file, or a `.fitq`.
 fn pack_file(pack: &Path, rank: u32) -> PathBuf {
+    if saber_mem::fitq::is_fitq_source(pack) {
+        return pack.to_path_buf();
+    }
     if pack.is_dir() {
         pack.join(format!("rank{rank}.pack"))
     } else {
         pack.to_path_buf()
     }
+}
+
+/// Open either a legacy `SBRPACK1` pack or a native `.fitq` container for `(rank, world)`.
+fn open_pack_reader(
+    pack: &Path,
+    rank: u32,
+    world: u32,
+    target_fallback: Option<&Path>,
+) -> Result<PackReader, saber_mem::pack::PackError> {
+    PackReader::open_for_rank(pack, rank, world, target_fallback)
 }
 fn thread_main(
     cfg: &EngineConfig,
@@ -3607,7 +3944,7 @@ fn thread_main(
     // that began after them would be measuring the cheap part.
     let mut phases = crate::startup::Phases::new();
     let t = Instant::now();
-    let hip = match HipThread::spawn(&cfg.hip_lib) {
+    let hip = match HipThread::spawn_named(&cfg.hip_lib, &format!("saber-hip-{}", cfg.rank)) {
         Ok(h) => h,
         Err(e) => {
             let _ = ready.send(Err(ForwardError::Device(format!(
@@ -3665,6 +4002,9 @@ fn thread_main(
 /// collective digests and this file's step channel all share it, because two transports between the
 /// same pair of ranks would interleave their messages.
 fn meet_peer(peer: &PeerConfig) -> Result<Arc<RankPeer>, ForwardError> {
+    if let Some(ex) = &peer.in_process {
+        return Ok(Arc::new(RankPeer::new(Arc::clone(&ex.0))));
+    }
     let timeout = Duration::from_secs(peer.deadline_s.max(1));
     let exchange = match peer.role {
         PeerRole::Leader => {
@@ -4497,11 +4837,11 @@ fn run(
             "polled, aimed"
         }
     );
-    let mut mxfp4 = LaunchRules::prod_mxfp4().map_err(device_err("mxfp4 rules"))?;
+    // ST27: the rules' knobs are set in ONE place (`RuleLevers`), which `saber step-tp2` binds too.
+    let levers = RuleLevers::of(cfg);
+    let mxfp4 = levers.mxfp4().map_err(device_err("mxfp4 rules"))?;
     if cfg.mid_chunk_gemm {
         // G5: the committed table's `[[folded_mt]]` rows, bound for every plan of this engine.
-        mxfp4.knobs.folded_mt = true;
-        mxfp4.name = format!("{}+g5-folded-mt", mxfp4.name);
         println!(
             "midchunk rank {}: folded GEMMs in the [[folded_mt]] bands take the mid-M tiles (G5): {}",
             cfg.rank,
@@ -4523,8 +4863,6 @@ fn run(
     if cfg.mid_chunk_atiled {
         // G6: the layout law's mid band, bound for every plan of this engine (the producers, the
         // graph's edges and the GEMMs all read it off these rules: `ATiledLaw::of`).
-        mxfp4.knobs.atiled_mid = true;
-        mxfp4.name = format!("{}+g6-atiled-mid", mxfp4.name);
         println!(
             "midatiled rank {}: the fused producers write the fragment layout from {} rows and the \
              A-tiled family takes the mid rungs (G6): {}",
@@ -4547,8 +4885,6 @@ fn run(
     }
     if cfg.c4_arms.pf_tm2 {
         // CMP27T: the register-prefetch decode body at the conc-4 (tm2) cells + the tm2 pair.
-        mxfp4.knobs.decode_pf_tm2 = true;
-        mxfp4.name = format!("{}+cmp27t-pf2", mxfp4.name);
         println!(
             "c4arms rank {}: the bk128 ks2 tm2 decode GEMMs take the register-prefetch body \
              (mxfp4_gemm_decode_pf, CMP27T, bit-exact)",
@@ -4557,8 +4893,6 @@ fn run(
     }
     if cfg.step_arms.dwn4 {
         // CMP27X: the N 5120 prefetch GEMMs on 4 waves a workgroup (2x the workgroups).
-        mxfp4.knobs.decode_pf_dwn4 = true;
-        mxfp4.name = format!("{}+cmp27x-dwn4", mxfp4.name);
         println!(
             "steparms rank {}: the N 5120 prefetch decode GEMMs take the 4-wave twin \
              (mxfp4_gemm_decode_pf *_dwn4, CMP27X, bit-exact)",
@@ -4602,8 +4936,6 @@ fn run(
     }
     if cfg.b1_arms.head_nt {
         // CMP27L: the 1..16-row fp8 head on the 32-row nontemporal band (one row tile).
-        mxfp4.knobs.head_b1_nt = true;
-        mxfp4.name = format!("{}+cmp27l-head-nt", mxfp4.name);
         println!(
             "b1arms rank {}: the fp8 head at 1..16 rows takes the 32-row nontemporal band \
              (CMP27L, bit-exact)",
@@ -4612,8 +4944,6 @@ fn run(
     }
     if cfg.b1_arms.conv_rows {
         // CMP27L: the tree conv's rows-parallel twin, bound for the tree plan of this engine.
-        mxfp4.knobs.gdn_conv_rows = true;
-        mxfp4.name = format!("{}+cmp27l-conv-rows", mxfp4.name);
         println!(
             "b1arms rank {}: the tree conv takes `{}` (rows in parallel, CMP27L, bit-exact)",
             cfg.rank,
@@ -4622,8 +4952,6 @@ fn run(
     }
     if cfg.head_m64 {
         // CMP27F: the fp8 head's one-pass 64-row tile, bound for every plan of this engine.
-        mxfp4.knobs.head_m64 = true;
-        mxfp4.name = format!("{}+cmp27f-head-m64", mxfp4.name);
         println!(
             "headm64 rank {}: the fp8 head at {}..64 rows takes `{}` (one weight pass, CMP27F, \
              bit-exact)",
@@ -4634,8 +4962,6 @@ fn run(
     }
     if cfg.decode_pf {
         // CMP27E: the b8 decode GEMMs' register-prefetch twins, bound for every plan of this engine.
-        mxfp4.knobs.decode_pf = true;
-        mxfp4.name = format!("{}+cmp27e-decode-pf", mxfp4.name);
         println!(
             "decodepf rank {}: decode GEMM cells {:?} and the in_proj pair at bk128 tm4 take the \
              register-prefetch twins (CMP27E, bit-exact)",
@@ -4645,8 +4971,6 @@ fn run(
     }
     if cfg.skinny_gate {
         // G6: the skinny-N body for the 48-wide gate, bound for every plan of this engine.
-        mxfp4.knobs.skinny = true;
-        mxfp4.name = format!("{}+g6-skinny", mxfp4.name);
         println!(
             "skinnygate rank {}: GEMMs of N <= the rows' n_max take the skinny-N body (G6): {}",
             cfg.rank,
@@ -4664,16 +4988,12 @@ fn run(
                 .join(", ")
         );
     }
-    let mxfp4 = mxfp4;
-    let mut saber = SaberRules::prod_saber().map_err(device_err("saber rules"))?;
-    // T4: every all-reduce resolves to its race-check twin. Set before any plan resolves a reduce,
-    // so the target's, the drafter's and row 3's fold all see the same answer.
-    saber.ar.race_check = cfg.race_check;
+    // T4 (the race check's twins) and CMP27S (`ar_wpar`) are set by `RuleLevers::saber`.
+    let mut saber = levers.saber().map_err(device_err("saber rules"))?;
     if cfg.ar_wpar {
         // CMP27S: the wave-parallel wht6 body for every rotated reduce whose chunks a block fit
         // its LDS (the prefill rungs, the drafter and the decode graphs alike). The route is a
         // resolve-time pick per descriptor; the line names the row band it takes at this hidden.
-        saber.ar.wpar = true;
         let hidden = u64::from(graph.config.hidden_size);
         let band = saber_kernels::saber::ar_wpar_row_band(&saber, hidden, 2048);
         println!(
@@ -4999,7 +5319,7 @@ fn run(
         // `head.rerank.w`); with no pack, the form that pairs with the target's head.
         let rerank = match cfg.draft_pack.as_ref() {
             Some(d) => crate::head_share::drafter_rerank_kind(
-                &PackReader::open(&pack_file(d, cfg.rank))
+                &open_pack_reader(d, cfg.rank, cfg.world, Some(&cfg.pack))
                     .map_err(device_err("opening the drafter pack for its rerank head"))?,
             ),
             None => cfg.head.rerank().unwrap_or_default(),
@@ -5086,12 +5406,12 @@ fn run(
             if let Some(dp) = cfg.draft_pack.as_ref() {
                 let tfile = pack_file(&cfg.pack, cfg.rank);
                 let dfile = pack_file(dp, cfg.rank);
-                let treader = PackReader::open(&tfile).map_err(device_err(
-                    "opening the target pack for the shared embedding",
-                ))?;
-                let dreader = PackReader::open(&dfile).map_err(device_err(
-                    "opening the drafter pack for the shared embedding",
-                ))?;
+                let treader = open_pack_reader(&cfg.pack, cfg.rank, cfg.world, None).map_err(
+                    device_err("opening the target pack for the shared embedding"),
+                )?;
+                let dreader = open_pack_reader(dp, cfg.rank, cfg.world, Some(&cfg.pack)).map_err(
+                    device_err("opening the drafter pack for the shared embedding"),
+                )?;
                 let s = crate::head_share::share_embed(
                     crate::head_share::HeadRecord::of(&treader, crate::head_share::TARGET_EMBED)
                         .as_ref(),
@@ -5300,6 +5620,7 @@ fn run(
             DecodeFusion::H40 => "ON, set h40 (rows 1-4 + 7)",
             DecodeFusion::H42 => "ON, set h42 (rows 1-5 + 7)",
             DecodeFusion::GdnNq => "ON, set all + row 5 (P27-16 gdnnq)",
+            DecodeFusion::NoRow3 => "ON, set nor3 (rows 1-2 + 7, Q27-FUS arm)",
         }
     );
     let head_opts = PlanOptions::HEAD
@@ -5431,7 +5752,90 @@ fn run(
             seeds: seeds_for(cfg, true),
             overlap,
             canary: prefill_canary.clone(),
+            dw: None,
         });
+    }
+    // Q27-WAVE3 (`q27wv`): THE PAIR'S SECOND ARENA -- the shared prefill arena's size again,
+    // billed on its own ledger line, and one plan per wire rung (>= `Q27DW_MIN_ROWS`) on it (a
+    // pair's chunk B is any rung its rows round to; A is always the top rung, on the first arena).
+    // TP=2 only (TP=1 has no reduce to interleave), and only over the shared arena (C7's law).
+    let mut pair_plans: Vec<Planned<'_>> = Vec::new();
+    let mut pair_arena_bytes = 0u64;
+    if cfg.host_levers.q27wv {
+        match (&shared_prefill, cfg.world > 1) {
+            (_, false) => println!(
+                "Q27WV STAND DOWN rank {}: one card (TP=1 has no reduce to interleave); the \
+                 prefill runs the default",
+                cfg.rank
+            ),
+            (None, true) => println!(
+                "Q27WV STAND DOWN rank {}: no shared prefill arena (the per-rung control): the \
+                 pair's second arena is sized off the shared one",
+                cfg.rank
+            ),
+            (Some(first), true) => {
+                pair_arena_bytes = first.len();
+                bill(
+                    &mut budget,
+                    &mut ledger,
+                    cfg.rank,
+                    pair_arena_bytes,
+                    "engine.arena.prefill.b",
+                )?;
+                let second = std::rc::Rc::new(
+                    hip.malloc(pair_arena_bytes.max(1))
+                        .map_err(device_err("the pair's second prefill arena"))?,
+                );
+                for rows in prefill_rows
+                    .iter()
+                    .copied()
+                    .filter(|r| *r >= crate::q27dw::Q27DW_MIN_ROWS)
+                {
+                    let plan = BlockPlan::with_options(
+                        graph,
+                        GraphBucket::Prefill {
+                            tokens: rows,
+                            seqs: 1,
+                        },
+                        &layers,
+                        params,
+                        crate::small_chunk::rules_for_rows(&mxfp4, small_rules.as_ref(), rows),
+                        &saber,
+                        body_opts,
+                    )
+                    .map_err(|e| ForwardError::NoPlan {
+                        phase: Phase::Prefill,
+                        rows,
+                        detail: format!("q27wv: {e}"),
+                    })?;
+                    let exec = BlockExecutor::with_shared_arena(hip, &plan, &second, STAGING_BYTES)
+                        .map_err(device_err("the pair's second prefill arena"))?;
+                    // Q27-AR (lever b's price): the bytes chunk B must keep private across a cut
+                    let (cross, local, arena) = crate::q27dw::cross_cut_bytes(&plan);
+                    println!(
+                        "Q27AR crosscut rank {} p{rows}: arena {:.1} MiB, live across a cut / \
+                         reduce / untouched {:.1} MiB, segment-local {:.1} MiB",
+                        cfg.rank,
+                        arena as f64 / f64::from(1u32 << 20),
+                        cross as f64 / f64::from(1u32 << 20),
+                        local as f64 / f64::from(1u32 << 20)
+                    );
+                    pair_plans.push(Planned {
+                        phase: Phase::Prefill,
+                        rows,
+                        width: 1,
+                        ragged: false,
+                        batch: 1,
+                        plan,
+                        exec,
+                        seeds: seeds_for(cfg, true),
+                        overlap: None,
+                        canary: None,
+                        dw: None,
+                    });
+                }
+            }
+        }
     }
     // B1: what every decode (batch, width) arena bills, for the `decodebuckets` boot line below.
     let mut decode_arena_bill: Vec<(u32, u32, u64)> = Vec::new();
@@ -5495,6 +5899,7 @@ fn run(
                 seeds: seeds_for(cfg, false),
                 overlap: None,
                 canary: None,
+                dw: None,
             });
         }
     }
@@ -5546,6 +5951,7 @@ fn run(
             seeds: seeds_for(cfg, false),
             overlap: None,
             canary: None,
+            dw: None,
         });
     }
     // ---- THE ROW BANDS (C2): one plan per band at the largest batch and the widest width ------
@@ -5601,6 +6007,7 @@ fn run(
             seeds: seeds_for(cfg, false),
             overlap: None,
             canary: None,
+            dw: None,
         });
     }
     // T7: THE STALE-READ LAW OVER EVERY BODY PLAN (H46's head law, generalised): no prefill rung,
@@ -5823,7 +6230,8 @@ fn run(
     }
     let file = pack_file(&cfg.pack, cfg.rank);
     let t_pack = Instant::now();
-    let reader = PackReader::open(&file).map_err(device_err("opening the pack"))?;
+    let reader = open_pack_reader(&cfg.pack, cfg.rank, cfg.world, None)
+        .map_err(device_err("opening the pack"))?;
     // ---- THE HEAD THE RUN PLANS AGAINST THE PACK'S (workstreams N5, N6) ------------------------
     //
     // `cfg.head` was resolved against this pack at `spawn` / `run_worker` (the default is the
@@ -5846,10 +6254,10 @@ fn run(
     // checked against, and the drafter's KIND must match; a refusal names the record.
     let shared_head =
         if cfg.head.rerank().is_some() && draft_tier.is_some() && cfg.draft_pack.is_some() {
-            let dir = cfg.draft_pack.as_ref().map(|d| pack_file(d, cfg.rank));
-            let dreader = dir
+            let dreader = cfg
+                .draft_pack
                 .as_ref()
-                .map(|p| PackReader::open(p))
+                .map(|p| open_pack_reader(p, cfg.rank, cfg.world, Some(&cfg.pack)))
                 .transpose()
                 .map_err(device_err("opening the drafter pack for the shared head"))?;
             let shared = crate::head_share::share_head(
@@ -5977,10 +6385,17 @@ fn run(
     // engine is the allocator of record for both, so it is the one that states the capacity.
     // P27-11: the streamed tower's slab + its out rows' copy + its input staging.
     let vision_host = if cfg.vision_lazy && cfg.vision_max_patches > 0 {
-        Some(crate::vision::streamed_host_bytes(
-            &reader,
-            cfg.vision_max_patches,
-        )?)
+        if let Some(fq) = reader.fitq_source() {
+            Some(crate::vision::streamed_host_bytes_fitq(
+                fq.fitq(),
+                cfg.vision_max_patches,
+            )?)
+        } else {
+            Some(crate::vision::streamed_host_bytes(
+                &reader,
+                cfg.vision_max_patches,
+            )?)
+        }
     } else {
         None
     };
@@ -6061,12 +6476,16 @@ fn run(
                     ForwardError::Device(format!("the byte ledger refused {what}: {e}"))
                 })?;
         }
-        let t = crate::vision::boot_vision_streamed(
-            hip,
-            &pack_file(&cfg.pack, cfg.rank),
-            cfg.vision_max_patches,
-            lent,
-        )?;
+        let t = if let Some(fq) = reader.fitq_source() {
+            crate::vision::boot_vision_streamed_fitq(hip, fq.fitq(), cfg.vision_max_patches, lent)?
+        } else {
+            crate::vision::boot_vision_streamed(
+                hip,
+                &pack_file(&cfg.pack, cfg.rank),
+                cfg.vision_max_patches,
+                lent,
+            )?
+        };
         let st = t.exec.streamed().ok_or_else(|| {
             ForwardError::Device("vision lazy: the tower booted resident".to_owned())
         })?;
@@ -6100,13 +6519,17 @@ fn run(
         }
         let rules = saber_kernels::vision::VisionRules::prod()
             .map_err(|e| ForwardError::Device(format!("vision rules: {e}")))?;
-        let (w, arena_bytes) =
-            crate::vision::vision_demand(&reader, &rules, cfg.vision_max_patches)?;
+        let (w_span, arena_bytes) = if let Some(fq) = reader.fitq_source() {
+            crate::vision::vision_demand_fitq(fq.fitq(), &rules, cfg.vision_max_patches)?
+        } else {
+            let (w, a) = crate::vision::vision_demand(&reader, &rules, cfg.vision_max_patches)?;
+            (w.span, a)
+        };
         bill(
             &mut budget,
             &mut ledger,
             cfg.rank,
-            w.span,
+            w_span,
             "engine.vision.weights",
         )?;
         bill(
@@ -6116,13 +6539,17 @@ fn run(
             arena_bytes,
             "engine.vision.arena",
         )?;
-        let t = crate::vision::boot_vision(
-            hip,
-            &pack_file(&cfg.pack, cfg.rank),
-            cfg.rank,
-            cfg.world,
-            cfg.vision_max_patches,
-        )?;
+        let t = if let Some(fq) = reader.fitq_source() {
+            crate::vision::boot_vision_in_fitq(hip, fq.fitq(), cfg.vision_max_patches, rules, None)?
+        } else {
+            crate::vision::boot_vision(
+                hip,
+                &pack_file(&cfg.pack, cfg.rank),
+                cfg.rank,
+                cfg.world,
+                cfg.vision_max_patches,
+            )?
+        };
         tracing::info!(
             records = t.records,
             weight_bytes = t.weight_bytes,
@@ -6510,7 +6937,40 @@ fn run(
          tail admission reserves ({} + 1)",
         cfg.max_ctx, max_width
     );
-    let headroom = cfg.kv_headroom_mib << 20;
+    // Q27-WAVE2/3: THE DMA LEG'S BYTES, billed on their own ledger line BEFORE the pool (the leg
+    // boots after the peer is met, past the ledger's hand-off; Q27-WAVE2 left them unbilled), and
+    // the pair's later bills (`aux.cat` doubled, chunk B's index blob + ids: ~0.15 GiB a rank)
+    // reserved out of the pool as headroom: the pool shrinks, never the boot.
+    let q27_top = prefill_rows
+        .iter()
+        .copied()
+        .filter(|r| *r >= crate::q27dw::Q27DW_MIN_ROWS)
+        .max();
+    if let (true, true, Some(top)) = (cfg.host_levers.q27dw, cfg.world > 1, q27_top) {
+        let leg = crate::q27dw::leg_bytes(top, graph.config.hidden_size);
+        bill(&mut budget, &mut ledger, cfg.rank, leg, "engine.q27dw.leg")?;
+    }
+    let q27wv_reserve = if pair_plans.is_empty() {
+        0
+    } else {
+        let aux = if draft_tier.is_some() {
+            crate::aux_tap::AuxTapPlan::new(graph.config.hidden_size).bytes(q27_top.unwrap_or(0))
+        } else {
+            0
+        };
+        let r = aux + (64 << 20);
+        println!(
+            "Q27WV reserve rank {}: {:.1} MiB out of the KV pool for the pair's later bills (aux.cat \
+             second half {:.1} MiB + chunk B's index blob / ids <= 64 MiB); second arena {:.1} MiB \
+             billed above",
+            cfg.rank,
+            r as f64 / f64::from(1u32 << 20),
+            aux as f64 / f64::from(1u32 << 20),
+            pair_arena_bytes as f64 / f64::from(1u32 << 20)
+        );
+        r
+    };
+    let headroom = (cfg.kv_headroom_mib << 20) + q27wv_reserve;
     // P27-6: under a paged drafter the drafter's pool is sized WITH the target's, by the cheaper of
     // two laws. DENSE-SIZED: `max_seqs x ceil(max_ctx / 16)` pages, which no admission can exhaust
     // (at most `max_seqs` runs of at most that many pages) and which leaves the target pool exactly
@@ -7052,11 +7512,56 @@ fn run(
         next: 0,
     };
 
-    for p in &plans {
+    for p in plans.iter().chain(pair_plans.iter()) {
         p.exec
             .zero(hip, &stream)
             .map_err(device_err("zeroing an arena"))?;
     }
+    // Q27-WAVE3: chunk B's index blob, token plane and input map (the plans' keys re-pointed into
+    // them; weights and states are the same objects), billed beside the second arena.
+    let mut pair_b: Option<PairB<'_>> = if pair_plans.is_empty() {
+        None
+    } else {
+        let bi = indices.twin(hip, &stream)?;
+        let bt = tokens.twin(hip, &stream)?;
+        let (base, ids) = (indices.ptr.addr().as_u64(), tokens.ids.addr().as_u64());
+        let mut remap = BTreeMap::new();
+        for (k, a) in &inputs.indices {
+            let a = a.as_u64();
+            let to = if a == ids {
+                bt.ids.addr()
+            } else {
+                bi.ptr.sub_addr(a - base).ok_or_else(|| {
+                    ForwardError::Device(format!("q27wv: index `{k}` is outside the blob"))
+                })?
+            };
+            remap.insert(k.clone(), to);
+        }
+        let extra = bi.ptr.len() + bt.ids.len();
+        bill(
+            &mut budget,
+            &mut ledger,
+            cfg.rank,
+            extra,
+            "engine.indices.pair",
+        )?;
+        let top = pair_plans.iter().map(|p| p.rows).max().unwrap_or(0);
+        Some(PairB {
+            plans: std::mem::take(&mut pair_plans),
+            indices: bi,
+            tokens: bt,
+            inputs: BlockInputs {
+                weights: inputs.weights.clone(),
+                states: inputs.states.clone(),
+                indices: remap,
+            },
+            top,
+            pairs: 0,
+            serial: 0,
+            bytes: pair_arena_bytes + extra,
+            rank: cfg.rank,
+        })
+    };
     prefill_head
         .exec
         .zero(hip, &stream)
@@ -7190,7 +7695,13 @@ fn run(
                     .to_owned(),
             ));
         }
-        let bytes = plan.bytes(rows);
+        // Q27-WAVE3: a pair's chunk A taps the second half (`q27wv`, TP=2 only).
+        let buf_rows = if cfg.host_levers.q27wv && cfg.world > 1 {
+            2 * rows
+        } else {
+            rows
+        };
+        let bytes = plan.bytes(buf_rows);
         bill(
             &mut budget,
             &mut ledger,
@@ -7216,6 +7727,8 @@ fn run(
             rows,
             descs,
             layers_in_model: graph.config.num_hidden_layers,
+            buf_rows,
+            shift: std::cell::Cell::new(0),
         })
     };
 
@@ -7294,7 +7807,7 @@ fn run(
         // and the record is bound to the TARGET's address below. Without it, one window = the
         // whole pack, as before.
         let windows = {
-            let dreader = PackReader::open(&pack_file(dir, cfg.rank))
+            let dreader = open_pack_reader(dir, cfg.rank, cfg.world, Some(&cfg.pack))
                 .map_err(device_err("opening the drafter pack's table"))?;
             let ends: Vec<(u64, u64)> = dreader
                 .records()
@@ -7322,7 +7835,7 @@ fn run(
         let mut sinks: Vec<HipSink<'_>> = Vec::new();
         let (mut up_bytes, mut up_wall) = (0u64, Duration::ZERO);
         for (start_record, span) in windows.iter().copied() {
-            let up = Upload::open(
+            let up = Upload::open_with_target(
                 dir,
                 cfg.rank,
                 UploadConfig {
@@ -7341,6 +7854,7 @@ fn run(
                     expect_tp: Some(cfg.world),
                     ..UploadConfig::default()
                 },
+                Some(&cfg.pack),
             )
             .map_err(device_err("opening the drafter pack"))?;
             let uplan = up.plan();
@@ -7443,7 +7957,7 @@ fn run(
         // table is held to `check_rope_rows`.
         let (rope_rows, rope_buf) = {
             let rope = DraftRope::qwen38_dflash2(cfg.max_ctx);
-            let dreader = PackReader::open(&pack_file(dir, cfg.rank))
+            let dreader = open_pack_reader(dir, cfg.rank, cfg.world, Some(&cfg.pack))
                 .map_err(device_err("opening the drafter pack for its rope table"))?;
             let ix = dreader.index_of(DraftRope::RECORD).ok_or_else(|| {
                 ForwardError::Device(format!(
@@ -8023,9 +8537,11 @@ fn run(
                     ForwardError::Device(format!("no `{op}*.{suffix}` key in the index blob"))
                 })
         };
-        let aux_row_bytes = aux_tap
-            .as_ref()
-            .map_or(0, |t| t.buf.len() / u64::from(t.rows.max(1)));
+        // Q27-WAVE4: ONE ROW's bytes, from the plan -- never `buf.len() / rows`: under `q27wv` the
+        // buffer holds `buf_rows = 2 x rows` (a pair's chunk A taps the second half), and the
+        // quotient doubled the tree's aux-gather stride (the decode-side drift of Q27-WAVE3's
+        // conc-1 API, depth/step 2.91 -> 2.54).
+        let aux_row_bytes = aux_tap.as_ref().map_or(0, |t| t.plan.row_elems() * 2);
         // P27-W2-4 (R2): the flush's launches -- a standalone advance a GDN layer (the planned
         // update's strides) and the conv commit over every GDN layer's conv pool.
         let state_of =
@@ -8574,6 +9090,18 @@ fn run(
     // on a greedy slot, and on a sampled one the host sampler's draw at that row's output position
     // (ws-f40, `crate::forward::drawn_rows` — the rejection sampler in distribution).
     let law = crate::draft::Greedy;
+    // Q27-WAVE3: the pair's step, offered by the scheduler (the boot below stands the pair down
+    // on the same fact: the top rung carries the DMA leg unless H36 cuts it).
+    let pair_rows = pair_b.as_ref().map_or(0, |pb| {
+        let top_free = plans
+            .iter()
+            .any(|p| p.phase == Phase::Prefill && p.rows == pb.top && p.overlap.is_none());
+        if top_free {
+            2 * pb.top
+        } else {
+            0
+        }
+    });
     let facts = ForwardFacts {
         model: format!(
             "Qwen3.8-27B TP={} rank {} from {}",
@@ -8594,6 +9122,12 @@ fn run(
         kv_pool_blocks,
         max_blocks,
         max_ctx: cfg.max_ctx,
+        pair_rows,
+        pair_tail: if pair_rows > 0 && cfg.host_levers.q27wt {
+            crate::q27dw::Q27DW_MIN_ROWS
+        } else {
+            0
+        },
         max_seqs: cfg.max_seqs,
         kv_block_bytes,
         kv_block_stride,
@@ -8883,7 +9417,94 @@ fn run(
         l.set_levers(cfg.host_levers, lever_counts.clone());
         l
     });
+    // Q27-WAVE2: the DMA leg of the prefill wht6 reduces (`q27dw`), booted on both ranks in the
+    // same order (its two IPC handle swaps are lockstep frames), before the first step.
+    if cfg.host_levers.q27dw {
+        let taken: Vec<u32> = plans
+            .iter()
+            .filter(|p| p.phase == Phase::Prefill && p.rows >= crate::q27dw::Q27DW_MIN_ROWS)
+            .map(|p| p.rows)
+            .collect();
+        match (&peer, taken.iter().max()) {
+            (None, _) => println!(
+                "Q27DW STAND DOWN rank {}: one card (TP=1 has no reduce); the prefill runs the \
+                 default",
+                cfg.rank
+            ),
+            (Some(_), None) => println!(
+                "Q27DW STAND DOWN rank {}: no prefill rung of >= {} rows",
+                cfg.rank,
+                crate::q27dw::Q27DW_MIN_ROWS
+            ),
+            (Some(pr), Some(&max_rows)) => {
+                let dw = std::rc::Rc::new(crate::q27dw::Q27Dw::boot(
+                    hip,
+                    cfg.device,
+                    1 - cfg.rank as i32,
+                    pr,
+                    max_rows,
+                    graph.config.hidden_size,
+                    cfg.host_levers.q27probe,
+                    cfg.rank,
+                )?);
+                for p in plans
+                    .iter_mut()
+                    .filter(|p| p.phase == Phase::Prefill && p.rows >= crate::q27dw::Q27DW_MIN_ROWS)
+                {
+                    if p.overlap.is_some() {
+                        continue;
+                    }
+                    p.dw = Some(dw.clone());
+                }
+                // Q27-WAVE3: chunk B's plans ride the same leg (one wire, two calls open).
+                if let Some(pb) = pair_b.as_mut() {
+                    for p in &mut pb.plans {
+                        p.dw = Some(dw.clone());
+                    }
+                }
+                println!(
+                    "Q27DW boot rank {}: prefill rungs {:?} reduce on the DMA wire (pull; slot {} B, \
+                     {:.1} MiB on the card){}",
+                    cfg.rank,
+                    taken,
+                    dw.slot_bytes(),
+                    dw.device_bytes() as f64 / f64::from(1u32 << 20),
+                    match cfg.host_levers.q27probe {
+                        1 => " PROBE nowait",
+                        2 => " PROBE nowire",
+                        _ => "",
+                    }
+                );
+            }
+        }
+    }
 
+    // Q27-WAVE3: the pair's boot line, or its stand-down by name (both ranks decide alike: the
+    // same flags, the same plans).
+    if let Some(pb) = pair_b.as_ref() {
+        let top_dw = plans
+            .iter()
+            .any(|p| p.phase == Phase::Prefill && p.rows == pb.top && p.dw.is_some());
+        if top_dw {
+            println!(
+                "Q27WV boot rank {}: prefill steps of {}..{} rows run as two grid chunks, the lone \
+                 sequence's as ONE wavefront pair (B rungs {:?}); second arena + blob + ids {:.1} \
+                 MiB a rank (`engine.arena.prefill.b`, `engine.indices.pair`; aux.cat x2)",
+                cfg.rank,
+                pb.top + 1,
+                2 * pb.top,
+                pb.plans.iter().map(|p| p.rows).collect::<Vec<_>>(),
+                pb.bytes as f64 / f64::from(1u32 << 20)
+            );
+        } else {
+            println!(
+                "Q27WV STAND DOWN rank {}: the top rung {} has no DMA leg (H36 overlap or the leg \
+                 stood down); the prefill runs the default",
+                cfg.rank, pb.top
+            );
+            pair_b = None;
+        }
+    }
     // ---- the FOLLOWER: no channel, no sessions, one command at a time ---------------------------
     //
     // Rank 1 is never asked a question by anything above the seam; it is told what to run. So its
@@ -9262,6 +9883,24 @@ fn run(
                             )?)
                         }
                     };
+                    // Q27-WAVE3: width 2 on a prefill step = chunk A of a wavefront pair.
+                    let pair_a = phase == Phase::Prefill && width == 2;
+                    if pair_a && (pair_b.is_none() || scatter.is_some()) {
+                        return Err(ForwardError::Peer(
+                            "q27wv: the leader led a pair and this rank built none (or a pair \
+                             with image rows)"
+                                .to_owned(),
+                        ));
+                    }
+                    let mut m = match pair_b.as_mut() {
+                        Some(b) if pair_a => PairMode::A {
+                            b,
+                            tokens: &[],
+                            last: false,
+                            cmd: None,
+                        },
+                        _ => PairMode::Whole,
+                    };
                     follow_step(
                         hip,
                         &ctx,
@@ -9283,7 +9922,7 @@ fn run(
                         cfg.live_row_attn,
                         phase,
                         rows,
-                        width,
+                        if pair_a { 1 } else { width },
                         live,
                         samples,
                         paged,
@@ -9297,8 +9936,66 @@ fn run(
                         &draft_counts,
                         defer_proposals,
                         scatter.as_ref(),
+                        &mut m,
                     )?;
                     steps += 1;
+                    if let PairMode::A {
+                        cmd:
+                            Some(Command::Step {
+                                rows,
+                                live,
+                                samples,
+                                paged,
+                                seam,
+                                seam_penalties,
+                                slot,
+                                defer_proposals,
+                                ..
+                            }),
+                        ..
+                    } = m
+                    {
+                        let b = pair_b.as_mut().expect("checked above");
+                        b.pairs += 1;
+                        follow_step(
+                            hip,
+                            &ctx,
+                            &mut launcher,
+                            &stream,
+                            &mut b.plans,
+                            &mut prefill_head,
+                            &decode_heads,
+                            &captured,
+                            &mut b.indices,
+                            &mut b.tokens,
+                            &b.inputs,
+                            &mut l,
+                            &host_gathers,
+                            &host_trace,
+                            cfg.gather_per_row,
+                            &live_row_chunks,
+                            &saber,
+                            cfg.live_row_attn,
+                            Phase::Prefill,
+                            rows,
+                            1,
+                            live,
+                            samples,
+                            paged,
+                            seam,
+                            seam_penalties,
+                            slot,
+                            false,
+                            &[],
+                            aux_tap.as_ref(),
+                            drafter.as_ref(),
+                            &draft_counts,
+                            defer_proposals,
+                            None,
+                            &mut PairMode::PostOnly,
+                        )?;
+                        steps += 1;
+                    }
                 }
                 cmd @ Command::Mixed { .. } => {
                     // C9: the fused mixed step, mirrored (C10: every packed chunk).
@@ -9895,48 +10592,218 @@ fn run(
                 let before_serial = link.as_ref().map(|l| l.serial());
                 let kind = host_trace.scope(StepKind::Prefill);
                 let t_step = host_trace.start();
-                let r = prefill_step(
-                    hip,
-                    &ctx,
-                    &mut launcher,
-                    &stream,
-                    &mut plans,
-                    &mut prefill_head,
-                    &mut indices,
-                    &mut tokens,
-                    &inputs,
-                    &mut sessions,
-                    geom,
-                    link.as_mut(),
-                    &host_gathers,
-                    &host_trace,
-                    cfg.gather_per_row,
-                    &live_row_chunks,
-                    &saber,
-                    cfg.live_row_attn,
-                    seq,
-                    &chunk,
-                    done_before,
-                    last,
-                    &sampling,
-                    probe,
-                    in_rows,
-                    &at_rows,
-                    prefill_proposal,
-                    defer,
-                    &mut pending,
-                    // THE DRAFTER'S HALF OF A PREFILL CHUNK (ws-s8): the prompt's context, stored
-                    // into the drafter's own cache the way prod's `propose` stores it after every
-                    // target step. `None` on every run without a resident drafter, which is the
-                    // SPEC=0 answer and the shape this path had before.
-                    drafter
-                        .as_ref()
-                        .zip(aux_tap.as_ref())
-                        .zip(draft_tier.as_ref())
-                        .map(|((d, t), tier)| (d, t, tier)),
-                    &draft_counts,
-                    vision.as_ref().map(|v| (&v.exec, vision_epoch)),
-                );
+                // Q27-WAVE3 (`q27wv`): a step past the top rung is two grid chunks (the
+                // scheduler offers it only with nothing decoding), re-cut here at the grid and
+                // run as ONE wavefront pair when this is the lone sequence (no image rows, no
+                // probe, no store check), else the two chunks one after the other.
+                let cut = match &pair_b {
+                    Some(pb) if !probe && in_rows.is_none() => crate::q27dw::pair_cut(
+                        chunk.len() as u32,
+                        pb.top,
+                        sessions.len() == 1
+                            && sessions.get(&seq).is_some_and(|s| s.images.is_none())
+                            && !draft_counts.store_check.load(Ordering::Relaxed)
+                            && !draft_counts.probe.load(Ordering::Relaxed),
+                    ),
+                    _ => Some(crate::q27dw::PairCut::One),
+                };
+                let drafter_now = drafter
+                    .as_ref()
+                    .zip(aux_tap.as_ref())
+                    .zip(draft_tier.as_ref())
+                    .map(|((d, t), tier)| (d, t, tier));
+                let r = match cut {
+                    None => Err(ForwardError::Device(format!(
+                        "{seq}: a {}-row prefill step: q27wv carries two grid chunks at most",
+                        chunk.len()
+                    ))),
+                    Some(crate::q27dw::PairCut::One) => prefill_step(
+                        hip,
+                        &ctx,
+                        &mut launcher,
+                        &stream,
+                        &mut plans,
+                        &mut prefill_head,
+                        &mut indices,
+                        &mut tokens,
+                        &inputs,
+                        &mut sessions,
+                        geom,
+                        link.as_mut(),
+                        &host_gathers,
+                        &host_trace,
+                        cfg.gather_per_row,
+                        &live_row_chunks,
+                        &saber,
+                        cfg.live_row_attn,
+                        seq,
+                        &chunk,
+                        done_before,
+                        last,
+                        &sampling,
+                        probe,
+                        in_rows,
+                        &at_rows,
+                        prefill_proposal,
+                        defer,
+                        &mut pending,
+                        drafter_now,
+                        &draft_counts,
+                        vision.as_ref().map(|v| (&v.exec, vision_epoch)),
+                        &mut PairMode::Whole,
+                    ),
+                    Some(c) => {
+                        let (na, paired) = match c {
+                            crate::q27dw::PairCut::Pair(a, _) => (a as usize, true),
+                            crate::q27dw::PairCut::Serial(a, _) => (a as usize, false),
+                            crate::q27dw::PairCut::One => unreachable!(),
+                        };
+                        let (ta, tb) = chunk.split_at(na);
+                        let pb = pair_b.as_mut().expect("a cut comes from the pair");
+                        if paired {
+                            pb.pairs += 1;
+                        } else {
+                            pb.serial += 1;
+                        }
+                        let ra = if paired {
+                            let mut m = PairMode::A {
+                                b: &mut *pb,
+                                tokens: tb,
+                                last,
+                                cmd: None,
+                            };
+                            prefill_step(
+                                hip,
+                                &ctx,
+                                &mut launcher,
+                                &stream,
+                                &mut plans,
+                                &mut prefill_head,
+                                &mut indices,
+                                &mut tokens,
+                                &inputs,
+                                &mut sessions,
+                                geom,
+                                link.as_mut(),
+                                &host_gathers,
+                                &host_trace,
+                                cfg.gather_per_row,
+                                &live_row_chunks,
+                                &saber,
+                                cfg.live_row_attn,
+                                seq,
+                                ta,
+                                done_before,
+                                false,
+                                &sampling,
+                                false,
+                                None,
+                                &[],
+                                prefill_proposal,
+                                defer,
+                                &mut pending,
+                                drafter_now,
+                                &draft_counts,
+                                None,
+                                &mut m,
+                            )
+                        } else {
+                            prefill_step(
+                                hip,
+                                &ctx,
+                                &mut launcher,
+                                &stream,
+                                &mut plans,
+                                &mut prefill_head,
+                                &mut indices,
+                                &mut tokens,
+                                &inputs,
+                                &mut sessions,
+                                geom,
+                                link.as_mut(),
+                                &host_gathers,
+                                &host_trace,
+                                cfg.gather_per_row,
+                                &live_row_chunks,
+                                &saber,
+                                cfg.live_row_attn,
+                                seq,
+                                ta,
+                                done_before,
+                                false,
+                                &sampling,
+                                false,
+                                None,
+                                &[],
+                                prefill_proposal,
+                                defer,
+                                &mut pending,
+                                drafter_now,
+                                &draft_counts,
+                                vision.as_ref().map(|v| (&v.exec, vision_epoch)),
+                                &mut PairMode::Whole,
+                            )
+                        };
+                        ra.and_then(|(oa, _)| {
+                            let (bp, bi, bt, binp) = if paired {
+                                let pb = pair_b.as_mut().expect("checked");
+                                (
+                                    &mut pb.plans[..],
+                                    &mut pb.indices,
+                                    &mut pb.tokens,
+                                    &pb.inputs,
+                                )
+                            } else {
+                                (&mut plans[..], &mut indices, &mut tokens, &inputs)
+                            };
+                            let (mut ob, pr) = prefill_step(
+                                hip,
+                                &ctx,
+                                &mut launcher,
+                                &stream,
+                                bp,
+                                &mut prefill_head,
+                                bi,
+                                bt,
+                                binp,
+                                &mut sessions,
+                                geom,
+                                link.as_mut(),
+                                &host_gathers,
+                                &host_trace,
+                                cfg.gather_per_row,
+                                &live_row_chunks,
+                                &saber,
+                                cfg.live_row_attn,
+                                seq,
+                                tb,
+                                done_before + na as u32,
+                                last,
+                                &sampling,
+                                false,
+                                None,
+                                &[],
+                                prefill_proposal,
+                                defer,
+                                &mut pending,
+                                drafter_now,
+                                &draft_counts,
+                                vision.as_ref().map(|v| (&v.exec, vision_epoch)),
+                                &mut if paired {
+                                    PairMode::PostOnly
+                                } else {
+                                    PairMode::Whole
+                                },
+                            )?;
+                            // ONE step to the executor: both chunks' plan rows and dispatches
+                            // (no planned shape declares a pair's budget: reported `Fused`).
+                            ob.rows.rows += oa.rows.rows;
+                            ob.launches += oa.launches;
+                            ob.path = StepPath::Fused;
+                            Ok((ob, pr))
+                        })
+                    }
+                };
                 if let (Some(t), Ok((out, _))) = (t_step, &r) {
                     host_trace.chunk(out.rows.rows, chunk.len() as u32, t.elapsed());
                 }
@@ -9948,11 +10815,17 @@ fn run(
                 if r.is_ok() && last {
                     last_head = LastHead::Prefill;
                 }
-                last_prefill = r.as_ref().ok().map(|(out, _)| LastPrefill {
-                    seq,
-                    plan_rows: out.rows.rows,
-                    live: chunk.len() as u32,
-                });
+                // Q27-WAVE3: a two-chunk step's rows are in two arenas: no prompt-row pass reads
+                // them (refused by name downstream rather than read from the wrong arena).
+                last_prefill = r
+                    .as_ref()
+                    .ok()
+                    .filter(|(o, _)| o.path != StepPath::Fused)
+                    .map(|(out, _)| LastPrefill {
+                        seq,
+                        plan_rows: out.rows.rows,
+                        live: chunk.len() as u32,
+                    });
                 let desync = match (&r, before_serial, link.as_ref().map(|l| l.serial())) {
                     (Err(e), Some(before), Some(after))
                         if after != before || matches!(e, ForwardError::Peer(_)) =>
@@ -10584,6 +11457,7 @@ fn run(
                                 .map(|((d, t), tier)| (d, t, tier)),
                             &draft_counts,
                             vision.as_ref().map(|v| (&v.exec, vision_epoch)),
+                            &mut PairMode::Whole,
                         )
                         .map(|(o, _)| o);
                         drop(kind);
@@ -12130,8 +13004,10 @@ struct CandSeam {
     scratch: DraftBuf,
     /// Rows the window holds a slot: the widest shape's `reqs * selector_positions`.
     rows_max: usize,
-    /// The peer's window, opened from its IPC handle on first use.
+    /// The peer's window, opened from its IPC handle on first use (multi-process TP=2).
     peer: std::cell::RefCell<Option<saber_hip::ImportedPtr>>,
+    /// Direct UVA address of the peer's window in single-process TP=2.
+    peer_direct: std::cell::Cell<Option<DeviceAddr>>,
     /// The proposal's call number (1, 2, ...): the window slot is its parity, the row flag its value.
     call: std::cell::Cell<u32>,
 }
@@ -12177,6 +13053,9 @@ impl CandSeam {
         if let Some(p) = self.peer.borrow().as_ref() {
             return Ok(p.addr());
         }
+        if let Some(a) = self.peer_direct.get() {
+            return Ok(a);
+        }
         let peer_rank = 1 - link.rank() as i32;
         match hip.enable_peer_access(peer_rank) {
             Ok(()) => {}
@@ -12186,6 +13065,17 @@ impl CandSeam {
                     "the candidate seam's peer access to rank {peer_rank}: {e}"
                 )))
             }
+        }
+        if link.peer().is_in_process() {
+            let raw = link
+                .peer()
+                .swap_addr("p27d.candwin.addr", mine.addr().as_u64())
+                .map_err(|e| ForwardError::Peer(format!("the candidate seam's window addr: {e}")))?;
+            let a = DeviceAddr::NULL.offset(raw).ok_or_else(|| {
+                ForwardError::Peer("invalid in-process peer candidate seam addr".to_owned())
+            })?;
+            self.peer_direct.set(Some(a));
+            return Ok(a);
         }
         let h = hip
             .ipc_export(mine)
@@ -13760,6 +14650,7 @@ fn build_drafter(
             scratch,
             rows_max,
             peer: std::cell::RefCell::new(None),
+            peer_direct: std::cell::Cell::new(None),
             call: std::cell::Cell::new(0),
         })
     } else {
@@ -14548,13 +15439,13 @@ fn store_ctx_tile(
     // The window into `aux.cat` FIRST, because it is the one thing that can be out of range and a
     // refusal costs nothing once the tables are on the card.
     let row_bytes = tap.plan.row_elems() * 2;
-    if u64::from(tile.row0) + u64::from(block) > u64::from(tap.rows) {
+    if u64::from(tile.row0) + u64::from(block) > u64::from(tap.buf_rows) {
         return Err(ForwardError::Device(format!(
             "the prompt's context tile at rows {}..{} of an `aux.cat` sized for {}: a window past \
              the tap's own buffer would read whatever followed it",
             tile.row0,
             tile.row0 + block,
-            tap.rows
+            tap.buf_rows
         )));
     }
     let aux_at = tap
@@ -16255,8 +17146,43 @@ fn run_body(
             )
             .map_err(device_err("an overlapped prefill dispatch"))
         }
-        _ => run_bound(ctx, launcher, stream, steps),
+        _ => match &body.dw {
+            Some(dw) if body.phase == Phase::Prefill => {
+                run_bound_dw(ctx, launcher, stream, steps, dw)
+            }
+            _ => run_bound(ctx, launcher, stream, steps),
+        },
     }
+}
+
+/// Q27-WAVE2: [`run_bound`] with every served wht6 reduce on the DMA wire (`q27dw`).
+fn run_bound_dw(
+    ctx: &LaunchCtx<'_>,
+    launcher: &mut Launcher,
+    stream: &Stream,
+    steps: &[BoundStep<'_>],
+    dw: &crate::q27dw::Q27Dw,
+) -> Result<u32, ForwardError> {
+    let mut total = 0u32;
+    for step in steps {
+        if crate::q27dw::takes(step) {
+            total += dw.reduce(ctx, launcher, stream, step)?;
+            continue;
+        }
+        if step
+            .descs
+            .first()
+            .is_some_and(|d| d.op.starts_with("allreduce"))
+        {
+            dw.counts.stood_down.set(dw.counts.stood_down.get() + 1);
+        }
+        let refs: Vec<&LaunchDescriptor> = step.descs.iter().collect();
+        total += launcher
+            .launch_op(ctx, &refs, &step.args, stream)
+            .map_err(device_err("a dispatch"))?
+            .launches;
+    }
+    Ok(total)
 }
 
 fn run_bound(
@@ -16265,15 +17191,17 @@ fn run_bound(
     stream: &Stream,
     steps: &[BoundStep<'_>],
 ) -> Result<u32, ForwardError> {
-    let mut total = 0u32;
-    for step in steps {
-        let refs: Vec<&LaunchDescriptor> = step.descs.iter().collect();
-        total += launcher
-            .launch_op(ctx, &refs, &step.args, stream)
-            .map_err(device_err("a dispatch"))?
-            .launches;
-    }
-    Ok(total)
+    let ref_vecs: Vec<Vec<&LaunchDescriptor>> =
+        steps.iter().map(|s| s.descs.iter().collect()).collect();
+    let ops: Vec<(&[&LaunchDescriptor], &ArgBindings)> = ref_vecs
+        .iter()
+        .zip(steps.iter())
+        .map(|(r, s)| (r.as_slice(), &s.args))
+        .collect();
+    let rep = launcher
+        .launch_ops_batched(ctx, &ops, stream)
+        .map_err(device_err("a batched dispatch"))?;
+    Ok(rep.launches)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -19648,7 +20576,11 @@ fn prefill_step(
     draft_counts: &DraftCounters,
     // D4: the tower and its current run, for a chunk with image rows.
     vision: Option<(&saber_exec::vision::VisionExecutor, u64)>,
+    // Q27-WAVE3: the whole chunk, or one half of a wavefront pair's call sequence.
+    mode: &mut PairMode<'_, '_>,
 ) -> Result<(StepOutcome, Vec<RowProbe>), ForwardError> {
+    let post_only = matches!(mode, PairMode::PostOnly);
+    let pair_a = matches!(mode, PairMode::A { .. });
     if probe && link.is_some() {
         return Err(ForwardError::Device(
             "a probed prefill chunk at TP > 1: the residual stream is reduced and one rank's dump \
@@ -19705,16 +20637,25 @@ fn prefill_step(
 
     let (slot, done, blocks, images) = {
         let session = sessions.get(&seq).ok_or(ForwardError::Unknown(seq))?;
-        if session.done != done_before {
+        let ahead = match mode {
+            PairMode::PrepOnly { ahead, .. } => *ahead,
+            _ => 0,
+        };
+        if session.done + ahead != done_before {
             return Err(ForwardError::Device(format!(
                 "{seq}: the chunk says {done_before} token(s) are resident and the engine has {}",
                 session.done
             )));
         }
         replay_prefill_ok(indices, seq, session)?;
+        // Q27-WAVE4: THE PAIR'S BYTE BUG. Chunk B's prep runs inside chunk A's call, before A's
+        // post counts A's rows, so the session still says A's start: B's positions, K/V slots,
+        // `seqused_k` and its GDN initial-state flag (`done_before > 0`) are A's END. Q27-WAVE3
+        // passed `session.done` and B ran as if it started where A did (its K/V over A's, its
+        // recurrent scan from a zero state on a sequence's first pair).
         (
             session.slot,
-            session.done,
+            session.done + ahead,
             session.kv_blocks.clone(),
             session.images.clone(),
         )
@@ -19817,8 +20758,14 @@ fn prefill_step(
     trace.stop(HostPhase::ChunkPlan, t_plan);
     let t_index = trace.start();
     let attn = AttnQLen::Exact(plans[which].plan.prefill_q_len());
-    let paged = stage_indices(indices, &index, attn, false)?;
-    stage_ids(token_plane, &ids)?;
+    // Q27-WAVE3: a pair's chunk B staged (and led) its tables in its prep call.
+    let paged = if post_only {
+        false
+    } else {
+        let p = stage_indices(indices, &index, attn, false)?;
+        stage_ids(token_plane, &ids)?;
+        p
+    };
     trace.stop(HostPhase::Index, t_index);
     // The head is asked for the last LIVE row, never the padded one, which is why the prefill head
     // has a `sel` of its own: a captured decode graph must not see this write. It happens BEFORE the
@@ -19828,7 +20775,7 @@ fn prefill_step(
     let seam_here = last && sampling.wants_row() && head.seam.is_some();
     let seam_penalties = seam_here && !sampling.penalty_ids.is_empty();
     let mut seam_in = SeamInputs::default();
-    if last {
+    if last && !post_only {
         let t = trace.start();
         let sel = (live_rows as i32 - 1).to_le_bytes();
         hip.memcpy_h2d_blocking(&head.sel, &sel, stream)
@@ -19855,7 +20802,7 @@ fn prefill_step(
         ragged: false,
     };
     let mut link = link;
-    if let Some(l) = link.as_deref_mut() {
+    if let (Some(l), false) = (link.as_deref_mut(), post_only) {
         let t_lead = trace.start();
         // D4: the scatter's runs BEFORE the step that uses them, in a frame of their own.
         if let Some(sc) = &scatter {
@@ -19872,7 +20819,8 @@ fn prefill_step(
             Command::Step {
                 phase: Phase::Prefill,
                 rows,
-                width: 1,
+                // Q27-WAVE3: width 2 on a prefill step = chunk A of a pair (B's step follows).
+                width: if pair_a { 2 } else { 1 },
                 live: live_rows,
                 samples: last,
                 paged,
@@ -19903,34 +20851,137 @@ fn prefill_step(
         }
     }
 
+    if let PairMode::PrepOnly { out, .. } = mode {
+        *out = Some((which, paged));
+        return Ok((
+            StepOutcome {
+                commits: Vec::new(),
+                rows: shape,
+                launches: 0,
+                path: StepPath::Eager,
+                feed: TokenFeed::Host,
+                drafts: Vec::new(),
+                proposal_pending: Vec::new(),
+            },
+            Vec::new(),
+        ));
+    }
+    // Q27-WAVE3: chunk A's taps land in `aux.cat`'s second half (B's in the first, the default's).
+    let aux0 = match (&mode, drafter) {
+        (PairMode::A { .. }, Some((_, t, _))) => t.rows,
+        _ => 0,
+    };
     let body = &plans[which];
-    // A prefill chunk is never captured: `lm_head` at the chunk's row count would write 970 MiB of
-    // logits the sampler reads one row of, so the head runs at one row and the shape is eager.
-    let (launches, _) = run_step(
-        hip,
-        ctx,
-        launcher,
-        stream,
-        body,
-        head,
-        &[],
-        indices,
-        token_plane,
-        inputs,
-        shape,
-        true,
-        paged,
-        // The row the head samples, and only that one: the padded tail is not a row anybody reads,
-        // and digesting 2048 of them is 20 MiB a layer to say so.
-        probe_rows.as_deref().zip(probe.as_mut()),
-        ProbeDepth::Layers,
-        // THE PREFILL IS TAPPED NOW (ws-s8). See `tap_for`: the drafter's context store runs over
-        // the prompt, so the prompt's five tapped edges have to reach `aux.cat`.
-        tap_for(body, drafter.map(|(_, t, _)| t)),
-        None,
-        trace,
-        scatter.as_ref(),
-    )?;
+    let launches = if post_only {
+        0
+    } else if let PairMode::A {
+        b,
+        tokens: tb,
+        last: lb,
+        ..
+    } = mode
+    {
+        // CHUNK B's prep + lead (its own blob, ids and plan), then THE PAIR on the one stream.
+        let mut pm = PairMode::PrepOnly {
+            ahead: live_rows,
+            out: None,
+        };
+        let lb = *lb;
+        {
+            let PairB {
+                plans: bp,
+                indices: bi,
+                tokens: bt,
+                inputs: binp,
+                ..
+            } = &mut **b;
+            prefill_step(
+                hip,
+                ctx,
+                launcher,
+                stream,
+                bp,
+                head,
+                bi,
+                bt,
+                binp,
+                sessions,
+                geom,
+                link.as_deref_mut(),
+                gathers,
+                trace,
+                per_row,
+                retargets,
+                saber,
+                live_row_attn,
+                seq,
+                tb,
+                done + live_rows,
+                lb,
+                sampling,
+                false,
+                None,
+                &[],
+                prefill_proposal,
+                defer,
+                &mut None,
+                drafter,
+                draft_counts,
+                None,
+                &mut pm,
+            )?;
+        }
+        let PairMode::PrepOnly {
+            out: Some((wb, paged_b)),
+            ..
+        } = pm
+        else {
+            return Err(ForwardError::Device(
+                "q27wv: chunk B staged nothing".to_owned(),
+            ));
+        };
+        let b: &PairB<'_> = b;
+        run_pair_bodies(
+            hip,
+            ctx,
+            launcher,
+            stream,
+            (body, indices, &*token_plane, inputs, paged),
+            (&b.plans[wb], &b.indices, &b.tokens, &b.inputs, paged_b),
+            head,
+            lb,
+            drafter.map(|(_, t, _)| t),
+        )?
+    } else {
+        // A prefill chunk is never captured: `lm_head` at the chunk's row count would write 970 MiB of
+        // logits the sampler reads one row of, so the head runs at one row and the shape is eager.
+        let (launches, _) = run_step(
+            hip,
+            ctx,
+            launcher,
+            stream,
+            body,
+            head,
+            &[],
+            indices,
+            token_plane,
+            inputs,
+            shape,
+            true,
+            paged,
+            // The row the head samples, and only that one: the padded tail is not a row anybody reads,
+            // and digesting 2048 of them is 20 MiB a layer to say so.
+            probe_rows.as_deref().zip(probe.as_mut()),
+            ProbeDepth::Layers,
+            // THE PREFILL IS TAPPED NOW (ws-s8). See `tap_for`: the drafter's context store runs over
+            // the prompt, so the prompt's five tapped edges have to reach `aux.cat`.
+            tap_for(body, drafter.map(|(_, t, _)| t)),
+            None,
+            trace,
+            scatter.as_ref(),
+        )?;
+        launches
+    };
     let mut out_tokens = Vec::new();
     let mut seam_out = None;
     let mut peer_seam = None;
@@ -20042,7 +21093,7 @@ fn prefill_step(
             Some(s) => crate::draft_inputs::DraftCtxTile::schedule(
                 done,
                 live_rows,
-                0,
+                aux0,
                 &s.kv_blocks,
                 geom_d,
                 s.rope.as_deref(),
@@ -20051,7 +21102,7 @@ fn prefill_step(
             ),
         };
         let natural_off = draft_counts.store_natural_off.load(Ordering::Relaxed);
-        let tiles = sched_at(res.tiling(t.rows, narrow, natural_off)).map_err(|e| {
+        let tiles = sched_at(res.tiling(t.rows + aux0, narrow, natural_off)).map_err(|e| {
             draft_counts.refused.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
                 seq = %seq,
@@ -20342,6 +21393,74 @@ fn prefill_step(
 ///
 /// Empty at TP=1: the reduce is `Route::Identity` there, which is an absence rather than a family,
 /// and it is left out so that "this shape has no entry" means "no collective" on both tiers.
+/// One chunk of a pair as [`run_pair_bodies`] binds it: its plan, index blob, token plane, input
+/// map and whether its block table moved this step.
+type PairSide<'x, 'g> = (
+    &'x Planned<'g>,
+    &'x Indices,
+    &'x Tokens,
+    &'x BlockInputs,
+    bool,
+);
+
+/// Q27-WAVE3: THE PAIR'S RUN, on either rank -- both chunks' uploads (A's blob + ids, B's), both
+/// plans' constant re-seeds, A's body bound with its taps shifted into `aux.cat`'s second half (no
+/// head: A never samples), B's body bound as the default binds a chunk (its head when it samples),
+/// then [`crate::q27dw::Q27Dw::run_pair`] over the two walks. Eager, as every prefill chunk.
+#[allow(clippy::too_many_arguments)]
+fn run_pair_bodies(
+    hip: &HipThread,
+    ctx: &LaunchCtx<'_>,
+    launcher: &mut Launcher,
+    stream: &Stream,
+    a: PairSide<'_, '_>,
+    b: PairSide<'_, '_>,
+    head: &Head<'_>,
+    b_samples: bool,
+    tap: Option<&AuxTap>,
+) -> Result<u32, ForwardError> {
+    let (pa, ia, ta, inpa, paged_a) = a;
+    let (pb, ib, tb, inpb, paged_b) = b;
+    let dw = match (&pa.dw, &pb.dw) {
+        (Some(d), Some(_)) => d.clone(),
+        _ => {
+            return Err(ForwardError::Device(format!(
+                "q27wv: a pair of rungs {} + {} without the DMA leg on both",
+                pa.rows, pb.rows
+            )))
+        }
+    };
+    hip.run_batch(&[
+        index_upload(stream, ia, paged_a)?,
+        ids_upload(stream, ta, pa.rows as usize * 4)?,
+        index_upload(stream, ib, paged_b)?,
+        ids_upload(stream, tb, pb.rows as usize * 4)?,
+    ])
+    .map_err(device_err("uploading the pair's index tables and ids"))?;
+    for p in [pa, pb] {
+        p.exec
+            .zero_constants(hip, &p.plan, stream)
+            .map_err(device_err("re-seeding the pair's constant zeros"))?;
+    }
+    if let Some(t) = tap {
+        t.shift.set(u64::from(t.rows) * t.plan.row_elems() * 2);
+    }
+    let sa = step_ops(pa, head, inpa, head.sample_to(ta), false, tap_for(pa, tap));
+    if let Some(t) = tap {
+        t.shift.set(0);
+    }
+    let sa = sa?;
+    let sb = step_ops(
+        pb,
+        head,
+        inpb,
+        head.sample_to(tb),
+        b_samples,
+        tap_for(pb, tap),
+    )?;
+    dw.run_pair(ctx, launcher, stream, &sa, &sb)
+}
+
 fn ar_families_of(p: &Planned<'_>) -> Vec<(StepRows, String, u32)> {
     let shape = StepRows {
         phase: p.phase,
@@ -23099,7 +24218,10 @@ fn follow_step(
     defer_proposals: bool,
     // D4: the scatter the leader's `Command::Scatter` announced for this prefill chunk.
     scatter: Option<&ChunkScatter<'_>>,
+    // Q27-WAVE3: the whole step, or one half of a wavefront pair's call sequence (the leader's).
+    mode: &mut PairMode<'_, '_>,
 ) -> Result<(), ForwardError> {
+    let post_only = matches!(mode, PairMode::PostOnly);
     // THE FOLLOWER'S OWN CLOCK. A pair's step time is the SLOWER rank's, so a host-time table
     // for rank 0 alone answers half the question: this rank's frames, read-backs and waits are on
     // the same wire and in the same step (ws-h31). C5: a prefill chunk's samples go to the
@@ -23107,12 +24229,14 @@ fn follow_step(
     let _kind = (phase == Phase::Prefill).then(|| trace.scope(StepKind::Prefill));
     let t_step = trace.start();
     let t_index = trace.start();
-    apply_payload(indices, tokens, blob)?;
+    if !post_only {
+        apply_payload(indices, tokens, blob)?;
+    }
     trace.stop(HostPhase::Index, t_index);
     // The block table's own frame, on the steps the leader says it moved. Taken HERE, before
     // anything is launched and in the same order the leader sends it, because the exchange is one
     // socket and a rank that reads its frames in another order reads the next step's.
-    if paged {
+    if paged && !post_only {
         let t = trace.start();
         let got = link.follow_paged()?;
         trace.stop(HostPhase::Paged, t);
@@ -23152,7 +24276,7 @@ fn follow_step(
         samples,
         ragged,
     };
-    if phase == Phase::Prefill && samples {
+    if phase == Phase::Prefill && samples && !post_only {
         // The same row the leader's head is asked for, from the same fact.
         let t = trace.start();
         let sel = (live as i32 - 1).to_le_bytes();
@@ -23191,6 +24315,92 @@ fn follow_step(
         // C7's re-seed of the constant zeros is `run_step`'s now, before every run (T7).
         trace.stop(HostPhase::ChunkPlan, t_plan);
     }
+    // Q27-WAVE3: chunk A of a pair: chunk B's step is the leader's NEXT frame -- read and staged
+    // here (before this rank's head is borrowed), run with A's as the pair below.
+    let mut pair_b: Option<(usize, bool, bool)> = None;
+    if let PairMode::A { b, cmd, .. } = mode {
+        let mut blob_b = vec![0u8; payload_width(&b.indices, &b.tokens)];
+        let next = link.follow(&mut blob_b)?;
+        let carried = link.last_payload_bytes();
+        let Command::Step {
+            phase: Phase::Prefill,
+            rows: rb,
+            live: lvb,
+            samples: sb,
+            paged: pgb,
+            seam: smb,
+            seam_penalties: spb,
+            slot: slb,
+            defer_proposals: dpb,
+            ..
+        } = next
+        else {
+            return Err(ForwardError::Peer(format!(
+                "q27wv: the leader led chunk A of a pair and then {next:?}"
+            )));
+        };
+        let mut pm = PairMode::PrepOnly {
+            ahead: 0,
+            out: None,
+        };
+        {
+            let PairB {
+                plans: bp,
+                indices: bi,
+                tokens: bt,
+                inputs: binp,
+                ..
+            } = &mut **b;
+            follow_step(
+                hip,
+                ctx,
+                launcher,
+                stream,
+                bp,
+                prefill_head,
+                decode_heads,
+                &[],
+                bi,
+                bt,
+                binp,
+                link,
+                gathers,
+                trace,
+                per_row,
+                retargets,
+                saber,
+                live_row_attn,
+                Phase::Prefill,
+                rb,
+                1,
+                lvb,
+                sb,
+                pgb,
+                smb,
+                spb,
+                slb,
+                false,
+                &blob_b[..carried],
+                tap,
+                drafter,
+                draft_counts,
+                dpb,
+                None,
+                &mut pm,
+            )?;
+        }
+        let PairMode::PrepOnly {
+            out: Some((wb, paged_b)),
+            ..
+        } = pm
+        else {
+            return Err(ForwardError::Device(
+                "q27wv: chunk B staged nothing".to_owned(),
+            ));
+        };
+        *cmd = Some(next);
+        pair_b = Some((wb, paged_b, sb));
+    }
     let head: &Head<'_> = match phase {
         Phase::Prefill => prefill_head,
         Phase::Decode => {
@@ -23207,7 +24417,7 @@ fn follow_step(
     // THE SEAM'S INPUTS, taken in the leader's own order and uploaded before anything launches.
     // Rank 1 holds no requests, so the temperatures and the penalty ids are facts it can only be
     // told; the ids arrive GLOBAL and `Seam::write` maps them to this rank's own columns.
-    if seam_here {
+    if seam_here && !post_only {
         let t = trace.start();
         let got = link.follow_seam(head.rows, seam_penalties)?;
         trace.stop(HostPhase::SeamLead, t);
@@ -23225,6 +24435,10 @@ fn follow_step(
             ));
         }
     }
+    if let PairMode::PrepOnly { out, .. } = mode {
+        *out = Some((which, paged));
+        return Ok(());
+    }
     let use_captured: &[(StepRows, CapturedBucket)] = if phase == Phase::Decode {
         captured
     } else {
@@ -23240,27 +24454,43 @@ fn follow_step(
     if let Some(t) = tree_dev {
         t.pre_step(hip, ctx, launcher, stream, indices.host.as_slice())?;
     }
-    let (_, _) = run_step(
-        hip,
-        ctx,
-        launcher,
-        stream,
-        &plans[which],
-        head,
-        use_captured,
-        indices,
-        tokens,
-        inputs,
-        shape,
-        true,
-        paged,
-        None,
-        ProbeDepth::Layers,
-        tap_for(&plans[which], tap),
-        None,
-        trace,
-        scatter,
-    )?;
+    if post_only {
+    } else if let (PairMode::A { b, .. }, Some((wb, paged_b, sb))) = (&*mode, pair_b) {
+        let b: &PairB<'_> = b;
+        run_pair_bodies(
+            hip,
+            ctx,
+            launcher,
+            stream,
+            (&plans[which], indices, tokens, inputs, paged),
+            (&b.plans[wb], &b.indices, &b.tokens, &b.inputs, paged_b),
+            head,
+            sb,
+            tap,
+        )?;
+    } else {
+        let (_, _) = run_step(
+            hip,
+            ctx,
+            launcher,
+            stream,
+            &plans[which],
+            head,
+            use_captured,
+            indices,
+            tokens,
+            inputs,
+            shape,
+            true,
+            paged,
+            None,
+            ProbeDepth::Layers,
+            tap_for(&plans[which], tap),
+            None,
+            trace,
+            scatter,
+        )?;
+    }
     if samples {
         // Rows SAMPLED, which is not rows LIVE: a prefill chunk of 25 tokens runs 25 live rows and
         // the head is asked for exactly one of them — the last. Reading `live` picks out of a

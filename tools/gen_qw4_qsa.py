@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""QW4-WP2a: derive crates/saber-kernels/hip/flashnext_qsa_g8.hip (code object `flashnext_qsa_g8`) -- the QSA
+union (`fn_qsa_union`, flashnext_qsa.hip) for attention CTAs of up to 64 query rows.
+
+Why: a QSA gather PREFILL workgroup holds kBQ = 384 / GQA query rows (sattn_prefill.h). Flash-Next (GQA 12)
+= 32 rows, so `fn_qsa_union` keeps one u32 row mask a key and a 32-row kbits plane ([cta][k / 8][32]).
+Qwen4-35B-A3B (GQA 8) = 48 rows: the masks need 64 bits and the plane 64 rows -- the shared prefill template
+reads `S::kBitRows` (32 at kBQ <= 32, 64 above; QW4-WP2a). The decode CTA (one sequence's verify rows, <= 8)
+keeps the parent and FN128's union.
+
+The derivation is ONE parameter, the CTA row capacity R (32 or 64), applied to the shipped body by exact
+substitutions (each asserted to occur the stated number of times): the mask type (u32 -> u64 for `who`,
+`kmask`, the scatter / read-and-clear words and the per-key mask), the position cache `spos[R]`, and the
+kbits plane (R rows a block, `kstride * R / 8` bytes a CTA). Everything else -- the scatter, the scan, the
+tail rule, the pad keys -- is the parent's text. `--check` proves that the transform at R = 32 reproduces
+the shipped body byte for byte (so R = 64 is the parent's generator at another capacity), and that the
+committed file is this script's output.
+
+Host side (the engine's QSA plan): at R 64 `who` is u64 [ncta, wstride] (zero on entry, left zero), `kmask`
+u64 [ncta, kstride], kbits [ncta, kstride / 8, 64]; the CTA count follows the 48-row prefill CTA.
+
+Usage: tools/gen_qw4_qsa.py [--check]
+"""
+import argparse
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HIP = os.path.join(ROOT, "crates/saber-kernels/hip")
+SRC = os.path.join(HIP, "flashnext_qsa.hip")
+OUT = os.path.join(HIP, "flashnext_qsa_g8.hip")
+KERNEL = re.compile(r'extern "C" __global__ __launch_bounds__\(\d+\) void (\w+)\(.*?\n\}\n', re.S)
+
+
+def subs(R):
+    """(parent text, text at capacity R, count) -- at R = 32 every pair is the identity."""
+    w = "unsigned" if R == 32 else "unsigned long long"
+    one = "1u" if R == 32 else "1ull"
+    zero = "0u" if R == 32 else "0ull"
+    sh = {32: 5, 64: 6}[R]
+    return [
+        ("unsigned *__restrict__ who, long wstride,", f"{w} *__restrict__ who, long wstride,", 1),
+        ("    int *__restrict__ kslot, unsigned *__restrict__ kmask,",
+         f"    int *__restrict__ kslot, {w} *__restrict__ kmask,", 1),
+        ("  __shared__ long spos[32];", f"  __shared__ long spos[{R}];", 1),
+        ("  unsigned *w = who + (long)c * wstride;", f"  {w} *w = who + (long)c * wstride;", 1),
+        ("    if (g >= 0) atomicOr(&w[g], 1u << rr);", f"    if (g >= 0) atomicOr(&w[g], {one} << rr);", 1),
+        ("  unsigned *km = kmask + (long)c * kstride;", f"  {w} *km = kmask + (long)c * kstride;", 1),
+        ("    const unsigned wv = valid ? atomicExch(&w[g], 0u) : 0u;",
+         f"    const {w} wv = valid ? atomicExch(&w[g], {zero}) : {zero};", 1),
+        ("    const int keep = (valid && (wv != 0u || g >= g_span)) ? 1 : 0;",
+         f"    const int keep = (valid && (wv != {zero} || g >= g_span)) ? 1 : 0;", 1),
+        ("        unsigned msk = wv;", f"        {w} msk = wv;", 1),
+        ("            if (t >= ts && t <= pq) msk |= 1u << q;", f"            if (t >= ts && t <= pq) msk |= {one} << q;", 1),
+        ("    km[k] = 0u;", f"    km[k] = {zero};", 1),
+        ("  unsigned char *kb = kbits + (long)c * kstride * 4;",
+         f"  unsigned char *kb = kbits + (long)c * kstride * {R // 8};", 1),
+        ("  for (int i = tid; i < (nkp / 8) * 32; i += 256) {", f"  for (int i = tid; i < (nkp / 8) * {R}; i += 256) {{", 1),
+        ("    const int b = i >> 5, q = i & 31;", f"    const int b = i >> {sh}, q = i & {R - 1};", 1),
+        ("    for (int e = 0; e < 8; ++e) v |= ((km[8 * b + e] >> q) & 1u) << e;",
+         "    for (int e = 0; e < 8; ++e) v |= ((km[8 * b + e] >> q) & 1u) << e;" if R == 32 else
+         "    for (int e = 0; e < 8; ++e) v |= (unsigned)((km[8 * b + e] >> q) & 1ull) << e;", 1),
+    ]
+
+
+def union_body(src):
+    for m in KERNEL.finditer(src):
+        if m.group(1) == "fn_qsa_union":
+            return m.group(0)
+    raise SystemExit("fn_qsa_union not found in flashnext_qsa.hip")
+
+
+def derive(R):
+    src = open(SRC).read()
+    body = union_body(src)
+    for old, new, n in subs(R):
+        c = body.count(old)
+        assert c == n, (old, c, n)
+        body = body.replace(old, new)
+    return src, body
+
+
+def emit():
+    src, body = derive(64)
+    body = body.replace("void fn_qsa_union(", "void fn_qsa_union_r64(", 1)
+    # the prelude: everything before the first kernel's section, plus the helpers (non-kernel code) the
+    # union calls (`qsa_scan1` and its neighbours), i.e. the parent with its three kernels cut out
+    rest = KERNEL.sub("", src)
+    head = (
+        "// GENERATED by tools/gen_qw4_qsa.py from flashnext_qsa.hip -- do not edit; re-run the script (`--check`).\n"
+        "//\n"
+        "// QW4-WP2a: `fn_qsa_union_r64` = the parent's `fn_qsa_union` at a CTA row capacity of 64 (GQA 8's 48-row\n"
+        "// prefill CTA): u64 row masks (`who`, `kmask`), kbits [ncta, kstride / 8, 64]. The parent's text otherwise;\n"
+        "// the transform at 32 rows is the identity (`--check`). The parent's other kernels are cut out (geometry-\n"
+        "// free: a Qwen4 boot launches them from `flashnext_qsa`). Built with -ffp-contract=off (the parent's row).\n"
+    )
+    return head + rest.rstrip() + "\n\n" + body
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true")
+    a = ap.parse_args()
+    text = emit()
+    if not a.check:
+        open(OUT, "w").write(text)
+        print(f"wrote {os.path.relpath(OUT, ROOT)}")
+        return 0
+    rc = 0
+    src, b32 = derive(32)
+    if b32 != union_body(src):
+        print("FAIL the transform at R = 32 is not the identity")
+        rc = 1
+    else:
+        print("ok the transform at R = 32 reproduces the shipped fn_qsa_union byte for byte")
+    have = open(OUT).read() if os.path.exists(OUT) else ""
+    if have != text:
+        print(f"FAIL {os.path.relpath(OUT, ROOT)} differs from the generator's output")
+        rc = 1
+    else:
+        print(f"ok {os.path.relpath(OUT, ROOT)} == generator output")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

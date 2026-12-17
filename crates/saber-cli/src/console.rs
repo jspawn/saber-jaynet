@@ -165,6 +165,18 @@ mod tests {
             assert_eq!(f.choices, ["on", "off"], "{k}");
             assert_eq!(f.default.as_deref(), Some("on"), "{k}");
         }
+        // `--fn-prefix-tree-ram-gib` is a closed enum with `auto` default (never an unchecked float)
+        let ptree_ram = s
+            .flags
+            .iter()
+            .find(|f| f.section == "engine" && f.name == "--fn-prefix-tree-ram-gib")
+            .expect("--fn-prefix-tree-ram-gib must be in engine schema");
+        assert_eq!(ptree_ram.kind, "enum");
+        assert_eq!(ptree_ram.default.as_deref(), Some("auto"));
+        assert_eq!(
+            ptree_ram.choices,
+            crate::flashnext::run::PrefixTreeRam::POSSIBLE
+        );
         // both serving boots are in it, with the big ones
         for (sec, name) in [
             ("engine", "--fn-max-ctx"),

@@ -183,6 +183,13 @@ legacy_dirs = ["qwen38-dflash2-drafter-fp8-tp1", "qwen38-dflash2-drafter-quarkhe
 # Served by their own launchers, not by `saber serve --model` (the registry's entries are the dense
 # 27B's packs; these engines take other flags). Listed here so every published pack has one place:
 #
+#   Qwen4-35B-A3B (MoE), FITQ v1.0.3 (preferred) + D-Flash 2 t6 drafter
+#     repo     Launch80/Qwen4-35B-A3B-FITQ (self-contained model.fitq, 32.7 GB; 20.22 GiB GPU weights)
+#              + Launch80/Qwen4-35B-A3B-DFlash2-FITQ-t6 (anchored D-Flash 2 t6 drafter, 469 MB)
+#     fetch    tools/fetch_packs.sh qwen4              serve  tools/serve_qwen4.sh   (TP=2, 1M context)
+#     access   public: the fetch needs no login
+#     license  Apache-2.0, derived from Qwen/Qwen4-35B-A3B and incoai/Qwen4-35B-A3B-DFlash2
+#
 #   Qwen3.8 Flash-Next (MoE), MACaQ int4 experts -- the default Flash-Next
 #     repo     Launch80/Qwen3.8-Flash-Next-MACaQ-SABER (pack, 71.1 GB) + 83 shards of
 #              amd/Qwen3.8-Flash-Next-Quark-MXFP4 at b2091c3809eb51902f46a163973362d8176f9e58 (139.5 GB)

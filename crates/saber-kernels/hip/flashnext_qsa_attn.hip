@@ -2,6 +2,7 @@
 // Bodies: the parametrised templates of sattn_*.h (written from the CR2-2a specification). This file only
 // names the instantiations the host plans launch; symbol names, argument names and launch bounds are fixed
 // ABI (prebuilt/gfx1201/flashnext_qsa_attn.manifest.toml, crates/saber-kernels/rules/).
+#define SATTN_OPT_QV_LDS 1
 #include "sattn_decode.h"
 #include "sattn_prefill.h"
 

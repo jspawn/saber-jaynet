@@ -169,6 +169,8 @@ pub struct HandRt {
     pub pre: Option<XptrKey>,
     /// S6: the shared pick line.
     pub line: Option<ShmLine>,
+    /// Shared command line (`fn.cmd`): moves per-step `Cmd::Decode` / `Cmd::Commit` off loopback TCP.
+    pub cmd_line: Option<ShmLine>,
     pub s1_rounds: u64,
     pub s1_wide: u64,
     pub s1_checked: u64,
@@ -194,6 +196,7 @@ impl HandRt {
             s1: None,
             pre: None,
             line: None,
+            cmd_line: None,
             s1_rounds: 0,
             s1_wide: 0,
             s1_checked: 0,

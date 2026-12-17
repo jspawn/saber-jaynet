@@ -168,8 +168,19 @@ pub struct StepCaptureArgs {
 
 /// The prompt's token ids, from a bare JSON array or a corpus row.
 pub(crate) fn read_prompt_ids(path: &std::path::Path, index: usize) -> anyhow::Result<Vec<i32>> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    // ST27: an absent prompt file names itself and how to make one (`.cache` is a worktree's
+    // scratch and is not tracked: the 27B-DMA holds died here before any timing).
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        anyhow::anyhow!(
+            "--prompt-ids {}: {e} (absolute: {}); write it with `tools/capture/make_prompt.py 64` \
+             (-> .cache/prompt64.json from the template corpus) or pass --prompt-ids <a JSON id \
+             array or a .jsonl corpus with `token_ids` rows>",
+            path.display(),
+            std::env::current_dir()
+                .map(|d| d.join(path).display().to_string())
+                .unwrap_or_else(|_| path.display().to_string())
+        )
+    })?;
     let ids: Vec<i64> = if text.trim_start().starts_with('[') {
         serde_json::from_str(&text)?
     } else {
@@ -302,7 +313,7 @@ pub(crate) fn op_traffic(op: &Op, bucket: Bucket, weight_bytes: u64) -> Option<T
     let bytes = |b: u64| Some(Traffic { bytes: b, flops: 0 });
     match op.geometry {
         // A linear: the weight is the traffic and `2 * m * n * k` is the arithmetic. Only the head
-        // reaches here -- a layer linear is in the GEMM table.
+        // reaches here -- a layer linear (`is_layer_gemm`: MXFP4 and the iu8 kinds) is in the GEMM table.
         Geometry::Gemm { n, k, .. } => Some(Traffic {
             bytes: weight_bytes + m * u64::from(k) + m * u64::from(n) * 2,
             flops: 2 * m * u64::from(n) * u64::from(k),
@@ -525,11 +536,64 @@ pub(crate) fn print_others(
 ///
 /// By SITE first and kernel second: `lm_head` is a `gemm_w4a8` like every linear in a layer, and
 /// counting it with them would hide the one GEMM whose N is the vocabulary.
+/// The kernel kinds that are a LAYER LINEAR when they sit at a layer site: the MXFP4 W4A8 GEMM and
+/// the MACaQ iu8 kinds (`GemmI4A8` on the `.wi4` / `.wi4s` records = layouts 17 / 19,
+/// `GemmI8A8` on `.wi8` / `.wi8s` = 18 / 19; the `macaq_iu8f_*` row-3 / pair bodies are one of these
+/// ops' routes), plus the W8A8 GEMM. TOOLS1 (2026-12-02): until now only `gemm_w4a8` was a GEMM, so
+/// the served iu8 pack's `gemms` table read 0 shapes and its linears sat in `producers` (ST27).
+pub(crate) fn is_layer_gemm(kernel: KernelOp) -> bool {
+    matches!(
+        kernel,
+        KernelOp::GemmW4A8 | KernelOp::GemmI4A8 | KernelOp::GemmI8A8 | KernelOp::GemmW8A8
+    )
+}
+
+/// `(n, k)` of the linear(s) a GEMM step computes: its own geometry plus every GEMM op FOLDED into
+/// it (a decode pair's second half is a `Route::Fused` step whose `into` names this one; its
+/// columns ride in the same launch). `None` for a step that is not a layer GEMM.
+pub(crate) fn gemm_nk(plan: &BlockPlan<'_>, step: &Step<'_>) -> Option<(u32, u32)> {
+    if !(matches!(step.op.site, Site::Layer(_)) && is_layer_gemm(step.op.kernel)) {
+        return None;
+    }
+    let Geometry::Gemm { n, k, .. } = step.op.geometry else {
+        return None;
+    };
+    let folded: u32 = plan
+        .steps
+        .iter()
+        .filter(|s| is_layer_gemm(s.op.kernel))
+        .filter(|s| matches!(&s.route, Route::Fused { into, .. } if into == step.name()))
+        .filter_map(|s| match s.op.geometry {
+            Geometry::Gemm { n: n2, k: k2, .. } if k2 == k => Some(n2),
+            _ => None,
+        })
+        .sum();
+    Some((n + folded, k))
+}
+
+/// Weight bytes a step binds (every `Source::Weight` record it names, once each, at the pack's
+/// record length) -- for an iu8 op the int4 / int8 rows AND their per-row scales.
+pub(crate) fn weight_bytes(step: &Step<'_>, record_len: &BTreeMap<String, u64>) -> u64 {
+    let mut keys: Vec<&str> = step
+        .bindings
+        .iter()
+        .filter_map(|(_, src)| match src {
+            saber_exec::Source::Weight { key, .. } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys.iter()
+        .filter_map(|k| record_len.get(*k).copied())
+        .sum()
+}
+
 pub(crate) fn family(step: &Step<'_>) -> &'static str {
     match step.op.site {
         Site::Embedding | Site::Head => "embed+head",
+        Site::Layer(_) if is_layer_gemm(step.op.kernel) => "GEMMs",
         Site::Layer(_) => match step.op.kernel.id() {
-            "gemm_w4a8" => "GEMMs",
             id if id.starts_with("gdn_") => "GDN",
             id if id.starts_with("attn_") => "attention",
             // Its own family, not a producer: at TP=2 it is 129 dispatches of a two-rank protocol
@@ -2157,18 +2221,20 @@ fn ablate_families(
 
 /// One GEMM shape, measured in the chain: what it binds, what it achieves, and how far that is from
 /// the floor.
-struct ShapeRow {
-    /// `n x k`.
-    n: u32,
-    k: u32,
+pub(crate) struct ShapeRow {
+    /// `n x k` (a decode pair's n is both halves' columns).
+    pub n: u32,
+    pub k: u32,
     /// The variant the rules chose.
-    kernel: String,
+    pub kernel: String,
     /// How many of them are in a step.
-    count: usize,
+    pub count: usize,
     /// Weight bytes ONE of them reads.
-    bytes: u64,
+    pub bytes: u64,
+    /// Flops ONE of them does: `2 * m * n * k` at the bucket's rows.
+    pub flops: u64,
     /// Median in-chain microseconds for one, with the per-link instrument cost removed.
-    us: f64,
+    pub us: f64,
 }
 
 impl ShapeRow {
@@ -2197,6 +2263,56 @@ impl ShapeRow {
 ///
 /// One function for `step-capture --per-op` and `step-tp2 --per-op` (ws-h34), so a TP=1 and a TP=2
 /// table of the same bucket are the same arithmetic over the same grouping.
+/// The layer linears of `plan` among `indices`, grouped by `(n, k, variant)` with bytes and flops a
+/// launch and the median of `per_us`. The shape is the OP's geometry (+ its folded pair half), never
+/// the route's: a fused route (`macaq_iu8f_*`, row 3 / the pair) carries a key shape, not `n x k`.
+pub(crate) fn gemm_shape_rows(
+    plan: &BlockPlan<'_>,
+    indices: &[usize],
+    per_us: &[f64],
+    record_len: &BTreeMap<String, u64>,
+) -> Vec<ShapeRow> {
+    /// `(count, bytes one op binds, flops one op does, per-instance in-chain µs)`.
+    type Group = (usize, u64, u64, Vec<f64>);
+    let m = u64::from(plan.bucket.m());
+    let mut groups: BTreeMap<(u32, u32, String), Group> = BTreeMap::new();
+    for (j, i) in indices.iter().enumerate() {
+        let step = &plan.steps[*i];
+        if family(step) != "GEMMs" {
+            continue;
+        }
+        let Route::Kernel { descs, .. } = &step.route else {
+            continue;
+        };
+        let Some((n, k)) = gemm_nk(plan, step) else {
+            continue;
+        };
+        let bytes = weight_bytes(step, record_len);
+        let flops = 2 * m * u64::from(n) * u64::from(k);
+        let e =
+            groups
+                .entry((n, k, descs[0].kernel.clone()))
+                .or_insert((0, bytes, flops, Vec::new()));
+        e.0 += 1;
+        e.3.push(per_us.get(j).copied().unwrap_or(0.0));
+    }
+    groups
+        .into_iter()
+        .map(|((n, k, kernel), (count, bytes, flops, mut us))| {
+            us.sort_by(f64::total_cmp);
+            ShapeRow {
+                n,
+                k,
+                kernel,
+                count,
+                bytes,
+                flops,
+                us: us[us.len() / 2],
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn print_gemm_shapes(
     plan: &BlockPlan<'_>,
     indices: &[usize],
@@ -2206,51 +2322,9 @@ pub(crate) fn print_gemm_shapes(
     peak_tflops: f64,
     label: &str,
 ) -> f64 {
-    // Group the GEMM family by (n, k, variant).
-    /// `(count, bytes one op binds, per-instance in-chain µs)`, keyed by shape and variant.
-    type Group = (usize, u64, Vec<f64>);
-    let mut groups: BTreeMap<(u32, u32, String), Group> = BTreeMap::new();
-    for (j, i) in indices.iter().enumerate() {
-        let step = &plan.steps[*i];
-        if family(step) != "GEMMs" {
-            continue;
-        }
-        let Route::Kernel { descs, shape } = &step.route else {
-            continue;
-        };
-        let bytes: u64 = step
-            .bindings
-            .iter()
-            .filter_map(|(_, src)| match src {
-                saber_exec::Source::Weight { key, .. } => record_len.get(key).copied(),
-                _ => None,
-            })
-            .sum();
-        let e = groups
-            .entry((shape.n, shape.k, descs[0].kernel.clone()))
-            .or_insert((0, bytes, Vec::new()));
-        e.0 += 1;
-        e.2.push(per_us[j]);
-    }
-    let mut rows: Vec<ShapeRow> = groups
-        .into_iter()
-        .map(|((n, k, kernel), (count, bytes, mut us))| {
-            us.sort_by(f64::total_cmp);
-            ShapeRow {
-                n,
-                k,
-                kernel,
-                count,
-                bytes,
-                us: us[us.len() / 2],
-            }
-        })
-        .collect();
+    let mut rows = gemm_shape_rows(plan, indices, per_us, record_len);
     rows.sort_by(|a, b| b.above_ms(dram_gbs).total_cmp(&a.above_ms(dram_gbs)));
 
-    // The bucket's M: what every layer linear runs at, and the row count the FLOPs are counted
-    // over. `Bucket` knows it for both phases.
-    let rows_m = plan.bucket.m();
     let step_total: f64 = rows.iter().map(ShapeRow::total_ms).sum();
     let floor_total: f64 = rows.iter().map(|r| r.floor_ms(dram_gbs)).sum();
     println!();
@@ -2277,7 +2351,7 @@ pub(crate) fn print_gemm_shapes(
         // stream of `bytes`: at a decode M the stream dominates by orders of magnitude, and at a
         // prefill M the arithmetic does. Saying which is what keeps "above the floor" honest --
         // the DRAM floor is not the floor for a compute-bound shape.
-        let flops = 2.0 * f64::from(rows_m) * f64::from(r.n) * f64::from(r.k);
+        let flops = r.flops as f64;
         let tflops = flops / (r.us * 1e-6) / 1e12;
         let mem_us = r.bytes as f64 / (dram_gbs * 1e9) * 1e6;
         let cmp_us = flops / (peak_tflops * 1e12) * 1e6;
@@ -2530,6 +2604,104 @@ mod tests {
     use super::*;
     use saber_kernels::rules::LaunchRules;
     use saber_kernels::saber::SaberRules;
+
+    /// TOOLS1: on a MACaQ iu8 graph (the served 27B's kinds: per-row int4 + a Bc3-shaped W8 set,
+    /// decode fusion on = the `macaq_iu8f_*` row-3 and pair bodies), EVERY layer linear is in the
+    /// `gemms` table and none is a producer, and the table's flops add up to every iu8 op's
+    /// `2 m n k` -- a pair's second half counted inside its host launch, never dropped.
+    #[test]
+    fn tools1_the_gemm_table_sees_every_iu8_linear_with_its_flops() {
+        use saber_exec::layer::{Collectives, PlanOptions, RuntimeParams};
+        let had = Graph::qwen38_27b(ModelConfig::qwen38_27b(), 2)
+            .unwrap()
+            .with_macaq_had()
+            .unwrap();
+        let mut w8 = std::collections::BTreeSet::new();
+        for l in [0u32, 1, 2] {
+            w8.insert(saber_model::graph::macaq_w8_op(l, "out").unwrap());
+        }
+        w8.insert(saber_model::graph::macaq_w8_op(3, "o").unwrap());
+        w8.insert(saber_model::graph::macaq_w8_op(3, "down").unwrap());
+        let g = had.with_macaq_iu8(&w8).expect("iu8 graph");
+        let layers: Vec<u32> = (0..g.config.num_hidden_layers).collect();
+        for (bucket, fuse) in [
+            (
+                Bucket::Decode {
+                    batch: 1,
+                    verify_width: 8,
+                },
+                true,
+            ),
+            (
+                Bucket::Prefill {
+                    tokens: 2048,
+                    seqs: 1,
+                },
+                false,
+            ),
+        ] {
+            let o = PlanOptions::BODY
+                .rank(0)
+                .with_collectives(Collectives::Real)
+                .with_batch_invariant_attn();
+            let o = if fuse {
+                o.with_decode_fusion()
+            } else {
+                o.without_fusion()
+            };
+            let plan = BlockPlan::with_options(
+                &g,
+                bucket,
+                &layers,
+                RuntimeParams {
+                    max_ctx: 4096,
+                    gdn_slots: 1 + 8 * 8,
+                },
+                &LaunchRules::prod_mxfp4().unwrap(),
+                &SaberRules::prod_saber().unwrap(),
+                o,
+            )
+            .expect("plan");
+            let idx: Vec<usize> = (0..plan.steps.len()).collect();
+            let us = vec![1.0; idx.len()];
+            let rows = gemm_shape_rows(&plan, &idx, &us, &BTreeMap::new());
+            assert!(!rows.is_empty(), "{bucket:?}: the gemm table is empty");
+            let m = u64::from(bucket.m());
+            let want: u64 = plan
+                .steps
+                .iter()
+                .filter(|s| matches!(s.op.site, Site::Layer(_)))
+                .filter(|s| matches!(s.op.kernel, KernelOp::GemmI4A8 | KernelOp::GemmI8A8))
+                .map(|s| match s.op.geometry {
+                    Geometry::Gemm { n, k, .. } => 2 * m * u64::from(n) * u64::from(k),
+                    _ => panic!("{}: not a GEMM geometry", s.name()),
+                })
+                .sum();
+            assert!(want > 0, "{bucket:?}: no iu8 op in the plan");
+            let got: u64 = rows.iter().map(|r| r.flops * r.count as u64).sum();
+            assert_eq!(got, want, "{bucket:?}: table flops vs every iu8 op's 2mnk");
+            for s in &plan.steps {
+                if matches!(s.op.site, Site::Layer(_)) && is_layer_gemm(s.op.kernel) {
+                    assert_eq!(family(s), "GEMMs", "{}", s.name());
+                }
+            }
+            if fuse {
+                // the decode fusions put iu8f bodies in the table, and a pair's n is both halves
+                assert!(
+                    rows.iter().any(|r| r.kernel.starts_with("macaq_iu8f_")),
+                    "{:?}",
+                    rows.iter().map(|r| &r.kernel).collect::<Vec<_>>()
+                );
+                let pairs = plan
+                    .steps
+                    .iter()
+                    .filter(|s| is_layer_gemm(s.op.kernel))
+                    .filter(|s| matches!(s.route, Route::Fused { .. }))
+                    .count();
+                assert!(pairs > 0, "no folded pair half at b1s8");
+            }
+        }
+    }
 
     fn graph() -> Graph {
         Graph::qwen38_27b(ModelConfig::qwen38_27b(), 1).expect("graph")

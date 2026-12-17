@@ -1111,6 +1111,69 @@
       "default_variant": false
     },
     {
+      "id": "qwen4-fitq",
+      "name": "Qwen4-35B-A3B-FITQ",
+      "title": "Qwen4-35B-A3B FitQ 5.00 bpw + D-Flash 2 8.00 bpw (native .fitq, zero repack)",
+      "kind": "Qwen4-FitQ",
+      "preset": "flashnext",
+      "description": "Native zero-repack FitQ (FORMAT.md 1.0) Qwen4-35B-A3B MoE with pure D-Flash 2 speculative decoding and native Vision Tower. Loads directly from Morrowmake .fitq containers with zero disk conversion or safetensors.",
+      "launcher": "tools/serve.sh",
+      "container": "saber-qwen4-serve",
+      "packs": [],
+      "extra_files": [],
+      "fetch": "qwen4-fitq",
+      "download_gb": 47,
+      "note": "about 47 GB of native .fitq files (target + D-Flash 2 drafter, zero repack)",
+      "fit": {
+        "min_gpus": 2,
+        "arch_prefixes": [
+          "gfx12"
+        ],
+        "min_vram_gib": 30,
+        "tp": [
+          2
+        ],
+        "min_host_ram_gib": 48,
+        "min_disk_gib": 50
+      },
+      "components": [
+        {
+          "id": "target",
+          "label": "Qwen4-35B-A3B FitQ 5.00 bpw target (.fitq)",
+          "dest": "models",
+          "name": "Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake",
+          "aliases": [],
+          "flag": "--pack",
+          "approx_bytes": 45100000000,
+          "source": {
+            "hf_repo": "Morrowmake/Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake",
+            "path": ""
+          },
+          "pack_magic": [],
+          "required": [
+            "config.json"
+          ]
+        },
+        {
+          "id": "drafter",
+          "label": "Qwen4-35B-A3B D-Flash 2 FitQ 8.00 bpw drafter (.fitq)",
+          "dest": "models",
+          "name": "Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake",
+          "aliases": [],
+          "flag": "--fn-draft-pack",
+          "approx_bytes": 2100000000,
+          "source": {
+            "hf_repo": "Morrowmake/Qwen4-35B-A3B-DFlash2-FITQ-8.00bpw-Morrowmake",
+            "path": ""
+          },
+          "pack_magic": [],
+          "required": [
+            "config.json"
+          ]
+        }
+      ]
+    },
+    {
       "id": "mock",
       "name": "Mock engine",
       "title": "Mock engine (no GPU, for trying the console)",

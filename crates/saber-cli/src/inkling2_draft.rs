@@ -915,6 +915,19 @@ impl Drafter {
         self.append_at(c, t, pos0, 0, self.ppos)
     }
 
+    /// INK-WAVE2: [`Self::append`] of tap rows `row0..row0 + t` (a wavefront pair's chunk B: its taps
+    /// landed `row0` = chunk A's rows into each plane).
+    pub fn append_from(
+        &mut self,
+        c: &mut Card<'_, '_>,
+        t: u64,
+        pos0: u64,
+        row0: u64,
+    ) -> anyhow::Result<()> {
+        c.write(self.ppos, &(pos0 as i32).to_le_bytes())?;
+        self.append_at(c, t, pos0, row0, self.ppos)
+    }
+
     /// INK20: append the rows of several slots after ONE multi-sequence pass: `rows` = (slot,
     /// rows t, position, the rows' first tap row); the positions in one write.
     pub fn append_multi(
@@ -1086,12 +1099,15 @@ impl Drafter {
     /// its commit: the table written first, then one launch).
     pub fn append_batch_graph(&mut self, c: &mut Card<'_, '_>, b: u64) -> anyhow::Result<()> {
         if !self.agraphs.contains_key(&b) {
-            c.hip.sync_stream(&c.stream)?;
-            c.hip
-                .begin_capture(&c.stream, saber_hip::StreamCaptureMode::ThreadLocal)?;
-            let r = self.append_batch(c, b);
-            let g = c.hip.end_capture(&c.stream)?;
-            r?;
+            let g = crate::inkling2_exec::l2_cap(c, |c| {
+                c.hip.sync_stream(&c.stream)?;
+                c.hip
+                    .begin_capture(&c.stream, saber_hip::StreamCaptureMode::ThreadLocal)?;
+                let r = self.append_batch(c, b);
+                let g = c.hip.end_capture(&c.stream)?;
+                r?;
+                Ok(g)
+            })?;
             let e = c.hip.instantiate(&g)?;
             self.agraphs.insert(b, (g, e));
         }
@@ -1379,13 +1395,17 @@ impl Drafter {
         self.prep(c, pk, tok, k)?;
         let ki = (self.cur, k);
         if !self.graphs.contains_key(&ki) {
-            c.hip.sync_stream(&c.stream)?;
-            let l0 = c.k.launches;
-            c.hip
-                .begin_capture(&c.stream, saber_hip::StreamCaptureMode::ThreadLocal)?;
-            let r = self.body(c, k, false);
-            let g = c.hip.end_capture(&c.stream)?;
-            r?;
+            let mut l0 = c.k.launches;
+            let g = crate::inkling2_exec::l2_cap(c, |c| {
+                c.hip.sync_stream(&c.stream)?;
+                l0 = c.k.launches;
+                c.hip
+                    .begin_capture(&c.stream, saber_hip::StreamCaptureMode::ThreadLocal)?;
+                let r = self.body(c, k, false);
+                let g = c.hip.end_capture(&c.stream)?;
+                r?;
+                Ok(g)
+            })?;
             let e = c.hip.instantiate(&g)?;
             println!(
                 "INK13 drafter graph k {k}: {} launches, {} nodes",
@@ -1486,13 +1506,17 @@ impl Drafter {
         c.write(self.minb, &x)?;
         let key = (b, k);
         if !self.mgraphs.contains_key(&key) {
-            c.hip.sync_stream(&c.stream)?;
-            let l0 = c.k.launches;
-            c.hip
-                .begin_capture(&c.stream, saber_hip::StreamCaptureMode::ThreadLocal)?;
-            let r = self.body_multi(c, b, k);
-            let g = c.hip.end_capture(&c.stream)?;
-            r?;
+            let mut l0 = c.k.launches;
+            let g = crate::inkling2_exec::l2_cap(c, |c| {
+                c.hip.sync_stream(&c.stream)?;
+                l0 = c.k.launches;
+                c.hip
+                    .begin_capture(&c.stream, saber_hip::StreamCaptureMode::ThreadLocal)?;
+                let r = self.body_multi(c, b, k);
+                let g = c.hip.end_capture(&c.stream)?;
+                r?;
+                Ok(g)
+            })?;
             let e = c.hip.instantiate(&g)?;
             println!(
                 "INK20 drafter graph b {b} k {k}: {} launches, {} nodes",
@@ -1514,8 +1538,9 @@ impl Drafter {
         b: u64,
         k: u64,
     ) -> anyhow::Result<Vec<(Vec<u32>, Vec<f32>)>> {
+        // INK-NSLOT: the DFlash2 walk always writes the top-1 probabilities (`ink_df2_walk`)
         ensure!(
-            self.opt.mconf,
+            self.opt.mconf || self.df2.is_some(),
             "batched draft confidence needs --ink-mtp-bgate"
         );
         let off = MB * BLOCK * D * 4 + MB * 8;

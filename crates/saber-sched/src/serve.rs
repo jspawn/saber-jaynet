@@ -662,13 +662,6 @@ pub fn spawn_step_loop<E: StepExecutor>(scheduler: Arc<Scheduler<E>>) -> StepLoo
                 match scheduler.step() {
                     StepOutcome::Ran(_) => {
                         steps += 1;
-                        // The step holds the engine lock for as long as the executor runs -- ~22 ms
-                        // with a real one. `std::sync::Mutex` is not fair, so a loop that releases
-                        // and immediately re-acquires can starve `/metrics` and `submit` for the
-                        // length of a whole response. Yielding between steps hands the lock over.
-                        // The structural fix (not holding the lock across the device call) is a P3
-                        // decision and is recorded in docs/LEDGER.md.
-                        thread::yield_now();
                     }
                     StepOutcome::Idle => thread::sleep(IDLE_POLL),
                     // Fail loud, and keep serving the requests that do have a shape: a bucket

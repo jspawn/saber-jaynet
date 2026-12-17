@@ -288,7 +288,6 @@ pub const RANGES: &[(&str, f64, f64)] = &[
     ("--fn-kv-ram-gib", 0.0, 1_024.0),
     ("--fn-kv-ssd-gib", 0.0, 16_384.0),
     ("--fn-kv-pcache-gib", 0.0, 16_384.0),
-    ("--fn-prefix-tree-ram-gib", 0.0, 1_024.0),
     ("--fn-ple-drive-keepalive-ms", 0.0, 60_000.0),
     ("--engine-draft-block", 0.0, 64.0),
     ("--draft-block", 0.0, 64.0),

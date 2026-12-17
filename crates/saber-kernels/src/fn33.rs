@@ -106,16 +106,48 @@ pub fn f32_bf16(v: f32) -> u16 {
     (a >> 16) as u16
 }
 
+/// QW4-WP6: groups a row at hidden `k` (Flash-Next's 2,560: [`NG`]; Qwen4's 2,048: 16 =
+/// `qw4::int2_groups`).
+#[must_use]
+pub const fn ng_at(k: usize) -> usize {
+    k / G
+}
+
+/// QW4-WP6: packed bytes a row at hidden `k` ([`ROW_BYTES`] at 2,560).
+#[must_use]
+pub const fn row_bytes_at(k: usize) -> usize {
+    k / 4
+}
+
+/// QW4-WP6: [`pack_bytes`] at hidden `k`.
+#[must_use]
+pub fn pack_bytes_at(n: u64, k: usize) -> u64 {
+    n * (row_bytes_at(k) as u64 + 2 * ng_at(k) as u64 * 2)
+}
+
 /// The host law of one row's pack (the kernel `fn_draft_head_int2_quant`, element for element):
 /// `(codes [ROW_BYTES], S [NG], ZS [NG])`.
 #[must_use]
 pub fn quant_row(w: &[u16]) -> (Vec<u8>, Vec<u16>, Vec<u16>) {
     assert_eq!(w.len(), K);
-    let q4 = K / 4;
-    let mut codes = vec![0u8; ROW_BYTES];
-    let mut s = vec![0u16; NG];
-    let mut zs = vec![0u16; NG];
-    for g in 0..NG {
+    quant_row_at(w)
+}
+
+/// QW4-WP6: [`quant_row`] at the row's own hidden (`w.len()`, a multiple of 512: whole groups in
+/// every quarter) -- the H 2,048 twin `fn_draft_head_int2_quant_h2048`'s host law; at 2,560 it is
+/// [`quant_row`] exactly.
+#[must_use]
+pub fn quant_row_at(w: &[u16]) -> (Vec<u8>, Vec<u16>, Vec<u16>) {
+    let k = w.len();
+    assert!(
+        k > 0 && k % (4 * G) == 0,
+        "an int2 head row of {k} elements"
+    );
+    let (ng, q4) = (ng_at(k), k / 4);
+    let mut codes = vec![0u8; row_bytes_at(k)];
+    let mut s = vec![0u16; ng];
+    let mut zs = vec![0u16; ng];
+    for g in 0..ng {
         let x = &w[g * G..(g + 1) * G];
         let mut lo = f32::INFINITY;
         let mut hi = f32::NEG_INFINITY;

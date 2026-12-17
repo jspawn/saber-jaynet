@@ -351,6 +351,16 @@ pub enum QuantConfig {
         /// `quantized_layers`, in file order.
         layers: Vec<ModeloptLayer>,
     },
+    /// QW4-WP1: an unquantized BF16 checkpoint (Qwen4-35B-A3B: no `quantization_config`). Saber's
+    /// own pack builder makes every quantized record from it (MACaQ experts, trunk8, hc8).
+    Bf16,
+    /// Native EXL3 v2 trellis-quantized checkpoint (`quant_method: "exl3"`).
+    Exl3 {
+        /// ExLlamaV3 converter version string (e.g., `"1.7.1"`).
+        version: String,
+        /// Default codebook name reported in `quantization_config` (e.g., `"mul1"`, `"mcg"`).
+        codebook: String,
+    },
 }
 
 /// One ModelOpt `quantized_layers` algorithm.
@@ -452,7 +462,7 @@ impl QuantConfig {
     pub fn modelopt_layer(&self, module: &str) -> Option<&ModeloptLayer> {
         match self {
             QuantConfig::ModelOpt { layers, .. } => layers.iter().find(|l| l.module == module),
-            QuantConfig::QuarkMxfp4 { .. } => None,
+            QuantConfig::QuarkMxfp4 { .. } | QuantConfig::Bf16 | QuantConfig::Exl3 { .. } => None,
         }
     }
     /// Whether a ModelOpt `ignore` glob covers a module path.
@@ -460,7 +470,7 @@ impl QuantConfig {
     pub fn modelopt_ignored(&self, module: &str) -> bool {
         match self {
             QuantConfig::ModelOpt { ignore, .. } => ignore.iter().any(|g| glob_match(g, module)),
-            QuantConfig::QuarkMxfp4 { .. } => false,
+            QuantConfig::QuarkMxfp4 { .. } | QuantConfig::Bf16 | QuantConfig::Exl3 { .. } => false,
         }
     }
     /// FN144: the FP4-Local checkpoint (ModelOpt with CSF-coded NVFP4 routed experts).
@@ -470,14 +480,73 @@ impl QuantConfig {
             QuantConfig::ModelOpt { layers, .. } => layers
                 .iter()
                 .any(|l| l.encoding == ScaleEncoding::Csf && l.module.ends_with(".mlp.experts")),
-            QuantConfig::QuarkMxfp4 { .. } => false,
+            QuantConfig::QuarkMxfp4 { .. } | QuantConfig::Bf16 | QuantConfig::Exl3 { .. } => false,
         }
     }
 }
 
-/// Qwen3.8 Flash-Next's model facts.
+/// QW4-WP1: which member of the Flash-Next family a `config.json` names. The two share every
+/// class and tensor name (transformers 5.26's `qwen4_moe` modeling subclasses `qwen4_exp`'s); only
+/// the dims and the identity strings differ (docs/QWEN4-35B.md §1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModelFamily {
+    /// Qwen3.8 Flash-Next: `Qwen4ExpForConditionalGeneration`, `model_type qwen4_exp`.
+    Qwen4Exp,
+    /// Qwen4-35B-A3B: `Qwen4MoeForConditionalGeneration`, `model_type qwen4_moe`.
+    Qwen4Moe,
+}
+
+impl ModelFamily {
+    /// The top-level `model_type` (and the pack manifest's `model`).
+    #[must_use]
+    pub fn model_type(self) -> &'static str {
+        match self {
+            ModelFamily::Qwen4Exp => "qwen4_exp",
+            ModelFamily::Qwen4Moe => "qwen4_moe",
+        }
+    }
+    /// The one `architectures` entry.
+    #[must_use]
+    pub fn architecture(self) -> &'static str {
+        match self {
+            ModelFamily::Qwen4Exp => "Qwen4ExpForConditionalGeneration",
+            ModelFamily::Qwen4Moe => "Qwen4MoeForConditionalGeneration",
+        }
+    }
+    /// `text_config.model_type`.
+    #[must_use]
+    pub fn text_model_type(self) -> &'static str {
+        match self {
+            ModelFamily::Qwen4Exp => "qwen4_exp_text",
+            ModelFamily::Qwen4Moe => "qwen4_moe_text",
+        }
+    }
+    /// The accepted `vision_config.model_type` spellings.
+    #[must_use]
+    pub fn vision_model_types(self) -> &'static [&'static str] {
+        match self {
+            // Quark's repo says `qwen4_exp`, NVIDIA's `qwen4_exp_vision`: the same tower.
+            ModelFamily::Qwen4Exp => &["qwen4_exp", "qwen4_exp_vision"],
+            ModelFamily::Qwen4Moe => &["qwen4_moe_vision"],
+        }
+    }
+    /// The family a pack manifest's `model` names (`None` = not this family: a 27B / Inkling pack).
+    #[must_use]
+    pub fn from_model_type(s: &str) -> Option<Self> {
+        match s {
+            "qwen4_exp" => Some(ModelFamily::Qwen4Exp),
+            "qwen4_moe" => Some(ModelFamily::Qwen4Moe),
+            _ => None,
+        }
+    }
+}
+
+/// The Flash-Next family's model facts (Qwen3.8 Flash-Next, `qwen4_exp`; Qwen4-35B-A3B,
+/// `qwen4_moe`, QW4-WP1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Qwen4ExpConfig {
+    /// QW4-WP1: the family member the file names.
+    pub family: ModelFamily,
     /// `hidden_size`, 2560.
     pub hidden_size: u32,
     /// The 48 layer kinds, in order (`layer_types`, checked against `full_attention_interval`).
@@ -547,13 +616,18 @@ impl Qwen4ExpConfig {
         let mut top = Fields::new("", &root)?;
 
         let arch = top.array("architectures")?;
-        if arch.len() != 1 || arch[0].as_str() != Some("Qwen4ExpForConditionalGeneration") {
-            return Err(err(format!(
-                "architectures: expected [\"Qwen4ExpForConditionalGeneration\"], got {}",
-                Value::Array(arch.clone())
-            )));
-        }
-        top.expect("model_type", &Value::from("qwen4_exp"))?;
+        let family = match (arch.len(), arch.first().and_then(Value::as_str)) {
+            (1, Some("Qwen4ExpForConditionalGeneration")) => ModelFamily::Qwen4Exp,
+            (1, Some("Qwen4MoeForConditionalGeneration")) => ModelFamily::Qwen4Moe,
+            _ => {
+                return Err(err(format!(
+                    "architectures: expected [\"Qwen4ExpForConditionalGeneration\"] or \
+                     [\"Qwen4MoeForConditionalGeneration\"], got {}",
+                    Value::Array(arch.clone())
+                )))
+            }
+        };
+        top.expect("model_type", &Value::from(family.model_type()))?;
         top.ack("transformers_version");
         // The NVFP4 repo states the dtype at the top level too; the Quark repo does not.
         if let Some(d) = top.optional("dtype") {
@@ -572,7 +646,7 @@ impl Qwen4ExpConfig {
 
         // ---- text_config ------------------------------------------------------------------
         let mut t = top.object("text_config")?;
-        t.expect("model_type", &Value::from("qwen4_exp_text"))?;
+        t.expect("model_type", &Value::from(family.text_model_type()))?;
         t.expect("dtype", &Value::from("bfloat16"))?;
         for k in [
             "attention_dropout",
@@ -886,10 +960,13 @@ impl Qwen4ExpConfig {
 
         // ---- vision_config -----------------------------------------------------------------
         let mut v = top.object("vision_config")?;
-        match v.str("model_type")? {
-            // Quark's repo says `qwen4_exp`, NVIDIA's `qwen4_exp_vision`: the same tower.
-            "qwen4_exp" | "qwen4_exp_vision" => {}
-            other => return Err(err(format!("vision_config.model_type: `{other}`"))),
+        let vt = v.str("model_type")?;
+        if !family.vision_model_types().contains(&vt) {
+            return Err(err(format!(
+                "vision_config.model_type: `{vt}` (a {} config takes {:?})",
+                family.model_type(),
+                family.vision_model_types()
+            )));
         }
         v.ack("initializer_range");
         if let Some(d) = v.optional("dtype") {
@@ -924,6 +1001,7 @@ impl Qwen4ExpConfig {
         v.finish()?;
 
         let mut cfg = Self {
+            family,
             hidden_size,
             layers,
             full_attention_interval: interval,
@@ -950,17 +1028,24 @@ impl Qwen4ExpConfig {
         };
 
         // ---- quantization_config ------------------------------------------------------------
-        let mut q = top.object("quantization_config")?;
-        cfg.quant = match q.str("quant_method")? {
-            "quark" => cfg.parse_quark(&mut q)?,
-            "modelopt" => parse_modelopt(&mut q)?,
-            other => {
-                return Err(err(format!(
-                    "quantization_config.quant_method: `{other}` (quark or modelopt)"
-                )))
-            }
-        };
-        q.finish()?;
+        // QW4-WP1: Qwen4-35B-A3B ships BF16 (no `quantization_config`); the Flash-Next
+        // checkpoints are all quantized, so the key stays REQUIRED for `qwen4_exp`.
+        if family == ModelFamily::Qwen4Moe && top.optional("quantization_config").is_none() {
+            cfg.quant = QuantConfig::Bf16;
+        } else {
+            let mut q = top.object("quantization_config")?;
+            cfg.quant = match q.str("quant_method")? {
+                "quark" => cfg.parse_quark(&mut q)?,
+                "modelopt" => parse_modelopt(&mut q)?,
+                "exl3" => parse_exl3(&mut q)?,
+                other => {
+                    return Err(err(format!(
+                        "quantization_config.quant_method: `{other}` (quark, modelopt, or exl3)"
+                    )))
+                }
+            };
+            q.finish()?;
+        }
         top.finish()?;
         if ple_nvfp4 {
             let m = format!(
@@ -1330,6 +1415,36 @@ fn parse_modelopt(q: &mut Fields<'_>) -> Result<QuantConfig, ModelError> {
         ignore,
         layers,
     })
+}
+
+fn parse_exl3(q: &mut Fields<'_>) -> Result<QuantConfig, ModelError> {
+    let version = q
+        .optional("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let codebook = q
+        .optional("codebook")
+        .and_then(|v| v.as_str())
+        .unwrap_or("mul1")
+        .to_string();
+    // Acknowledge EXL3 converter metadata keys (per-tensor K/codebook are read authoritatively
+    // from each tensor's safetensors header and `.mul1`/`.mcg` markers).
+    for k in [
+        "bits",
+        "avg_bits",
+        "head_bits",
+        "mtp_bits",
+        "out_scales",
+        "calibration",
+        "measurement",
+        "exl3_version",
+        "bpw",
+        "ngram_bits",
+    ] {
+        q.ack(k);
+    }
+    Ok(QuantConfig::Exl3 { version, codebook })
 }
 
 fn is_prime_u64(n: u64) -> bool {

@@ -600,6 +600,9 @@ pub struct ExpertTier {
     params: TierParams,
     vram_base: u64,
     ram_base: u64,
+    /// Optional compact per-record `[gu_w, gu_srow, meta, dn_w, dn_srow, signs]` device pointers
+    /// (for complete VRAM-resident `{t4, t6}` FITQ tiers with variable compact record sizes).
+    compact_xptr: Option<Vec<[u64; 6]>>,
     /// `(first slot, slots)` of each layer's VRAM partition.
     layer_slots: Vec<(u32, u32)>,
     place: Vec<Placement>,
@@ -895,6 +898,7 @@ impl ExpertTier {
             sub: h.sub,
             vram_base,
             ram_base,
+            compact_xptr: None,
             layer_slots,
             place,
             vslot,
@@ -1667,6 +1671,11 @@ impl ExpertTier {
     pub fn complete(&self) -> bool {
         self.place.iter().all(|p| *p != Placement::Fetch)
     }
+    /// Whether every record is currently resident in VRAM (zero RAM, zero Fetch).
+    #[must_use]
+    pub fn all_vram(&self) -> bool {
+        self.place.iter().all(|p| matches!(p, Placement::Vram(_)))
+    }
     /// FN59b: arm the cheap victim planning (see the field; placement-identical).
     pub fn set_fast_plan(&mut self, on: bool) {
         self.fast_plan = on;
@@ -1736,12 +1745,30 @@ impl ExpertTier {
     /// entry (index `experts`, FN4's `e_loc`) is the engine's (a `dense.pack` record) and is left
     /// untouched. Returns the number of `Fetch` experts (their entries must never be read: a
     /// routed `Fetch` expert is resolved before the launch).
+    /// Register a compact per-record device pointer table (`layers * experts` entries of
+    /// `[gu_w, gu_srow, meta, dn_w, dn_srow, signs]`) for complete VRAM-resident `{t4, t6}` tiers.
+    pub fn set_compact_xptr(&mut self, table: Vec<[u64; 6]>) {
+        assert_eq!(table.len(), (self.layers * self.experts) as usize);
+        self.compact_xptr = Some(table);
+    }
+
+    /// Fill one layer's two FN4 `xptr` tables (`gate_up`, `down`) for this rank's local experts.
     pub fn fill_xptr(&self, layer: u32, gate_up: &mut [u64], down: &mut [u64]) -> usize {
         let n = self.experts as usize;
         assert!(
             gate_up.len() >= 3 * n && down.len() >= 3 * n,
             "xptr tables too short"
         );
+        if let Some(cx) = self.compact_xptr.as_ref() {
+            for e in 0..n {
+                let i = layer as usize * n + e;
+                for k in 0..3 {
+                    gate_up[3 * e + k] = cx[i][k];
+                    down[3 * e + k] = cx[i][3 + k];
+                }
+            }
+            return 0;
+        }
         let mut fetch = 0;
         for e in 0..n {
             let i = layer as usize * n + e;

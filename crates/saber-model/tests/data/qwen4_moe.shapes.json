@@ -1,0 +1,1115 @@
+{
+"lm_head.weight": {
+"dtype": "BF16",
+"shape": [
+248320,
+2048
+]
+},
+"model.language_model.embed_tokens.weight": {
+"dtype": "BF16",
+"shape": [
+248320,
+2048
+]
+},
+"model.language_model.hyper_connection_mixer.hc_norm.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"model.language_model.hyper_connection_mixer.input_mix_weight_down.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+8192
+]
+},
+"model.language_model.hyper_connection_mixer.input_mix_weight_up.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+256
+]
+},
+"model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight": {
+"dtype": "BF16",
+"shape": [
+4,
+8192
+]
+},
+"model.language_model.layers.0.attn_hyper_connection.hc_norm.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+8192
+]
+},
+"model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+256
+]
+},
+"model.language_model.layers.0.linear_attn.A_log": {
+"dtype": "BF16",
+"shape": [
+32
+]
+},
+"model.language_model.layers.0.linear_attn.conv1d.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+1,
+4
+]
+},
+"model.language_model.layers.0.linear_attn.dt_bias": {
+"dtype": "BF16",
+"shape": [
+32
+]
+},
+"model.language_model.layers.0.linear_attn.in_proj_a.weight": {
+"dtype": "BF16",
+"shape": [
+32,
+2048
+]
+},
+"model.language_model.layers.0.linear_attn.in_proj_b.weight": {
+"dtype": "BF16",
+"shape": [
+32,
+2048
+]
+},
+"model.language_model.layers.0.linear_attn.in_proj_qkv.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+2048
+]
+},
+"model.language_model.layers.0.linear_attn.in_proj_z.weight": {
+"dtype": "BF16",
+"shape": [
+4096,
+2048
+]
+},
+"model.language_model.layers.0.linear_attn.norm.weight": {
+"dtype": "BF16",
+"shape": [
+128
+]
+},
+"model.language_model.layers.0.linear_attn.out_proj.weight": {
+"dtype": "BF16",
+"shape": [
+2048,
+4096
+]
+},
+"model.language_model.layers.0.mlp.experts.down_proj": {
+"dtype": "BF16",
+"shape": [
+256,
+2048,
+512
+]
+},
+"model.language_model.layers.0.mlp.experts.gate_up_proj": {
+"dtype": "BF16",
+"shape": [
+256,
+1024,
+2048
+]
+},
+"model.language_model.layers.0.mlp.gate.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+2048
+]
+},
+"model.language_model.layers.0.mlp.shared_expert.down_proj.weight": {
+"dtype": "BF16",
+"shape": [
+2048,
+512
+]
+},
+"model.language_model.layers.0.mlp.shared_expert.gate_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"model.language_model.layers.0.mlp.shared_expert.up_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"model.language_model.layers.0.mlp.shared_expert_gate.weight": {
+"dtype": "BF16",
+"shape": [
+1,
+2048
+]
+},
+"model.language_model.layers.0.mlp_hyper_connection.block_inject_weight.weight": {
+"dtype": "BF16",
+"shape": [
+4,
+8192
+]
+},
+"model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+8192
+]
+},
+"model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_up.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+256
+]
+},
+"model.language_model.layers.1.attn_hyper_connection.block_inject_weight.weight": {
+"dtype": "BF16",
+"shape": [
+4,
+8192
+]
+},
+"model.language_model.layers.1.attn_hyper_connection.hc_norm.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"model.language_model.layers.1.attn_hyper_connection.input_mix_weight_down.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+8192
+]
+},
+"model.language_model.layers.1.attn_hyper_connection.input_mix_weight_up.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+256
+]
+},
+"model.language_model.layers.1.linear_attn.A_log": {
+"dtype": "BF16",
+"shape": [
+32
+]
+},
+"model.language_model.layers.1.linear_attn.conv1d.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+1,
+4
+]
+},
+"model.language_model.layers.1.linear_attn.dt_bias": {
+"dtype": "BF16",
+"shape": [
+32
+]
+},
+"model.language_model.layers.1.linear_attn.in_proj_a.weight": {
+"dtype": "BF16",
+"shape": [
+32,
+2048
+]
+},
+"model.language_model.layers.1.linear_attn.in_proj_b.weight": {
+"dtype": "BF16",
+"shape": [
+32,
+2048
+]
+},
+"model.language_model.layers.1.linear_attn.in_proj_qkv.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+2048
+]
+},
+"model.language_model.layers.1.linear_attn.in_proj_z.weight": {
+"dtype": "BF16",
+"shape": [
+4096,
+2048
+]
+},
+"model.language_model.layers.1.linear_attn.norm.weight": {
+"dtype": "BF16",
+"shape": [
+128
+]
+},
+"model.language_model.layers.1.linear_attn.out_proj.weight": {
+"dtype": "BF16",
+"shape": [
+2048,
+4096
+]
+},
+"model.language_model.layers.1.mlp.experts.down_proj": {
+"dtype": "BF16",
+"shape": [
+256,
+2048,
+512
+]
+},
+"model.language_model.layers.1.mlp.experts.gate_up_proj": {
+"dtype": "BF16",
+"shape": [
+256,
+1024,
+2048
+]
+},
+"model.language_model.layers.1.mlp.gate.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+2048
+]
+},
+"model.language_model.layers.1.mlp.shared_expert.down_proj.weight": {
+"dtype": "BF16",
+"shape": [
+2048,
+512
+]
+},
+"model.language_model.layers.1.mlp.shared_expert.gate_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"model.language_model.layers.1.mlp.shared_expert.up_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"model.language_model.layers.1.mlp.shared_expert_gate.weight": {
+"dtype": "BF16",
+"shape": [
+1,
+2048
+]
+},
+"model.language_model.layers.1.mlp_hyper_connection.block_inject_weight.weight": {
+"dtype": "BF16",
+"shape": [
+4,
+8192
+]
+},
+"model.language_model.layers.1.mlp_hyper_connection.hc_norm.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"model.language_model.layers.1.mlp_hyper_connection.input_mix_weight_down.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+8192
+]
+},
+"model.language_model.layers.1.mlp_hyper_connection.input_mix_weight_up.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+256
+]
+},
+"model.language_model.layers.1.ple.conv1d.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+1,
+4
+]
+},
+"model.language_model.layers.1.ple.key_proj.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+2048
+]
+},
+"model.language_model.layers.1.ple.norm_conv.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"model.language_model.layers.1.ple.norm_key.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"model.language_model.layers.1.ple.norm_query.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"model.language_model.layers.1.ple.ple_embedding.layer_multipliers": {
+"dtype": "I64",
+"shape": [
+3
+]
+},
+"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": {
+"dtype": "BF16",
+"shape": [
+1250028,
+128
+]
+},
+"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_127.weight": {
+"dtype": "BF16",
+"shape": [
+1250028,
+128
+]
+},
+"model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets": {
+"dtype": "I64",
+"shape": [
+16
+]
+},
+"model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes": {
+"dtype": "I64",
+"shape": [
+16
+]
+},
+"model.language_model.layers.1.ple.value_proj.weight": {
+"dtype": "BF16",
+"shape": [
+2048,
+2048
+]
+},
+"model.language_model.layers.3.attn_hyper_connection.block_inject_weight.weight": {
+"dtype": "BF16",
+"shape": [
+4,
+8192
+]
+},
+"model.language_model.layers.3.attn_hyper_connection.hc_norm.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"model.language_model.layers.3.attn_hyper_connection.input_mix_weight_down.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+8192
+]
+},
+"model.language_model.layers.3.attn_hyper_connection.input_mix_weight_up.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+256
+]
+},
+"model.language_model.layers.3.mlp.experts.down_proj": {
+"dtype": "BF16",
+"shape": [
+256,
+2048,
+512
+]
+},
+"model.language_model.layers.3.mlp.experts.gate_up_proj": {
+"dtype": "BF16",
+"shape": [
+256,
+1024,
+2048
+]
+},
+"model.language_model.layers.3.mlp.gate.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+2048
+]
+},
+"model.language_model.layers.3.mlp.shared_expert.down_proj.weight": {
+"dtype": "BF16",
+"shape": [
+2048,
+512
+]
+},
+"model.language_model.layers.3.mlp.shared_expert.gate_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"model.language_model.layers.3.mlp.shared_expert.up_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"model.language_model.layers.3.mlp.shared_expert_gate.weight": {
+"dtype": "BF16",
+"shape": [
+1,
+2048
+]
+},
+"model.language_model.layers.3.mlp_hyper_connection.block_inject_weight.weight": {
+"dtype": "BF16",
+"shape": [
+4,
+8192
+]
+},
+"model.language_model.layers.3.mlp_hyper_connection.hc_norm.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"model.language_model.layers.3.mlp_hyper_connection.input_mix_weight_down.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+8192
+]
+},
+"model.language_model.layers.3.mlp_hyper_connection.input_mix_weight_up.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+256
+]
+},
+"model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight": {
+"dtype": "BF16",
+"shape": [
+640,
+2048
+]
+},
+"model.language_model.layers.3.self_attn.indexer.k_layernorm.weight": {
+"dtype": "BF16",
+"shape": [
+128
+]
+},
+"model.language_model.layers.3.self_attn.indexer.q_layernorm.weight": {
+"dtype": "BF16",
+"shape": [
+128
+]
+},
+"model.language_model.layers.3.self_attn.k_norm.weight": {
+"dtype": "BF16",
+"shape": [
+256
+]
+},
+"model.language_model.layers.3.self_attn.k_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"model.language_model.layers.3.self_attn.o_proj.weight": {
+"dtype": "BF16",
+"shape": [
+2048,
+4096
+]
+},
+"model.language_model.layers.3.self_attn.q_norm.weight": {
+"dtype": "BF16",
+"shape": [
+256
+]
+},
+"model.language_model.layers.3.self_attn.q_proj.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+2048
+]
+},
+"model.language_model.layers.3.self_attn.v_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"model.language_model.layers.39.attn_hyper_connection.block_inject_weight.weight": {
+"dtype": "BF16",
+"shape": [
+4,
+8192
+]
+},
+"model.language_model.layers.39.attn_hyper_connection.hc_norm.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"model.language_model.layers.39.attn_hyper_connection.input_mix_weight_down.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+8192
+]
+},
+"model.language_model.layers.39.attn_hyper_connection.input_mix_weight_up.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+256
+]
+},
+"model.language_model.layers.39.mlp.experts.down_proj": {
+"dtype": "BF16",
+"shape": [
+256,
+2048,
+512
+]
+},
+"model.language_model.layers.39.mlp.experts.gate_up_proj": {
+"dtype": "BF16",
+"shape": [
+256,
+1024,
+2048
+]
+},
+"model.language_model.layers.39.mlp.gate.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+2048
+]
+},
+"model.language_model.layers.39.mlp.shared_expert.down_proj.weight": {
+"dtype": "BF16",
+"shape": [
+2048,
+512
+]
+},
+"model.language_model.layers.39.mlp.shared_expert.gate_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"model.language_model.layers.39.mlp.shared_expert.up_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"model.language_model.layers.39.mlp.shared_expert_gate.weight": {
+"dtype": "BF16",
+"shape": [
+1,
+2048
+]
+},
+"model.language_model.layers.39.mlp_hyper_connection.block_inject_weight.weight": {
+"dtype": "BF16",
+"shape": [
+4,
+8192
+]
+},
+"model.language_model.layers.39.mlp_hyper_connection.hc_norm.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"model.language_model.layers.39.mlp_hyper_connection.input_mix_weight_down.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+8192
+]
+},
+"model.language_model.layers.39.mlp_hyper_connection.input_mix_weight_up.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+256
+]
+},
+"model.language_model.layers.39.self_attn.indexer.index_qk_proj.weight": {
+"dtype": "BF16",
+"shape": [
+640,
+2048
+]
+},
+"model.language_model.layers.39.self_attn.indexer.k_layernorm.weight": {
+"dtype": "BF16",
+"shape": [
+128
+]
+},
+"model.language_model.layers.39.self_attn.indexer.q_layernorm.weight": {
+"dtype": "BF16",
+"shape": [
+128
+]
+},
+"model.language_model.layers.39.self_attn.k_norm.weight": {
+"dtype": "BF16",
+"shape": [
+256
+]
+},
+"model.language_model.layers.39.self_attn.k_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"model.language_model.layers.39.self_attn.o_proj.weight": {
+"dtype": "BF16",
+"shape": [
+2048,
+4096
+]
+},
+"model.language_model.layers.39.self_attn.q_norm.weight": {
+"dtype": "BF16",
+"shape": [
+256
+]
+},
+"model.language_model.layers.39.self_attn.q_proj.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+2048
+]
+},
+"model.language_model.layers.39.self_attn.v_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"model.visual.blocks.0.attn.proj.bias": {
+"dtype": "BF16",
+"shape": [
+1152
+]
+},
+"model.visual.blocks.0.attn.proj.weight": {
+"dtype": "BF16",
+"shape": [
+1152,
+1152
+]
+},
+"model.visual.blocks.0.attn.qkv.bias": {
+"dtype": "BF16",
+"shape": [
+3456
+]
+},
+"model.visual.blocks.0.attn.qkv.weight": {
+"dtype": "BF16",
+"shape": [
+3456,
+1152
+]
+},
+"model.visual.blocks.0.mlp.linear_fc1.bias": {
+"dtype": "BF16",
+"shape": [
+4304
+]
+},
+"model.visual.blocks.0.mlp.linear_fc1.weight": {
+"dtype": "BF16",
+"shape": [
+4304,
+1152
+]
+},
+"model.visual.blocks.0.mlp.linear_fc2.bias": {
+"dtype": "BF16",
+"shape": [
+1152
+]
+},
+"model.visual.blocks.0.mlp.linear_fc2.weight": {
+"dtype": "BF16",
+"shape": [
+1152,
+4304
+]
+},
+"model.visual.blocks.0.norm1.bias": {
+"dtype": "BF16",
+"shape": [
+1152
+]
+},
+"model.visual.blocks.0.norm1.weight": {
+"dtype": "BF16",
+"shape": [
+1152
+]
+},
+"model.visual.blocks.0.norm2.bias": {
+"dtype": "BF16",
+"shape": [
+1152
+]
+},
+"model.visual.blocks.0.norm2.weight": {
+"dtype": "BF16",
+"shape": [
+1152
+]
+},
+"model.visual.merger.linear_fc1.bias": {
+"dtype": "BF16",
+"shape": [
+4608
+]
+},
+"model.visual.merger.linear_fc1.weight": {
+"dtype": "BF16",
+"shape": [
+4608,
+4608
+]
+},
+"model.visual.merger.linear_fc2.bias": {
+"dtype": "BF16",
+"shape": [
+2048
+]
+},
+"model.visual.merger.linear_fc2.weight": {
+"dtype": "BF16",
+"shape": [
+2048,
+4608
+]
+},
+"model.visual.merger.norm.bias": {
+"dtype": "BF16",
+"shape": [
+1152
+]
+},
+"model.visual.merger.norm.weight": {
+"dtype": "BF16",
+"shape": [
+1152
+]
+},
+"model.visual.patch_embed.proj.bias": {
+"dtype": "BF16",
+"shape": [
+1152
+]
+},
+"model.visual.patch_embed.proj.weight": {
+"dtype": "BF16",
+"shape": [
+1152,
+3,
+2,
+16,
+16
+]
+},
+"model.visual.pos_embed.weight": {
+"dtype": "BF16",
+"shape": [
+2304,
+1152
+]
+},
+"mtp.fc_embedding.weight": {
+"dtype": "BF16",
+"shape": [
+2048,
+2048
+]
+},
+"mtp.fc_hidden.weight": {
+"dtype": "BF16",
+"shape": [
+2048,
+2048
+]
+},
+"mtp.hyper_connection_mixer.hc_norm.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"mtp.hyper_connection_mixer.input_mix_weight_down.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+8192
+]
+},
+"mtp.hyper_connection_mixer.input_mix_weight_up.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+256
+]
+},
+"mtp.layers.0.attn_hyper_connection.block_inject_weight.weight": {
+"dtype": "BF16",
+"shape": [
+4,
+8192
+]
+},
+"mtp.layers.0.attn_hyper_connection.hc_norm.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+8192
+]
+},
+"mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+256
+]
+},
+"mtp.layers.0.mlp.experts.down_proj": {
+"dtype": "BF16",
+"shape": [
+256,
+2048,
+512
+]
+},
+"mtp.layers.0.mlp.experts.gate_up_proj": {
+"dtype": "BF16",
+"shape": [
+256,
+1024,
+2048
+]
+},
+"mtp.layers.0.mlp.gate.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+2048
+]
+},
+"mtp.layers.0.mlp.shared_expert.down_proj.weight": {
+"dtype": "BF16",
+"shape": [
+2048,
+512
+]
+},
+"mtp.layers.0.mlp.shared_expert.gate_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"mtp.layers.0.mlp.shared_expert.up_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"mtp.layers.0.mlp.shared_expert_gate.weight": {
+"dtype": "BF16",
+"shape": [
+1,
+2048
+]
+},
+"mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight": {
+"dtype": "BF16",
+"shape": [
+4,
+8192
+]
+},
+"mtp.layers.0.mlp_hyper_connection.hc_norm.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+},
+"mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": {
+"dtype": "BF16",
+"shape": [
+256,
+8192
+]
+},
+"mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+256
+]
+},
+"mtp.layers.0.self_attn.indexer.index_qk_proj.weight": {
+"dtype": "BF16",
+"shape": [
+640,
+2048
+]
+},
+"mtp.layers.0.self_attn.indexer.k_layernorm.weight": {
+"dtype": "BF16",
+"shape": [
+128
+]
+},
+"mtp.layers.0.self_attn.indexer.q_layernorm.weight": {
+"dtype": "BF16",
+"shape": [
+128
+]
+},
+"mtp.layers.0.self_attn.k_norm.weight": {
+"dtype": "BF16",
+"shape": [
+256
+]
+},
+"mtp.layers.0.self_attn.k_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"mtp.layers.0.self_attn.o_proj.weight": {
+"dtype": "BF16",
+"shape": [
+2048,
+4096
+]
+},
+"mtp.layers.0.self_attn.q_norm.weight": {
+"dtype": "BF16",
+"shape": [
+256
+]
+},
+"mtp.layers.0.self_attn.q_proj.weight": {
+"dtype": "BF16",
+"shape": [
+8192,
+2048
+]
+},
+"mtp.layers.0.self_attn.v_proj.weight": {
+"dtype": "BF16",
+"shape": [
+512,
+2048
+]
+},
+"mtp.pre_fc_norm_embedding.weight": {
+"dtype": "BF16",
+"shape": [
+2048
+]
+},
+"mtp.pre_fc_norm_hidden.weight": {
+"dtype": "BF16",
+"shape": [
+8192
+]
+}
+}

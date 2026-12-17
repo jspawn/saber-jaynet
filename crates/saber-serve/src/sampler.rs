@@ -147,14 +147,19 @@ impl RowParams {
             && self.repetition_penalty == 1.0
     }
 
-    /// The ids a penalised row can move: the prompt's and the output's tokens. Nothing
-    /// else changes, which is what makes a top-K seam sufficient.
+    /// The ids a penalised row can move: `output` always, plus `prompt` ONLY when
+    /// `repetition_penalty != 1.0` (presence & frequency penalties read `output` exclusively).
     pub fn penalty_ids(&self, ctx: &PenaltyContext<'_>) -> Vec<TokenId> {
         if self.no_penalties() {
             return Vec::new();
         }
-        let mut ids: Vec<TokenId> = Vec::with_capacity(ctx.prompt.len() + ctx.output.len());
-        ids.extend_from_slice(ctx.prompt);
+        let need_prompt = self.repetition_penalty != 1.0;
+        let mut ids: Vec<TokenId> = Vec::with_capacity(
+            (if need_prompt { ctx.prompt.len() } else { 0 }) + ctx.output.len(),
+        );
+        if need_prompt {
+            ids.extend_from_slice(ctx.prompt);
+        }
         ids.extend_from_slice(ctx.output);
         ids.sort_unstable();
         ids.dedup();

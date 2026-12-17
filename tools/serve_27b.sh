@@ -191,11 +191,40 @@ if [ -n "$WARM" ]; then
   ARGS+=(--warm-prompts "$OUT/warm-prompts.txt")
 fi
 
+is_fitq_src() {
+  local p="$1"
+  [ -f "$p" ] && [[ "$p" == *.fitq ]] && return 0
+  [ -d "$p" ] && [ ! -f "$p/manifest.json" ] && compgen -G "$p/*.fitq" >/dev/null && return 0
+  return 1
+}
+
+PACK_ARG="/packs/$TIER"
+DRAFT_ARGS="--engine-draft-block ${DRAFT_BLOCK:-8} --engine-draft-pack /packs/$DRAFT"
+FITQ_MOUNTS=()
+if [ -n "${PACK:-}" ]; then
+  PACK_ARG="$PACK"
+  _pdir=$([ -f "$PACK" ] && dirname "$PACK" || echo "$PACK")
+  FITQ_MOUNTS+=(-v "$_pdir":"$_pdir":ro)
+  if [ -f "$_pdir/tokenizer.json" ] && [ "$TOKENIZER" = /mnt/nvme/models/Qwen3.8-27B-Quark-AWQ-MXFP4/tokenizer.json ]; then
+    TOKENIZER="$_pdir/tokenizer.json"
+  fi
+  if [ "$MODEL" = Qwen3.8-27B-MACaQ-MXFP4 ] && is_fitq_src "$PACK"; then
+    MODEL=$(basename "$_pdir")
+  fi
+  if [ "${DRAFT_PACK:-none}" = none ] || [ "${DRAFT_PACK:-none}" = off ]; then
+    DRAFT_ARGS="--engine-draft-block 0"
+  else
+    _ddir=$([ -f "$DRAFT_PACK" ] && dirname "$DRAFT_PACK" || echo "$DRAFT_PACK")
+    FITQ_MOUNTS+=(-v "$_ddir":"$_ddir":ro)
+    DRAFT_ARGS="--engine-draft-block ${DRAFT_BLOCK:-8} --engine-draft-pack $DRAFT_PACK"
+  fi
+fi
+
 SERVE_CMD="$SABER serve --engine real $TP_ARGS \
-  --hip-lib /opt/rocm/lib/libamdhip64.so.7 --pack /packs/$TIER --prebuilt ${PREBUILT:-prebuilt/gfx1201} \
+  --hip-lib /opt/rocm/lib/libamdhip64.so.7 --pack $PACK_ARG --prebuilt ${PREBUILT:-prebuilt/gfx1201} \
   --tokenizer $TOKENIZER --chat-template $CHAT_TEMPLATE \
   --engine-max-ctx $MAX_CTX --engine-prefill-rows 96,128,192,256,320,384,512,768,1024,1536,2048 \
-  --engine-decode-batches $BATCHES --engine-decode-widths ${WIDTHS:-1,8} --engine-max-seqs $MAX_SEQS --engine-draft-block ${DRAFT_BLOCK:-8} --engine-draft-pack /packs/$DRAFT \
+  --engine-decode-batches $BATCHES --engine-decode-widths ${WIDTHS:-1,8} --engine-max-seqs $MAX_SEQS $DRAFT_ARGS \
   --engine-budget-mib ${BUDGET_MIB:-30500} --engine-rectangular-widths --served-model-name $MODEL --host 0.0.0.0 --port $PORT ${ARGS[*]}"
 # SABER_PRINT_CMD=1: print the engine's argv (one word a line) and exit before any guard, build or
 # boot -- the console's composition test (saber-console `launcher_parity`) compares against it.
@@ -223,12 +252,16 @@ for f in "$TOKENIZER" "$CHAT_TEMPLATE"; do
   case "$f" in /work/*) f=$REPO/${f#/work/} ;; esac
   [ -f "$f" ] || { echo "missing $f (the 27B serve plane's tokenizer / chat template; run tools/fetch_packs.sh $FETCH)" >&2; exit 1; }
 done
-[ -d "$PACKS/$TIER" ] && [ -d "$PACKS/$DRAFT" ] || { echo "missing pack $PACKS/$TIER or $PACKS/$DRAFT (run tools/fetch_packs.sh $FETCH)" >&2; exit 1; }
-if [ "$TP" = 1 ]; then
-  for f in "$PACKS/$TIER/rank0.pack" "$PACKS/$DRAFT/rank0.pack"; do
-    [ -f "$f" ] || { echo "missing $f (TP=1 needs the single-card packs: run tools/fetch_packs.sh $FETCH)" >&2; exit 1; }
-  done
-  [ ! -e "$PACKS/$TIER/rank1.pack" ] || { echo "$PACKS/$TIER is a TP=2 pack (it has rank1.pack); TP=1 needs the -tp1 packs from tools/fetch_packs.sh $FETCH" >&2; exit 1; }
+if [ -n "${PACK:-}" ]; then
+  [ -d "$PACK" ] || is_fitq_src "$PACK" || { echo "missing pack or .fitq $PACK" >&2; exit 1; }
+else
+  [ -d "$PACKS/$TIER" ] && [ -d "$PACKS/$DRAFT" ] || { echo "missing pack $PACKS/$TIER or $PACKS/$DRAFT (run tools/fetch_packs.sh $FETCH)" >&2; exit 1; }
+  if [ "$TP" = 1 ]; then
+    for f in "$PACKS/$TIER/rank0.pack" "$PACKS/$DRAFT/rank0.pack"; do
+      [ -f "$f" ] || { echo "missing $f (TP=1 needs the single-card packs: run tools/fetch_packs.sh $FETCH)" >&2; exit 1; }
+    done
+    [ ! -e "$PACKS/$TIER/rank1.pack" ] || { echo "$PACKS/$TIER is a TP=2 pack (it has rank1.pack); TP=1 needs the -tp1 packs from tools/fetch_packs.sh $FETCH" >&2; exit 1; }
+  fi
 fi
 
 if [ "$BUILD" = 1 ]; then
@@ -255,9 +288,10 @@ died() {
 $CTR rm -f "$CNAME" >/dev/null 2>&1 || true
 $CTR run -d --name "$CNAME" --security-opt label=disable --security-opt seccomp=unconfined \
   "${CTR_GPU[@]}" "${CTR_USER[@]}" --ipc=host --network=host \
-  -v "$REPO":/work -v "$PACKS":/packs:ro -v "$CACHE_REAL":"$CACHE_REAL" -v "$SHARED":"$SHARED" \
+  -v "$REPO":/work -v "$PACKS":/packs:ro ${FITQ_MOUNTS[@]+"${FITQ_MOUNTS[@]}"} -v "$CACHE_REAL":"$CACHE_REAL" -v "$SHARED":"$SHARED" \
   -v "$REPO/.cache/cargo-registry":/opt/rust/cargo/registry -w /work \
   -e HIP_VISIBLE_DEVICES="$HIP_DEVICES" -e GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" -e CUDA_VISIBLE_DEVICES= -e LD_LIBRARY_PATH=/opt/rocm/lib \
+  -e SABER_ONE_PROC="${SABER_ONE_PROC:-1}" \
   -e CARGO_TARGET_DIR=/work/.cache/target-container --entrypoint /bin/bash "$IMG" \
   -c "ulimit -c 0; exec ${SERVE_PREFIX:-} $SERVE_CMD" >/dev/null || { echo "$CTR run failed" >&2; exit 1; }
 echo "== $(date '+%T') booting $CNAME on :$PORT ($([ "$TP" = 1 ] && echo "TP=1 on HIP device $DEVICE, ")max ctx $MAX_CTX per sequence; the pack loads from NVMe)"

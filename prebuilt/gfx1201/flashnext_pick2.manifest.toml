@@ -1,0 +1,57 @@
+schema_version = 1
+plugin = "flashnext_pick2"
+arch = "gfx1201"
+source = "crates/saber-kernels/hip/flashnext_pick2.hip"
+source_sha256 = "786d6f876d746f22ba8ea62ddf382735e70094fa2827180f9ef7e657e9d08590"
+flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
+build_hash = "803554cbd38dbd0c575f871cd845d01e1ab054dc228ad72560510272a0624510"
+hsaco = "flashnext_pick2.hsaco"
+hsaco_sha256 = "db130fca681ba1dfae8dbda75484119b2b773b742235e951285619237ef683ab"
+
+[[kernel]]
+name = "fn_pick_top64_bf16_r"
+symbol = "fn_pick_top64_bf16_r.kd"
+kernarg_segment_size = 32
+kernarg_segment_align = 8
+group_segment_fixed_size = 17176
+private_segment_fixed_size = 0
+vgpr_count = 166
+sgpr_count = 107
+wavefront_size = 32
+max_flat_workgroup_size = 1024
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "lg"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "out"
+
+[[kernel.arg]]
+offset = 16
+size = 4
+value_kind = "by_value"
+name = "rows"
+
+[[kernel.arg]]
+offset = 20
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 24
+size = 4
+value_kind = "by_value"
+name = "ld"
+
+[[kernel.arg]]
+offset = 28
+size = 4
+value_kind = "by_value"
+name = "base"

@@ -5394,6 +5394,15 @@ mod tests {
                 assert_eq!(d.plugin, "p27_tree_gdn16");
                 assert_eq!(ival(d, "ts_head"), 4128);
                 assert_eq!(ival(d, "ts_seq"), 24 * 4128);
+                // DF16: the R2 flush's advance of a 16-row update is the TM-16 advance, at the
+                // update's own record strides (the boot FATAL'd on the 10-row advance's guard).
+                let adv = saber_kernels::saber::tree_gdn_advance_like(d).expect("16-row advance");
+                assert_eq!(adv.kernel, "p27_gdn_tree16_advance_f16s_k128_v128");
+                assert_eq!(adv.plugin, "p27_tree_gdn16");
+                assert_eq!(
+                    (ival(&adv, "ts_head"), ival(&adv, "ts_seq")),
+                    (4128, 24 * 4128)
+                );
             }
             if n.ends_with(".attn.tree") {
                 attn += 1;

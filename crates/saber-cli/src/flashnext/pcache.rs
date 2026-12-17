@@ -42,7 +42,7 @@ use saber_mem::kv_tier::{prefix_keys, PAGE_TOKENS};
 use saber_mem::prefix_tree::{Cursor, CutLaw, Key, RamTree};
 use std::collections::HashMap;
 
-use super::{Live, Pools, Rank, LAYERS, RING};
+use super::{geo_layers, plan, LayerKind, Live, Pools, Rank};
 
 const MAGIC: u64 = 0x4e46_3435_6332_5043; // "CP2c54FN"
 /// The fixed header fields (u64 each) before the stash.
@@ -160,18 +160,30 @@ fn regions(
             None
         }
     };
-    // Base target layers 0..LAYERS, then extra recurrent core pass pools
-    // (LAYERS + 1)..pool_len(p.passes), then MTP layer (LAYERS) LAST right before the PLE
-    // history so `end_copy`'s `(nr - 4)..(nr - 1)` MTP region slice stays exact for all T >= 1.
-    let pool_len = super::super::looped::pool_len(p.passes);
-    let order = (0..LAYERS as usize)
-        .chain((LAYERS as usize + 1)..pool_len)
-        .chain(std::iter::once(LAYERS as usize));
+    let ring_n = crate::flashnext::exec::ring();
+    let gl = geo_layers() as usize;
+    let order: Vec<usize> = if p.passes > 1 {
+        // Base target layers 0..gl, then extra recurrent core pass pools
+        // (gl + 1)..pool_len(p.passes), then MTP layer (gl) LAST right before the PLE
+        // history so `end_copy`'s `(nr - 4)..(nr - 1)` MTP region slice stays exact for all T >= 1.
+        let pool_len = super::super::looped::pool_len(p.passes);
+        (0..gl)
+            .chain((gl + 1)..pool_len)
+            .chain(std::iter::once(gl))
+            .collect()
+    } else {
+        (0..=gl).collect()
+    };
     for l in order {
         let v = p.seq(slot, l);
-        if super::super::looped::pool_is_qsa(l) {
-            out.push(vec![(v.ring, RING * 256)]);
-            out.push(vec![(v.ringp, RING * 24)]);
+        let is_qsa = if p.passes > 1 {
+            super::super::looped::pool_is_qsa(l)
+        } else {
+            l == gl || plan::kind(l as u32) == LayerKind::Qsa
+        };
+        if is_qsa {
+            out.push(vec![(v.ring, ring_n * 256)]);
+            out.push(vec![(v.ringp, ring_n * 24)]);
             match paged.as_ref() {
                 Some(runs) => out.push(
                     runs.iter()
@@ -189,7 +201,8 @@ fn regions(
     Ok(out)
 }
 
-/// The regions of `slot` on this rank (FN113: the paged index row read from the tier).
+/// The regions of `slot` on this rank (FN113: the paged index row read from the tier; QW4-DF2-P2:
+/// trailing `2 * NL` DF2 context KV ring regions on rank 0 when the DFlash2 drafter is resident).
 fn regions_of(
     rk: &Rank<'_, '_>,
     slot: u32,
@@ -197,27 +210,43 @@ fn regions_of(
     gdn_at: usize,
     ple_at: usize,
 ) -> anyhow::Result<Vec<Vec<(u64, u64)>>> {
-    if !rk.pools.ix_paged {
-        return regions(&rk.pools, slot, len, gdn_at, ple_at, IxView::Rows(None));
+    let mut out = if !rk.pools.ix_paged {
+        regions(&rk.pools, slot, len, gdn_at, ple_at, IxView::Rows(None))?
+    } else {
+        let kv = rk
+            .pools
+            .kvt
+            .as_ref()
+            .context("a paged store without the tier")?;
+        let k = kv.borrow();
+        let ix = k.ix.as_ref().context("the paged index pool")?;
+        let row = ix.row(slot).to_vec();
+        let pad = ix.pad();
+        drop(k);
+        regions(
+            &rk.pools,
+            slot,
+            len,
+            gdn_at,
+            ple_at,
+            IxView::Rows(Some((&row, pad))),
+        )?
+    };
+    if let Some(d) = rk.df2.as_ref() {
+        out.extend(d.kv_regions(slot, len)?);
     }
-    let kv = rk
-        .pools
-        .kvt
-        .as_ref()
-        .context("a paged store without the tier")?;
-    let k = kv.borrow();
-    let ix = k.ix.as_ref().context("the paged index pool")?;
-    let row = ix.row(slot).to_vec();
-    let pad = ix.pad();
-    drop(k);
-    regions(
-        &rk.pools,
-        slot,
-        len,
-        gdn_at,
-        ple_at,
-        IxView::Rows(Some((&row, pad))),
-    )
+    Ok(out)
+}
+
+/// QW4-DF2-P2: locate the owning `DevicePtr` and byte offset for a device address belonging to
+/// either the target pools or the resident DFlash2 drafter's KV rings.
+fn owner_of<'a>(
+    rk: &'a Rank<'_, '_>,
+    addr: u64,
+) -> anyhow::Result<(&'a saber_hip::DevicePtr, u64)> {
+    rk.pools
+        .owner(addr)
+        .or_else(|e| rk.df2.as_ref().and_then(|d| d.owner(addr)).ok_or(e))
 }
 
 /// The segments of logical regions in byte order (the snapshot's flat region stream).
@@ -314,13 +343,14 @@ impl Pcache {
         model: String,
         max_ctx: u32,
         max_chunk: u32,
+        extra_regs: u64,
         opts: PcacheOpts,
         tree: Option<TreeOpts>,
     ) -> anyhow::Result<Pcache> {
         std::fs::create_dir_all(dir).with_context(|| format!("{}", dir.display()))?;
         let cache = PromptCache::open(dir, budget)
             .with_context(|| format!("--fn-kv-pcache-gib: the cache at {}", dir.display()))?;
-        let bytes = staging_bytes(pools, max_ctx, max_chunk);
+        let bytes = staging_bytes(pools, max_ctx, max_chunk, extra_regs);
         let bounce = hip.host_malloc(BOUNCE as u64)?;
         Ok(Pcache {
             cache: Arc::new(Mutex::new(cache)),
@@ -491,13 +521,22 @@ fn block_set_bb(rk: &Rank<'_, '_>) -> anyhow::Result<usize> {
 /// pages + every region + the header with the drafter's stash; the pages at bf16's `BB`, an upper
 /// bound under fp8).
 #[must_use]
-pub(super) fn staging_bytes(pools: &Pools, max_ctx: u32, max_chunk: u32) -> u64 {
+pub(super) fn staging_bytes(pools: &Pools, max_ctx: u32, max_chunk: u32, extra_regs: u64) -> u64 {
     let regs: u64 = regions(pools, 0, max_ctx, 0, 0, IxView::Sizes)
-        .map_or(0, |r| flat(&r).iter().map(|x| x.1).sum());
-    let kv = u64::from(max_chunk.div_ceil(PAGE_TOKENS) + 2)
-        * u64::from(super::super::looped::total_qsa(pools.passes))
-        * super::super::kvwire::BB;
-    hdr_len(super::W as usize * 2) as u64 + kv + regs
+        .map_or(0, |r| flat(&r).iter().map(|x| x.1).sum())
+        + extra_regs;
+    let qsa_layers = if pools.passes > 1 {
+        super::super::looped::total_qsa(pools.passes)
+    } else {
+        crate::flashnext::kvwire::geo_kv_layers()
+    };
+    let set_bb = pools
+        .kvt
+        .as_ref()
+        .map_or(0, |k| k.borrow().block_set_bytes())
+        .max(u64::from(qsa_layers) * super::super::kvwire::BB);
+    let kv = u64::from(max_chunk.div_ceil(PAGE_TOKENS) + 2) * set_bb;
+    hdr_len(super::geo_w() as usize * 2) as u64 + kv + regs
 }
 
 /// FN45c3: the `<|im_start|>` id of the checkpoint's `tokenizer.json` (None: no such token, no
@@ -647,8 +686,25 @@ impl Header {
     }
 }
 
+/// QW4-KV8b: `regs` with every segment longer than `cap` cut into consecutive pieces of at most
+/// `cap` bytes (same bytes, same order: the snapshot's flat region stream is unchanged). A 1M
+/// prompt's paged index store is one run of ~38k pages (38 MiB) -- past the 16 MiB bounce.
+fn bounce_pieces(regs: &[(u64, u64)], cap: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::with_capacity(regs.len());
+    for &(a, n) in regs {
+        let mut o = 0;
+        while o < n {
+            let m = (n - o).min(cap);
+            out.push((a + o, m));
+            o += m;
+        }
+    }
+    out
+}
+
 /// FN45c3: the device regions between the pools and the pageable `snap` at `at`, through the
-/// pinned bounce in groups (D2H when `h2d` is false).
+/// pinned bounce in groups (D2H when `h2d` is false; QW4-KV8b: a segment past the bounce moves
+/// in bounce-sized pieces).
 fn move_regions_bounced(
     rk: &Rank<'_, '_>,
     bounce: &mut PinnedBuf,
@@ -657,6 +713,8 @@ fn move_regions_bounced(
     regs: &[(u64, u64)],
     h2d: bool,
 ) -> anyhow::Result<usize> {
+    let pieces = bounce_pieces(regs, BOUNCE as u64);
+    let regs = &pieces[..];
     let mut o = at;
     let mut i = 0;
     while i < regs.len() {
@@ -704,7 +762,11 @@ fn move_kv_bounced(
     // FN68b: the tier's page bytes at the boot's dtype (bf16 = `kvwire::BB`, fp8 = half);
     // FN68d: each layer's own (the MTP layer's twin at its dtype), layer-major;
     // Looped Flash-Next: includes the 4*(T-1) extra core QSA layers before MTP.
-    let q = super::super::looped::total_qsa(rk.pools.passes) as usize;
+    let q = if rk.pools.passes > 1 {
+        super::super::looped::total_qsa(rk.pools.passes) as usize
+    } else {
+        crate::flashnext::kvwire::geo_kv_layers() as usize
+    };
     let lbb: Vec<usize> = {
         let k = kv.borrow();
         (0..q as u32).map(|l| k.layer_bb(l) as usize).collect()
@@ -749,7 +811,7 @@ fn move_regions(
     let mut jobs = Vec::with_capacity(regs.len());
     let mut o = at;
     for &(a, n) in regs {
-        let (d, off) = rk.pools.owner(a)?;
+        let (d, off) = owner_of(rk, a)?;
         ensure!(o + n as usize <= buf.len(), "the snapshot buffer");
         jobs.push(Job::MemcpyPinned {
             dev: d,
@@ -994,11 +1056,14 @@ pub(super) fn probe(
             |k, t| c.get(k).is_some_and(|e| e.tokens == t),
         )
     };
+    let Some(peer) = rk.peer.as_ref() else {
+        return Ok(mine.into_iter().next());
+    };
     let mut b = Vec::with_capacity(mine.len() * 4);
     for (t, _) in &mine {
         b.extend_from_slice(&t.to_le_bytes());
     }
-    let peer = rk.peer.exchange().xchg_bytes("fn.pcache.t", &b)?;
+    let peer = peer.exchange().xchg_bytes("fn.pcache.t", &b)?;
     let theirs: Vec<u32> = peer
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes(c.try_into().expect("4")))
@@ -1020,7 +1085,11 @@ pub(super) fn reload(
     let t0 = Instant::now();
     let (had, parsed) = read_drive(pc, lv, ids, &key);
     let ok = u8::from(parsed.is_some());
-    let peer = rk.peer.exchange().xchg_bytes("fn.pcache", &[ok])?;
+    let peer = if let Some(peer) = rk.peer.as_ref() {
+        peer.exchange().xchg_bytes("fn.pcache", &[ok])?
+    } else {
+        vec![ok]
+    };
     let Some((h, mine)) = parsed.filter(|_| peer.first() == Some(&1)) else {
         if had || peer.first() == Some(&1) {
             pc.fallbacks += 1;
@@ -1128,6 +1197,8 @@ pub struct TreeOpts {
     pub cuts: saber_mem::prefix_tree::CutRule,
     /// The LRFU lambda (the expert tier's).
     pub lambda: f64,
+    /// QW4-DF2-P2: true for Qwen4-35B-A3B (`qwen4chat` tight `<think>` + effort turn).
+    pub qwen4_chat: bool,
 }
 
 /// FN113: what the tree counted (`fnptree113`).
@@ -1338,10 +1409,12 @@ pub(super) struct Tree {
 impl Tree {
     /// The tier's pinned slab (`host_malloc`, FN106d) of `ram_bytes` rounded down to pages.
     pub fn open(hip: &HipThread, o: TreeOpts) -> anyhow::Result<Tree> {
-        let pages = (o.ram_bytes / TREE_PAGE) as u32;
+        let pages = u32::try_from(o.ram_bytes / TREE_PAGE)
+            .context("--fn-prefix-tree-ram-gib: page count overflow")?;
         ensure!(
-            pages >= 16,
-            "--fn-prefix-tree-ram-gib: at least 16 pages of 2 MiB"
+            (256..=4096).contains(&pages),
+            "--fn-prefix-tree-ram-gib: must be 0.5..=8 GiB per rank (256..=4096 pages of 2 MiB, \
+             got {pages} pages)"
         );
         let slab = hip.host_malloc(u64::from(pages) * TREE_PAGE)?;
         let words =
@@ -1352,7 +1425,11 @@ impl Tree {
             evs.push(hip.create_event(saber_hip::EventFlags::DisableTiming)?);
         }
         Ok(Tree {
-            law: CutLaw::qwen4_rule(o.min_gap, o.sys_min, o.cuts),
+            law: if o.qwen4_chat {
+                CutLaw::qwen4_chat_rule(o.min_gap, o.sys_min, o.cuts)
+            } else {
+                CutLaw::qwen4_rule(o.min_gap, o.sys_min, o.cuts)
+            },
             ram: RamTree::new(TREE_PAGE, pages, o.lambda),
             slab,
             hdrs: HashMap::new(),
@@ -1487,7 +1564,12 @@ fn kv_lbb(rk: &Rank<'_, '_>) -> anyhow::Result<Vec<usize>> {
         .as_ref()
         .context("the prefix tree needs the tiered KV")?;
     let k = kv.borrow();
-    Ok((0..super::super::looped::total_qsa(rk.pools.passes))
+    let q = if rk.pools.passes > 1 {
+        super::super::looped::total_qsa(rk.pools.passes)
+    } else {
+        crate::flashnext::kvwire::geo_kv_layers()
+    };
+    Ok((0..q)
         .map(|l| k.layer_bb(l) as usize)
         .collect())
 }
@@ -1572,7 +1654,7 @@ pub(super) fn tree_store(
     }
     let mut jobs = Vec::with_capacity(copies.len());
     for &(a, h, n) in &copies {
-        let (d, off) = rk.pools.owner(a)?;
+        let (d, off) = owner_of(rk, a)?;
         jobs.push(Job::MemcpyPinned {
             dev: d,
             dev_offset: off,
@@ -1754,8 +1836,10 @@ pub(super) fn end_copy(
     let tr = pc.tree.as_mut().context("the tree")?;
     let po = |pg: u32| u64::from(plan.pages[pg as usize]) * TREE_PAGE;
     // the MTP layer's three logical regions (`regions`: ring, ring positions, compressed keys)
-    // sit right before the PLE history, the last region
-    let nr = plan.lregs.len();
+    // sit right before the PLE history, followed (QW4-DF2-P2) by 2 * NL DF2 KV ring regions on
+    // rank 0 when DF2 is resident (DF2 rings ride the `drafter == false` target pass).
+    let df2_regs = rk.df2.as_ref().map_or(0, |_| 2 * crate::flashnext::df2::NL);
+    let nr = plan.lregs.len() - df2_regs;
     let mtp = (nr - 4)..(nr - 1);
     let kv = rk
         .pools
@@ -1786,7 +1870,7 @@ pub(super) fn end_copy(
             continue;
         }
         for (a, h, n) in piece_copies(segs, pcs, po) {
-            let (d, off) = rk.pools.owner(a)?;
+            let (d, off) = owner_of(rk, a)?;
             match runs.last_mut() {
                 Some(r) if std::ptr::eq(r.0, d) && r.1 + r.3 == off && r.2 + r.3 == h => {
                     r.3 += n;
@@ -2122,10 +2206,11 @@ pub(super) fn probe_piece(
         }
     }
     let mine = ram || pc.lock().get(key).is_some_and(|e| e.tokens == t);
-    let peer = rk
-        .peer
-        .exchange()
-        .xchg_bytes("fn.ptree.p", &[u8::from(mine)])?;
+    let peer = if let Some(peer) = rk.peer.as_ref() {
+        peer.exchange().xchg_bytes("fn.ptree.p", &[u8::from(mine)])?
+    } else {
+        vec![u8::from(mine)]
+    };
     Ok(mine && peer.first() == Some(&1))
 }
 
@@ -2161,10 +2246,11 @@ pub(super) fn tree_reload(
         None
     };
     let ok = ram.is_some() || drive.is_some();
-    let peer = rk
-        .peer
-        .exchange()
-        .xchg_bytes("fn.ptree.r", &[u8::from(ok)])?;
+    let peer = if let Some(peer) = rk.peer.as_ref() {
+        peer.exchange().xchg_bytes("fn.ptree.r", &[u8::from(ok)])?
+    } else {
+        vec![u8::from(ok)]
+    };
     if !(ok && peer.first() == Some(&1)) {
         if let Some(t) = pc.tree.as_mut() {
             t.c.fallbacks += 1;
@@ -2210,7 +2296,7 @@ pub(super) fn tree_reload(
         {
             let mut jobs = Vec::with_capacity(copies.len());
             for &(a, hoff, n) in &copies {
-                let (d, off) = rk.pools.owner(a)?;
+                let (d, off) = owner_of(rk, a)?;
                 jobs.push(Job::MemcpyPinned {
                     dev: d,
                     dev_offset: off,
@@ -2265,6 +2351,34 @@ pub(super) fn tree_reload(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn qw4kv8b_bounce_pieces_cut_a_long_segment_and_keep_the_byte_stream() {
+        let cap = super::BOUNCE as u64;
+        // the 1M needle's index run (38,912 pages of 1,024 B) between two small regions
+        let regs = [(0x1000, 256), (0x10_0000, 39_845_888), (0x900_0000, 24)];
+        let p = super::bounce_pieces(&regs, cap);
+        assert!(p.iter().all(|&(_, n)| n > 0 && n <= cap));
+        assert_eq!(p.len(), 5);
+        assert_eq!(p[1], (0x10_0000, cap));
+        assert_eq!(p[2], (0x10_0000 + cap, cap));
+        assert_eq!(p[3], (0x10_0000 + 2 * cap, 39_845_888 - 2 * cap));
+        // the same bytes in the same order: the pieces of each segment tile it exactly
+        let bytes = |v: &[(u64, u64)]| -> Vec<(u64, u64)> {
+            let mut e: Vec<(u64, u64)> = Vec::new();
+            for &(a, n) in v {
+                match e.last_mut() {
+                    Some(l) if l.0 + l.1 == a => l.1 += n,
+                    _ => e.push((a, n)),
+                }
+            }
+            e
+        };
+        assert_eq!(bytes(&p), bytes(&regs));
+        // segments at or under the bounce pass through unchanged
+        assert_eq!(super::bounce_pieces(&regs[..1], cap), regs[..1].to_vec());
+        assert_eq!(super::bounce_pieces(&[(8, cap)], cap), vec![(8, cap)]);
+    }
+
     #[test]
     fn lrd_a_system_prompt_that_changes_every_request_is_new_every_time() {
         use super::{TreeCounts, SYS_SEEN};
@@ -2755,8 +2869,8 @@ mod tests {
     fn the_pinned_bounce_is_all_the_cache_pins_and_holds_a_block_group() {
         assert_eq!(staging_bound(65_536, 8192), BOUNCE as u64);
         assert_eq!(staging_bound(10_240, 2048), BOUNCE as u64);
-        let one =
-            saber_mem::kv_tier::QSA_LAYERS as usize * super::super::super::kvwire::BB as usize;
+        let one = crate::flashnext::kvwire::geo_kv_layers() as usize
+            * super::super::super::kvwire::BB as usize;
         assert!(
             BOUNCE / one >= 64,
             "a bounce moves at least 64 blocks of every layer"

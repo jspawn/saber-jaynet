@@ -25,7 +25,6 @@ pub const FN_LEGACY_PACK: &str = "saber-packs/qwen38-flashnext-quark-ep2-trunk8"
 /// Flash-Next's agent-load defaults (`FN_AGENT_DEFAULTS=1`), in the launcher's order.
 pub const FN_AGENT_DEFAULTS: &[(&str, Option<&str>)] = &[
     ("--fn-kv-lazy", Some("1024")),
-    ("--fn-prefix-tree-ram-gib", Some("4.5")),
     ("--fn-prefill-yield", Some("1")),
     ("--fn-ring-idle", None),
     ("--fn-kv-admit-slab-tokens", Some("338592")),
@@ -661,7 +660,8 @@ mod tests {
             !line.contains("--fn-kv-lazy"),
             "the slab form drops the lazy pair"
         );
-        assert!(line.contains("--fn-prefix-tree-ram-gib 4.5"));
+        assert!(!line.contains("--fn-prefix-tree-ram-gib"));
+        assert!(line.contains("--fn-prefill-yield 1"));
     }
 
     #[test]

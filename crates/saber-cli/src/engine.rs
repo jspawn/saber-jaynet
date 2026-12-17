@@ -379,6 +379,7 @@ impl EngineArgs {
                 // upload, 64 plans and four captures happen between the socket opening and the first
                 // frame crossing it. Bounded all the same — that is the rule.
                 deadline_s: 600,
+                in_process: None,
             })
         } else {
             None
@@ -829,6 +830,13 @@ fn scheduler_config(
             buckets.push(Bucket::prefill(shape.rows, ctx_band, true));
         }
     }
+    // Q27-WAVE3 (`q27wv`): the pair's step -- two grid chunks, offered only with nothing
+    // decoding (the busy cap below) and only when filled (the fill rule below: no prompt's cut
+    // moves); the engine re-cuts it at the grid and pairs the lone sequence's.
+    let pair_top = f.pair_rows / 2;
+    if f.pair_rows > 0 {
+        buckets.push(Bucket::prefill(f.pair_rows, ctx_band, true));
+    }
     buckets.dedup();
     SchedulerConfig::for_mock(
         buckets,
@@ -864,7 +872,32 @@ fn scheduler_config(
             (!f.decode_bands.is_empty()).then_some(ragged_ceiling),
         );
         // C7: the fill rule over the engine's own rungs (0 = the padded law).
-        let prefill = c.prefill.clone().with_fill_above(fill_above);
+        let mut prefill = c.prefill.clone().with_fill_above(fill_above);
+        if pair_top > 0 {
+            let fill = if fill_above == 0 {
+                pair_top
+            } else {
+                fill_above.min(pair_top)
+            };
+            prefill = prefill
+                .with_fill_above(fill)
+                .with_busy_max(pair_top)
+                .with_pair_tail(f.pair_tail);
+            println!(
+                "Q27WV sched: a {}-row step (two grid chunks) only while nothing decodes and only \
+                 filled (Q27-AR partial B {}): 2983 -> {:?}, 4000 -> {:?}, 6000 -> {:?}, 32000 -> {:?}",
+                f.pair_rows,
+                if f.pair_tail > 0 {
+                    format!(">= {} rows (q27wt)", f.pair_tail)
+                } else {
+                    "off".to_owned()
+                },
+                prefill.cut(2983),
+                prefill.cut(4000),
+                prefill.cut(6000),
+                prefill.cut(32000)
+            );
+        }
         if fill_above > 0 {
             println!(
                 "prefillfill: rungs above {fill_above} row(s) are fill-only (C7): 4000 -> {:?}, \
@@ -3763,7 +3796,11 @@ pub fn gate(args: &GateArgs) -> anyhow::Result<usize> {
     // ---- the engine, with its shapes captured --------------------------------------------------
     // At TP=2 `start_tier` spawns rank 1 first: it has to be connecting while this rank listens.
     let (eargs, mut worker) = start_tier(&args.engine)?;
-    let (mut forward, ledger) = match saber_engine::spawn(eargs.config(), eargs.ledger(32)?) {
+    let mut ecfg = eargs.config();
+    if let Some(w) = worker.as_ref() {
+        w.attach_config(&mut ecfg);
+    }
+    let (mut forward, ledger) = match saber_engine::spawn(ecfg, eargs.ledger(32)?) {
         Ok(v) => v,
         Err(e) => {
             if let Some(w) = worker.take() {
@@ -7075,8 +7112,12 @@ pub fn gate(args: &GateArgs) -> anyhow::Result<usize> {
         let mut eager_args = args.engine.clone();
         eager_args.capture = false;
         let (eager_args, mut eager_worker) = start_tier(&eager_args)?;
+        let mut eager_cfg = eager_args.config();
+        if let Some(w) = eager_worker.as_ref() {
+            w.attach_config(&mut eager_cfg);
+        }
         let (mut eager, _ledger) =
-            match saber_engine::spawn(eager_args.config(), eager_args.ledger(32)?) {
+            match saber_engine::spawn(eager_cfg, eager_args.ledger(32)?) {
                 Ok(v) => v,
                 Err(e) => {
                     if let Some(w) = eager_worker.take() {
@@ -9741,7 +9782,10 @@ pub fn serve(args: &ServeArgs) -> anyhow::Result<()> {
     tier_args.vision_max_patches = args.vision_max_patches;
     tier_args.vision_lazy = args.vision_lazy && args.vision_max_patches > 0;
     let (eargs, mut worker) = start_tier(&tier_args)?;
-    let ecfg = eargs.config();
+    let mut ecfg = eargs.config();
+    if let Some(w) = worker.as_ref() {
+        w.attach_config(&mut ecfg);
+    }
     let (forward, ledger) = match saber_engine::spawn(ecfg, eargs.ledger(32)?) {
         Ok(v) => v,
         Err(e) => {
@@ -10360,8 +10404,16 @@ pub fn fail_rank1_after(spec: Option<&str>) -> anyhow::Result<u64> {
 /// command starts the tier and one stops it. [`Worker::stop`] is bounded at every step — SIGTERM, a
 /// deadline, SIGKILL, another deadline — because the failure that cost 2 h 55 m of a shared GPU lock
 /// on 2026-09-19 was a wait with nothing behind it.
+enum WorkerBackend {
+    Subprocess(std::process::Child),
+    InProcess {
+        join: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
+        leader_exchange: saber_engine::InProcessExchange,
+    },
+}
+
 struct Worker {
-    child: std::process::Child,
+    backend: WorkerBackend,
     port: u16,
     device: i32,
     /// Whether this worker has already been through [`Worker::shutdown`].
@@ -10717,7 +10769,7 @@ impl Worker {
             args.peer_device
         );
         Ok(Worker {
-            child,
+            backend: WorkerBackend::Subprocess(child),
             port,
             device: args.peer_device,
             reaped: false,
@@ -10726,16 +10778,103 @@ impl Worker {
         })
     }
 
+    /// Start rank 1 as an in-process thread (`SABER_ONE_PROC=1`) over `ThreadPairExchange` + direct
+    /// UVA P2P, eliminating Dense 27B's 2-5 blocking loopback TCP RTTs per decode step.
+    fn spawn_in_process(args: &EngineArgs) -> anyhow::Result<Worker> {
+        let (ex0, ex1) = saber_exec::one_proc_pair();
+        let leader_exchange = saber_engine::InProcessExchange(ex0);
+        let follower_exchange = saber_engine::InProcessExchange(ex1);
+        let mut follower = args.clone();
+        follower.rank = 1;
+        follower.follower = true;
+        follower.device = args.peer_device;
+        let mut fcfg = follower.config();
+        if let Some(p) = fcfg.peer.as_mut() {
+            p.in_process = Some(follower_exchange);
+        }
+        let fledger = follower.ledger(32)?;
+        let join = std::thread::Builder::new()
+            .name("saber-27b-rank1".to_owned())
+            .spawn(move || -> anyhow::Result<()> {
+                let res = saber_engine::run_worker(fcfg, fledger);
+                match res {
+                    Ok((facts, ledger)) => {
+                        println!(
+                            "worker         rank {} done (in-process): {} weights, {} MiB of device buffers, \
+                             {} collectives per step, {} MiB peer-visible, vram(rank {}) {} MiB reserved",
+                            facts.rank,
+                            facts.weights,
+                            facts.device_bytes >> 20,
+                            facts.collectives,
+                            facts.ipc_bytes >> 20,
+                            facts.rank,
+                            ledger.used(Pool::Vram(facts.rank)) >> 20
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        saber_serve::fatal::set(1, e.to_string());
+                        Err(e.into())
+                    }
+                }
+            })
+            .context("spawning in-process rank 1 thread")?;
+        println!(
+            "tier           TP=2 (SABER_ONE_PROC=1): rank 0 on HIP device {}, rank 1 thread on device {} \
+             (ThreadPairExchange + direct UVA P2P)",
+            args.device, args.peer_device
+        );
+        Ok(Worker {
+            backend: WorkerBackend::InProcess {
+                join: Some(join),
+                leader_exchange,
+            },
+            port: 0,
+            device: args.peer_device,
+            reaped: false,
+            watch: None,
+            asked_exit: None,
+        })
+    }
+
+    /// Attach the in-process peer exchange to the leader's [`EngineConfig`] when `SABER_ONE_PROC=1`.
+    fn attach_config(&self, cfg: &mut EngineConfig) {
+        if let WorkerBackend::InProcess {
+            leader_exchange, ..
+        } = &self.backend
+        {
+            if let Some(p) = cfg.peer.as_mut() {
+                p.in_process = Some(leader_exchange.clone());
+            }
+        }
+    }
+
     /// Has it died on its own? A rank that is gone is a tier that cannot step, and the leader should
     /// say so rather than block on a socket.
     fn check(&mut self) -> anyhow::Result<()> {
-        match self.child.try_wait().context("polling rank 1")? {
-            None => Ok(()),
-            Some(status) => bail!(
-                "rank 1 (device {}) exited {status} before the tier was done; the leader cannot \
-                 step alone",
-                self.device
-            ),
+        match &mut self.backend {
+            WorkerBackend::Subprocess(child) => match child.try_wait().context("polling rank 1")? {
+                None => Ok(()),
+                Some(status) => bail!(
+                    "rank 1 (device {}) exited {status} before the tier was done; the leader cannot \
+                     step alone",
+                    self.device
+                ),
+            },
+            WorkerBackend::InProcess { join, .. } => {
+                if join.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
+                    let h = join.take().expect("finished handle");
+                    match h.join() {
+                        Ok(Ok(())) => bail!(
+                            "rank 1 thread (device {}) exited early before the tier was done",
+                            self.device
+                        ),
+                        Ok(Err(e)) => bail!("rank 1 thread (device {}) failed: {e:#}", self.device),
+                        Err(_) => bail!("rank 1 thread (device {}) panicked", self.device),
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -10773,12 +10912,25 @@ impl Worker {
         if let Some(w) = &self.watch {
             w.disarm();
         }
+        let child = match &mut self.backend {
+            WorkerBackend::Subprocess(c) => c,
+            WorkerBackend::InProcess { join, .. } => {
+                return match join.take() {
+                    None => "rank 1 thread already joined".to_owned(),
+                    Some(h) => match h.join() {
+                        Ok(Ok(())) => "rank 1 thread exited cleanly".to_owned(),
+                        Ok(Err(e)) => format!("rank 1 thread failed: {e:#}"),
+                        Err(_) => "rank 1 thread panicked".to_owned(),
+                    },
+                };
+            }
+        };
         // The leader's engine thread has already sent `Command::Stop` by the time this runs (the
         // engine's Drop joins that thread), so in the healthy case rank 1 is already on its way out
         // and this is the wait for it.
         let deadline = Instant::now() + stop;
         loop {
-            match self.child.try_wait() {
+            match child.try_wait() {
                 Ok(Some(status)) => {
                     self.asked_exit = Some(status);
                     return format!("rank 1 exited {status}");
@@ -10791,12 +10943,12 @@ impl Worker {
             }
         }
         // FN73: the leader kills it now: that exit is not a rank failure (disarmed above)
-        let _ = self.child.kill();
+        let _ = child.kill();
         let hard = Instant::now() + kill;
         while Instant::now() < hard {
             // `wait`, not just `kill`: a killed child that is never waited on is a zombie, and a
             // zombie still owns its pid. This is the reap.
-            if let Ok(Some(status)) = self.child.try_wait() {
+            if let Ok(Some(status)) = child.try_wait() {
                 return format!("rank 1 ignored the stop for {stop:?} and was killed ({status})");
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -10866,6 +11018,10 @@ fn start_tier(args: &EngineArgs) -> anyhow::Result<(EngineArgs, Option<Worker>)>
     };
     leader.follower = false;
     leader.rank = 0;
+    if saber_exec::one_proc_requested() {
+        let worker = Worker::spawn_in_process(&leader)?;
+        return Ok((leader, Some(worker)));
+    }
     let worker = Worker::spawn(&leader, leader.peer_port)?;
     Ok((leader, Some(worker)))
 }
@@ -10925,13 +11081,13 @@ pub fn worker(args: &WorkerArgs) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod worker_tests {
-    use super::{Worker, WORKER_KILL, WORKER_STOP};
+    use super::{Worker, WorkerBackend, WORKER_KILL, WORKER_STOP};
     use std::time::{Duration, Instant};
 
     /// A `Worker` around a child this test owns, so the reap can be exercised without a card.
     fn wrap(child: std::process::Child) -> Worker {
         Worker {
-            child,
+            backend: WorkerBackend::Subprocess(child),
             port: 0,
             device: 1,
             reaped: false,

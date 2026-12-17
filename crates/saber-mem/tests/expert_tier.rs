@@ -695,3 +695,49 @@ fn layer_caps_shape_the_inserts_and_none_is_today() {
     };
     assert_eq!(format!("{:?}", go(false)), format!("{:?}", go(true)));
 }
+
+/// QW4-WP1 (N3): a model whose routed experts ALL fit in VRAM (Qwen4-35B-A3B: 10,240 half records
+/// a rank) runs the tier complete-in-VRAM with 0 RAM slots -- every record VRAM-resident at boot
+/// (with and without a profile), no RAM read, no NVMe read, no LRU move on any step.
+#[test]
+fn qw4_complete_in_vram_with_zero_ram_slots() {
+    for rank in [0, 1] {
+        let (_p, xt) = synth(rank, "qw4vram");
+        let prof = RouteProfile {
+            counts: (0..LAYERS)
+                .map(|l| {
+                    (0..2 * EXPERTS)
+                        .map(|e| u64::from((e * 7 + l) % 5))
+                        .collect()
+                })
+                .collect(),
+            source: "qw4-test".into(),
+            tokens: 1,
+        };
+        for profile in [None, Some(&prof)] {
+            let (mut tier, mut mv) = tier_and_mover(&xt, params(LAYERS * EXPERTS, 0), profile);
+            assert!(tier.complete(), "every record in VRAM");
+            assert!(tier
+                .placements()
+                .iter()
+                .all(|p| matches!(p, Placement::Vram(_))));
+            let mut g = Lcg(0x9a4 + u64::from(rank));
+            let trace: Vec<_> = (0..40).map(|s| step_routes(&mut g, 1 + s % 8)).collect();
+            let tot = run_steps(&mut tier, &mut mv, &xt, &trace, true).unwrap();
+            assert_eq!((tot.ram, tot.nvme), (0, 0), "every route resident");
+            let (paths, moves) = tier.totals();
+            assert_eq!(paths.routed(), tot.routed());
+            assert_eq!(moves.inserts, 0, "nothing to promote");
+            assert_eq!(mv.nvme_reads, 0);
+        }
+        // More VRAM slots than records is refused by name (the ledger caps the slots).
+        assert!(ExpertTier::new(
+            xt.header(),
+            params(LAYERS * EXPERTS + 1, 0),
+            None,
+            VRAM_BASE,
+            RAM_BASE
+        )
+        .is_err());
+    }
+}

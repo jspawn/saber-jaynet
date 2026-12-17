@@ -41,6 +41,7 @@ pub mod occamy;
 pub mod p27d;
 pub mod paro;
 pub mod producer;
+pub mod qw4;
 pub mod qwen4;
 pub mod race_digest;
 pub mod rules;
@@ -85,7 +86,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// to the plan input hash, and every record went on binding the variant the old policy chose. The
 /// list is now derived from the directory by a test rather than by memory (docs/LEDGER.md, I17).
 #[must_use]
-pub fn committed_rule_tables() -> [(&'static str, &'static str); 12] {
+pub fn committed_rule_tables() -> [(&'static str, &'static str); 14] {
     [
         ("mxfp4_gfx1201.toml", rules::PROD_RULES_TEXT),
         ("saber_gfx1201.toml", saber::PROD_RULES_TEXT),
@@ -103,6 +104,10 @@ pub fn committed_rule_tables() -> [(&'static str, &'static str); 12] {
         // FN10: Flash-Next's attention split law + route forms and the grouped MTP-expert split
         // rows, keyed only to `flashnext_attn` / `flashnext_moe` (no 27B route re-keys).
         ("flashnext_attn_gfx1201.toml", fn6::PROD_ATTN_RULES_TEXT),
+        // QW4-WP2c: Qwen4-35B-A3B's rows (HC + bf16 bands at hidden 2,048 / rank 256; the split law at
+        // GQA 8), their own tables keyed to the `_qw4` / `_g8` objects: no Flash-Next or 27B route re-keys.
+        ("flashnext_qw4_gfx1201.toml", flashnext::QW4_RULES_TEXT),
+        ("flashnext_attn_g8_gfx1201.toml", fn6::G8_ATTN_RULES_TEXT),
     ]
 }
 
@@ -183,6 +188,9 @@ pub fn rule_table_for_plugin(plugin: &str) -> Option<&'static str> {
         // FN57: the step's seam pick on the card (top-64 a row by the bf16 key law). No policy row
         // binds it: one workgroup a row is its declared geometry.
         "flashnext_pick" => "noop_gfx1201.toml",
+        // FN-STACK2: the seam pick's register-resident twin (`--fn-pick-reg on`); one workgroup a
+        // row (1,024 threads) is its declared geometry.
+        "flashnext_pick2" => "noop_gfx1201.toml",
         // FN119: the device-resident step's sampler + acceptance twin (`--fn-device-step check`).
         // No policy row binds it: one workgroup a sequence, one wave a row.
         "flashnext_dstep" => "noop_gfx1201.toml",
@@ -216,6 +224,18 @@ pub fn rule_table_for_plugin(plugin: &str) -> Option<&'static str> {
         // FN61c: the W8 trunk's output-stride cells (dflash_gemm's / FN5's bodies + an ldc). No
         // policy row binds them: the executor names them under `--fn-trunk w8`.
         "flashnext_trunk8" | "flashnext_trunk8p" | "flashnext_trunk8r" => "noop_gfx1201.toml",
+        // I8-TRUNK-B1 / QW4-W2: rotated int8 trunk iu8 twins + multi-row prefill tiles.
+        "flashnext_trunk8i" | "flashnext_trunk8ip" => "noop_gfx1201.toml",
+        // I8-TRUNK-B4: family 1's GDN-half twin writing the rotated int8 row (its own object).
+        "flashnext_trunk8i_f1" => "noop_gfx1201.toml",
+        // I8-TRUNK-B5: family 7's twin writing the rotated int8 row (its own object).
+        "flashnext_attnfuse_r8" => "noop_gfx1201.toml",
+        // I8-TRUNK-B6: the had_128 block-rotation twins (each its own object, `--fn-i8r-rot had128`).
+        // I8-TRUNK-B7: the had_128 in-staging in-projection (its own object).
+        "flashnext_trunk8i_b128"
+        | "flashnext_attnfuse_r8b"
+        | "flashnext_gdn_fc_r8b"
+        | "flashnext_trunk8i_s128" => "noop_gfx1201.toml",
         // FN108: the HC mix with the mixing matrices at fp8 (`--fn-trunk w8-hc8[-head]`): the
         // executor renames the planned v2 symbol `<sym>_h8`; no policy row binds them.
         "flashnext_hc8" => "noop_gfx1201.toml",
@@ -225,8 +245,20 @@ pub fn rule_table_for_plugin(plugin: &str) -> Option<&'static str> {
         // FN131: the fp8-mixer HC down at the decode forms re-tiled by phase; the executor names
         // them under `--fn-hc-down split`.
         "flashnext_hc131" => "noop_gfx1201.toml",
+        // FN179: the lean prefill HC down (the dq down at 64-row blocks, two workgroups a WGP);
+        // the executor names it under `--fn-prefill-hc-down lean`.
+        "flashnext_hc179" => "noop_gfx1201.toml",
         // FN141: the drained-ring twins; the executor names them under `--fn-k141`.
         "flashnext_hc141" | "flashnext_t8141" => "noop_gfx1201.toml",
+        // QW4-WP2b: the HC objects at Qwen4-35B-A3B's geometry (`flashnext::hcgeom::QWEN4`; the same
+        // sources with FN_GEOM_QW4). QW4-WP2c: the bf16 parent's launch rows are Qwen4's table (as
+        // `flashnext_hc` -> Flash-Next's); the twins stay on the instrument table like their parents.
+        "flashnext_hc_qw4" => "flashnext_qw4_gfx1201.toml",
+        "flashnext_hc8_qw4"
+        | "flashnext_hc8p_qw4"
+        | "flashnext_hc131_qw4"
+        | "flashnext_hc141_qw4"
+        | "flashnext_hc179_qw4" => "noop_gfx1201.toml",
         // FN164: the out / o W8 GEMM with the mixer-out all-reduce fused into its epilogue; the
         // executor names them under `--fn-mixer-ar-push`.
         "flashnext_t8far" => "noop_gfx1201.toml",
@@ -289,6 +321,24 @@ pub fn rule_table_for_plugin(plugin: &str) -> Option<&'static str> {
         "ink_p61" => "noop_gfx1201.toml",
         // INK62: byte-equal NVFP4 MoE prefill GEMM schedules (pipelined slab, 64 x 256 tile).
         "ink_p62" => "noop_gfx1201.toml",
+        // INKL1: the NVFP4 MoE back half in two launches (gate_up + SwiGLU, down + combine + push).
+        "ink_l1" => "noop_gfx1201.toml",
+        // INK-GEMV: the 8-bit trunk GEMVs with branchless staging + counted waits (byte-equal twins).
+        "ink_gv" => "noop_gfx1201.toml",
+        // INK-GEMV2: the 8-bit trunk GEMVs with the row chains split across lane groups (byte-equal twins).
+        "ink_g2" => "noop_gfx1201.toml",
+        // FN-MQFLAT: the INKL1 back half on GLOBAL weight addressing (byte-equal twins).
+        "ink_l1mq" => "noop_gfx1201.toml",
+        // INK-NUM: the prefill numerics study twins (8-bit attention, per-row W8A8 activations).
+        "ink_num" => "noop_gfx1201.toml",
+        // INK-FAR: the restaged prefill attention (byte-equal twins of ink_fa35_wm128).
+        "ink_far" => "noop_gfx1201.toml",
+        // INK-ROT: the rotated per-row activation quantizers (block Hadamard + one scale a row).
+        "ink_rot" => "noop_gfx1201.toml",
+        // INK-MSG: the prefill message gate in one launch (byte-equal to its 3-launch chain).
+        "ink_msg" => "noop_gfx1201.toml",
+        // DMA-WIRE: the DMA wire's c16 round / fold / slab-aware sconv consumer (byte-equal to xw55_c16).
+        "ink_dw" => "noop_gfx1201.toml",
         // INK55 task C: the key-split prefill attention (global layers, late chunks; a numerics arm).
         "ink_fa55" => "noop_gfx1201.toml",
         // INK54: the row-shared split-key verify attention (byte-equal to ink_ks49_part's rows).
@@ -311,6 +361,9 @@ pub fn rule_table_for_plugin(plugin: &str) -> Option<&'static str> {
         "ink_dr6" => "noop_gfx1201.toml",
         // INK48: the DFlash2 drafter's glue (context ring, convs, windowed attention, top 16, walk).
         "ink_df2" => "noop_gfx1201.toml",
+        // QW4-DFP-A2: the Qwen4 DFlash2 drafter glue (`flashnext::df2`), never a plan row.
+        "qw4_df2" => "noop_gfx1201.toml",
+        "qw4_df2_tp2" => "noop_gfx1201.toml",
         // INK18: ink_xsd / ink_xsdc with the pushed-window loads after one acquire.
         "ink_xl" => "noop_gfx1201.toml",
         // INK12: the block drafter's bodies + the verify's conv-state rollback (hist / commit).
@@ -318,18 +371,61 @@ pub fn rule_table_for_plugin(plugin: &str) -> Option<&'static str> {
         // MACFN9: the MACaQ prefill tiles (tools/gen_macfn9_pf.py); the executor names the cached-W
         // tm4 pair under `--fn-macaq-prefill wc`.
         "moe_macfn9" => "noop_gfx1201.toml",
+        "moe_mqflat" => "noop_gfx1201.toml",
+        // TQD-B: the tqd4 expert bodies + route glue (tools/gen_tqd4.py); named by the Flash-Next
+        // emitter on a Qwen4 tag-4 pack.
+        "tqd4" => "noop_gfx1201.toml",
+        // TQD-D: the tqd4 fused back half (tools/gen_tqd4_back.py); named by the Flash-Next emitter
+        // on a Qwen4 tag-4 pack under the fused train.
+        "tqd4_back" => "noop_gfx1201.toml",
+        // FITQ-I2: the generic-by-code twins (tools/gen_tqdmix.py); named by a tag-5 boot only
+        "tqdmix"
+        | "tqdmix_back"
+        | "tqd46"
+        | "tqd46_back"
+        | "exl3_moe"
+        | "exl3_moe_back"
+        | "exl3_mul1"
+        | "exl3_mul1_back"
+        | "exl3_k4"
+        | "exl3_k4_back" => "noop_gfx1201.toml",
+        // Multi-rot_in FITQ expert glue (rot_in in {128, 512} cross-rank H512 butterfly).
+        "tqd_rot" => "noop_gfx1201.toml",
         // FN124: the fp8-KV QSA gather prefill with the wave-uniform masked sub-tile skip (+ the
         // twin's control and comparator); the executor names it under `--fn-prefill-tiles qsa`.
         "flashnext_qsa124" => "noop_gfx1201.toml",
         // FN128: the QSA selection re-tiled for the decode / verify forms (top-k, union, score);
         // the executor names them under `--fn-sel128`.
         "flashnext_qsa128" => "noop_gfx1201.toml",
+        // QW4-WP2a: the Qwen4-35B-A3B twins (`saber_kernels::qw4`): FN6 / FN19 / FN68 / FN124's
+        // attention at GQA 8 and FN19's union at a 64-row CTA; a qwen4_moe executor names them by
+        // `QwGeom::resolve_symbol` / `qw4::union_symbol`. QW4-WP2c: the decode split law + forms at GQA 8
+        // are the g8 table's rows (as `flashnext_attn` -> FN10's); the union has no policy row.
+        "flashnext_attn_g8" => "flashnext_attn_g8_gfx1201.toml",
+        "flashnext_qsa_g8" => "noop_gfx1201.toml",
+        // ---- QW4-WP2a2 (MoE): the route / front / combine / MACaQ back-half twins at 256 experts / top-8 / H 2048 /
+        // IH 256 (`qw4::MOE_TWINS` / `MOE_EXTRAS`); named by a qwen4_moe executor, no policy row binds them (WP2c's).
+        "moe_route_q4" | "moe_route163_q4" | "moe_macfn7_q4" => "noop_gfx1201.toml",
+        // ---- end QW4-WP2a2
+        // QW4-WP2a3: the H-2048 glue / PLE / MTP / draft / couple / ahead twins (`qw4::glue_symbol`).
+        "flashnext_glue_h2048" | "flashnext_draft_h2048" => "noop_gfx1201.toml",
+        // QW4-WP2d: FN119's walk at WMAX 8 (`qw4::walk_symbol`) and FN164's push GEMV at H 2048
+        // (`qw4::t8far_symbol`).
+        "flashnext_dstep_w8" | "flashnext_t8far_h2048" => "noop_gfx1201.toml",
         // ATTN-OPT-3: the attention-neighbour launch fusions (the QSA front, the combine + gate +
         // quant); the executor names them under `--fn-fuse f6` / `f7`.
         "flashnext_attnfuse" => "noop_gfx1201.toml",
         // FN68: the fp8-KV attention / gather / append objects (`--fn-kv-dtype fp8`). No policy
         // row binds them: the executor swaps the bf16kv symbol for its fp8kv twin by name.
         "flashnext_attn_kv8" | "flashnext_qsa_attn_kv8" | "flashnext_glue_kv8" => {
+            "noop_gfx1201.toml"
+        }
+        // Calibration-free online per-64-dim symmetric INT8 KV cache (`--fn-kv-dtype int8`).
+        "flashnext_attn_g8_kvi8"
+        | "flashnext_attn_g8_tree"
+        | "flashnext_glue_kvi8"
+        | "flashnext_attnfuse_kvi8"
+        | "qw4_tree_commit" => {
             "noop_gfx1201.toml"
         }
         // FN10: the attention's split law / route forms and the grouped MTP-expert split rows are
@@ -360,7 +456,11 @@ pub fn rule_table_for_plugin(plugin: &str) -> Option<&'static str> {
         p if p.starts_with("mxfp4_") => "mxfp4_gfx1201.toml",
         "occamy_attn" | "occamy_moe" => "occamy_gfx1201.toml",
         "qwen4_hc" | "qwen4_ple" | "qwen4_qsa_attn" | "qwen4_dflash" => "noop_gfx1201.toml",
+        "kolibri_attn" | "kolibri_attn_t32" | "kolibri_spike" | "ripple_draft"
+        | "ripple_spike" => "noop_gfx1201.toml",
         "saber_attn_ragged" => "saber_ragged_gfx1201.toml",
+        // Q27-WAVE2: the DMA-wire halves of the wht6 one-shot (named by `saber::ar_dw6_form`).
+        "saber_ar_dw6s" => "noop_gfx1201.toml",
         p if p.starts_with("saber_") => "saber_gfx1201.toml",
         p if p.starts_with("dflash_") => "dflash_gfx1201.toml",
         // CMP27F: the fp8 head's one-pass 64-row tile is a route of the dflash head rules
@@ -564,6 +664,11 @@ pub mod prebuilt {
             "saber_ar_wht_split.hsaco",
             "saber_ar_split_2rank_wht6_bf16_push_nb",
         ),
+        // Q27-WAVE2: the wht6 prefill reduce's DMA-wire halves (`tools/gen_q27wave.py`): the
+        // one-shot's push / reduce bodies with DMA-WIRE2's waits inside. Its own code object
+        // (`saber_ar_wht` keeps its bytes); bound by the engine's `q27dw` leg
+        // (`saber::ar_dw6_form`), never by a registry row.
+        ("saber_ar_dw6s.hsaco", "sar_dw6_decode_dw"),
         // G5: the folded prefill tile at mid-M heights (320 / 160 / 192 rows). Its own code object
         // for row 3's reason: `mxfp4_gemm_folded` keeps its bytes, and no committed registry row
         // binds these symbols -- `[[folded_mt]]` does, under the `folded_mt` knob.
@@ -715,6 +820,9 @@ pub mod prebuilt {
         // rank's vocabulary half in the host seam's total order (the bf16 key law, lower index on
         // a tie). Saber's own integer law; no 27B plan binds it.
         ("flashnext_pick.hsaco", "fn_pick_top64_bf16"),
+        // Flash-Next (FN-STACK2, `--fn-pick-reg on`): the seam pick's register-resident twin (1,024
+        // threads a row, the row read once); byte-equal to its parent by the total-order law.
+        ("flashnext_pick2.hsaco", "fn_pick_top64_bf16_r"),
         // Flash-Next (FN119, `--fn-device-step check`): the host sampler's draw + F40's walk on the
         // card, op for op (glibc's expf ported, the noise's f32 rounding guarded); its own object.
         ("flashnext_dstep.hsaco", "fn119_draw_walk"),
@@ -790,15 +898,87 @@ pub mod prebuilt {
         // group; each byte-equal to its `flashnext_qsa` parent. Its own object so the parent keeps
         // its bytes.
         ("flashnext_qsa128.hsaco", "fn128_qsa_topk512_k16"),
+        // QW4-WP2a (`saber_kernels::qw4`): the Qwen4-35B-A3B twins -- FN6 / FN19 / FN68 / FN124's
+        // attention + QSA gather instantiations at GQA 8 (tools/gen_qw4_attn.py) and FN19's union at
+        // a 64-row CTA (tools/gen_qw4_qsa.py); their own objects so every Flash-Next object keeps
+        // its bytes. Nothing in the Flash-Next or 27B plans binds them.
+        (
+            "flashnext_attn_g8.hsaco",
+            "fn_attn_prefill_h256_gqa8_bf16kv",
+        ),
+        ("flashnext_qsa_g8.hsaco", "fn_qsa_union_r64"),
+        // ---- QW4-WP2a2 (MoE, `saber_kernels::qw4::MOE_TWINS`): tools/gen_qw4_moe.py's twins of moe_route /
+        // moe_route163 / moe_macfn7 at Qwen4's dims; their own objects so the parents keep their bytes.
+        ("moe_route_q4.hsaco", "moe_route_topk8_sort_e256"),
+        ("moe_route163_q4.hsaco", "fn163_route_nt1024_e256_topk8"),
+        (
+            "moe_macfn7_q4.hsaco",
+            "macfn7_back_h2_gu1_dn1_h2048_ih256_topk8",
+        ),
+        // ---- end QW4-WP2a2
+        // QW4-WP2a3 (`saber_kernels::qw4::glue_symbol`): FN6 / FN22 / FN33 / FN86d / LR-N / FN119's
+        // H-carrying glue and draft kernels at H 2048 (tools/gen_qw4_glue.py); own objects, every
+        // Flash-Next object keeps its bytes. Nothing in the Flash-Next or 27B plans binds them.
+        ("flashnext_glue_h2048.hsaco", "fn_ple_gate_x_h2048"),
+        ("flashnext_draft_h2048.hsaco", "fn_draft_pack_h2048"),
+        // QW4-WP2d: FN119's walk at verify widths up to 8 (tools/gen_qw4_dstep.py) and FN164's
+        // push GEMV at H 2048 (tools/gen_qw4_t8far.py); own objects, every Flash-Next object keeps
+        // its bytes. Nothing in the Flash-Next or 27B plans binds them.
+        ("flashnext_dstep_w8.hsaco", "fn119_draw_walk_w8"),
+        (
+            "flashnext_t8far_h2048.hsaco",
+            "fn164_far_fn111_t8_a8w8_n64_ldc_h2048",
+        ),
         // Flash-Next (ATTN-OPT-3, `--fn-fuse f6` / `f7`): the QSA layer's front (q/k norm + rope,
         // the indexer, the KV / ring append) as one launch and the split-KV combine + family 1's
         // gate + act quant as one launch; each byte-equal to its chain. Its own object so the
         // parents keep their bytes.
         ("flashnext_attnfuse.hsaco", "fn_attnfuse_front_h256_fp8"),
+        // Calibration-free online per-64-dim symmetric INT8 KV cache (`--fn-kv-dtype int8`).
+        ("flashnext_glue_kvi8.hsaco", "fn_kv_append_ring_h256_i8"),
+        ("flashnext_attnfuse_kvi8.hsaco", "fn_attnfuse_front_h256_i8"),
+        (
+            "flashnext_attn_g8_kvi8.hsaco",
+            "fn_attn_decode_h256_gqa8_i8kv_nw4",
+        ),
+        (
+            "flashnext_attn_g8_tree.hsaco",
+            "qw4_attn_decode_anc16_h256_gqa8_i8kv_nw8",
+        ),
+        ("qw4_tree_commit.hsaco", "qw4_tree_kv_compact"),
         // Flash-Next (FN61g): the drafter's exact rerank scored from the preshuffled W8 head
         // (each candidate column the W8 head GEMM's logit bit for bit); its own object so the W8
         // GEMMs keep their bytes.
         ("flashnext_trunk8r.hsaco", "fn_t8r_a8w8_gather_m16n64"),
+        // I8-TRUNK-B1: the rotated int8 (FITQ plain8) trunk's iu8 twins + the rotation producer
+        // (card oracle tools/capture/i8tb/i8tb_gate.py); its own object so the fp8 parents keep their bytes.
+        ("flashnext_trunk8i.hsaco", "fn_t8i_a8w8_bs128_ldc"),
+        ("flashnext_trunk8ip.hsaco", "fn_t8ip_a8w8_p4w8_ldc"),
+        // I8-TRUNK-B4: family 1's GDN-half twin (gated norm + the rotated int8 row); its own object so
+        // `flashnext_trunk8i`'s bodies keep their bytes.
+        ("flashnext_trunk8i_f1.hsaco", "fn_gdn_norm_r8_sig_t256"),
+        // I8-TRUNK-B5: family 7's twin (combine + gate + the rotated int8 row); its own object so
+        // `flashnext_attnfuse`'s shipped symbols keep their bytes.
+        (
+            "flashnext_attnfuse_r8.hsaco",
+            "fn_attnfuse_combine_gate_r8_h256",
+        ),
+        // I8-TRUNK-B6: the had_128 block-rotation twins, each in its own object so the had_2048 arm's
+        // objects (`flashnext_trunk8i`, `flashnext_attnfuse_r8`) and `flashnext_gdn_fc` keep their bytes.
+        ("flashnext_trunk8i_b128.hsaco", "fn_i8r_rot_q8_b128"),
+        // I8-TRUNK-B7: the in-staging had_128 in-projection (`--fn-i8r-inproj stage`).
+        (
+            "flashnext_trunk8i_s128.hsaco",
+            "fn86i_t8_rq8gw8_sfx_n128_m1_ldc",
+        ),
+        (
+            "flashnext_attnfuse_r8b.hsaco",
+            "fn_attnfuse_combine_gate_r8b_h256",
+        ),
+        (
+            "flashnext_gdn_fc_r8b.hsaco",
+            "fn86i_gdn_fused_update_nr8b_fc_f16s_w4k128v128_ab1",
+        ),
         // Flash-Next (FN108): FN11 / FN21's HC mix bodies with the mixing matrices read as e4m3 +
         // f32 row-group scales (the reference's hc8m), dequantized to bf16 in the register (generated by
         // tools/gen_fn108_hc8.py; its own object so `flashnext_hc` keeps its bytes).
@@ -814,9 +994,37 @@ pub mod prebuilt {
         // waves stream the weight ring while phase waves run the norm, byte-equal to the parent
         // (tools/gen_fn131_hc131.py; its own object so `flashnext_hc8` keeps its bytes).
         ("flashnext_hc131.hsaco", "fn131_down_combine_v2_m1w3t1d_h8"),
+        // Flash-Next (FN179): the lean prefill HC down -- the dq down (flashnext_hc8p qb) at
+        // 64-row blocks, sps 1 specialized, <= 120 VGPRs, byte-equal to the parent
+        // (tools/gen_fn179_hc179.py; its own object so `flashnext_hc8p` keeps its bytes).
+        (
+            "flashnext_hc179.hsaco",
+            "fn179_down_combine_v2_m4w21t1k64p4qa4so12l",
+        ),
+        (
+            "flashnext_hc179_qw4.hsaco",
+            "fn179_down_combine_v2_m4w21t1k64p4qa4so12l",
+        ),
         // Flash-Next (FN141): the drained-ring twins (tools/gen_fn141_{hc141,t8141}.py; their own
         // objects so `flashnext_hc8` / `flashnext_trunk8` / `flashnext_hc` keep their bytes).
         ("flashnext_hc141.hsaco", "fn141_up_q8_v2_s1d_h8"),
+        // QW4-WP2b: the five HC objects at Qwen4-35B-A3B's 4 x 2,048 rank 256 (17 column tiles):
+        // the Flash-Next sources compiled with FN_GEOM_QW4 (`crates/saber-kernels/hip/*_qw4.hip`),
+        // the same symbol names; `flashnext::hcgeom` maps a model to them.
+        ("flashnext_hc_qw4.hsaco", "fn_hc_down_combine_v2_m1w3t1d"),
+        (
+            "flashnext_hc8_qw4.hsaco",
+            "fn_hc_down_combine_v2_m1w3t1d_h8",
+        ),
+        (
+            "flashnext_hc8p_qw4.hsaco",
+            "fn_hc_down_combine_v2_m8w21t1k64qb",
+        ),
+        (
+            "flashnext_hc131_qw4.hsaco",
+            "fn131_down_combine_v2_m1w3t1d_h8",
+        ),
+        ("flashnext_hc141_qw4.hsaco", "fn141_up_q8_v2_s1d_h8"),
         ("flashnext_t8141.hsaco", "fn141_t8_a8w8_n64_pf4_ldc"),
         // Flash-Next (FN164): the out / o W8 GEMM (fn111 n64 / FN141 ring / t8p d2w4 / d4w4) with
         // the mixer-out all-reduce fused into its epilogue (tools/gen_fn164_t8far.py from the
@@ -867,6 +1075,15 @@ pub mod prebuilt {
         ("ink_p60.hsaco", "ink60_f16_nv_g1"),
         ("ink_p61.hsaco", "ink61_mx8_tm4_n1_g1"),
         ("ink_p62.hsaco", "ink62_nv_p_g1"),
+        ("ink_l1.hsaco", "ink_l1_gu"),
+        ("ink_gv.hsaco", "ink_gv_f32_w8"),
+        ("ink_g2.hsaco", "ink_g2_f32_w8"),
+        ("ink_l1mq.hsaco", "ink_l1mq_gu"),
+        ("ink_num.hsaco", "ink_num_fa_q1p0"),
+        ("ink_far.hsaco", "ink_far_db128"),
+        ("ink_rot.hsaco", "ink_rot_q8r_h256"),
+        ("ink_msg.hsaco", "ink_mg_t16"),
+        ("ink_dw.hsaco", "ink_dw_sconv"),
         ("ink_fa55.hsaco", "ink_fa55_ks128"),
         ("ink_ks54.hsaco", "ink_ks54_rv1"),
         ("ink_vt.hsaco", "ink_xsdc"),
@@ -877,10 +1094,29 @@ pub mod prebuilt {
         ("ink_dr5.hsaco", "ink_dr5_scatter"),
         ("ink_dr6.hsaco", "ink_dr6_fold_p"),
         ("ink_df2.hsaco", "ink_df2_attn"),
+        // QW4-DFP-A2 (tools/gen_qw4_df2.py): the Qwen4 twin of ink_df2 + `qw4_df2_mv_bf16`; own object.
+        ("qw4_df2.hsaco", "qw4_df2_attn"),
+        ("qw4_df2_tp2.hsaco", "qw4_df2_attn_wmma_reduce_rot128_q8"),
         ("ink_xl.hsaco", "ink_xsd_l"),
         ("ink_draft.hsaco", "ink_dr_attn"),
         // MACFN9: the MACaQ prefill tiles (tools/gen_macfn9_pf.py; tools/capture/macfn9/m9probe.py).
         ("moe_macfn9.hsaco", "macfn9_i4_bk128_ks1_tm4_g1_wc"),
+        ("moe_mqflat.hsaco", "mqflat_i4_bk128_ks1_tm4_g1_go"),
+        // TQD-B: the tqd4 expert bodies + route glue (tools/gen_tqd4.py; tools/capture/tqdb/tqd4probe.py).
+        ("tqd4.hsaco", "tqd4_gu_m16_nw8"),
+        // TQD-D: the tqd4 fused back half (tools/gen_tqd4_back.py; tools/capture/tqdd/t4bprobe.py).
+        ("tqd4_back.hsaco", "tqd4_back_h2_tk"),
+        // FITQ-I2: the generic-by-code twins (tools/gen_tqdmix.py; tools/capture/fitqi2/tqdmixprobe.py).
+        ("tqdmix.hsaco", "tqd4_gu_m16_nw8"),
+        ("tqdmix_back.hsaco", "tqd4_back_h2_tk"),
+        ("tqd46.hsaco", "tqd4_gu_m16_nw8"),
+        ("tqd46_back.hsaco", "tqd4_back_h2_tk"),
+        ("exl3_moe.hsaco", "tqd4_gu_m16_nw8"),
+        ("exl3_moe_back.hsaco", "tqd4_back_h2_tk"),
+        ("exl3_mul1.hsaco", "tqd4_gu_m16_nw8"),
+        ("exl3_mul1_back.hsaco", "tqd4_back_h2_tk"),
+        ("exl3_k4.hsaco", "tqd4_gu_m16_nw8"),
+        ("exl3_k4_back.hsaco", "tqd4_back_h2_tk"),
         // P27-15: the 27B's ancestor-mask tree verify -- the WY-form GDN tree update over a
         // 10-row tile + the accepted-path advance (Saber's own arithmetic), and the ragged decode
         // attention with a per-row ancestor word on the q_len tail (generated by
@@ -960,6 +1196,15 @@ pub mod prebuilt {
             "p27w2_gdn_cuf.hsaco",
             "p27w2_gdn_cuf_f16s_k128_v128_ab1_vs1",
         ),
+        // Multi-rot_in FITQ expert glue (rot_in in {128, 512} cross-rank H512 butterfly).
+        ("tqd_rot.hsaco", "tqd_silu_r128_w8_t256"),
+        // JayNet Looped Flash-Next, Kolibri-1, and Ripple-65B plugins.
+        ("flashnext_loop.hsaco", "fn_loop_cd_hidden_bf16"),
+        ("kolibri_attn.hsaco", "kolibri_attn_prefill_h128_gqa12_fp8"),
+        ("kolibri_attn_t32.hsaco", "kolibri_attn_prefill_h128_gqa12_fp8_t32"),
+        ("kolibri_spike.hsaco", "kolibri_accumulate_bf16"),
+        ("ripple_draft.hsaco", "ripple_act_quant_bf16"),
+        ("ripple_spike.hsaco", "ripple_attn_h128_bf16"),
     ];
 
     pub const ARCH: &str = "gfx1201";

@@ -416,11 +416,25 @@ impl PluginSet {
     /// Borrowed from the module, so a function handle cannot outlive the module it came from —
     /// which is the same reason [`saber_hip::Function`] carries a lifetime at all.
     pub fn functions(&self, hip: &HipThread) -> Result<FunctionTable<'_>> {
+        self.functions_as(hip, &[])
+    }
+
+    /// [`Self::functions`] with each `(loaded, key)` pair keying plugin `loaded`'s symbols under plugin name `key`
+    /// (FITQ-I2: a twin object loaded IN PLACE of `key` -- the same symbols, the same ABI).
+    pub fn functions_as(
+        &self,
+        hip: &HipThread,
+        alias: &[(&str, &str)],
+    ) -> Result<FunctionTable<'_>> {
         let mut fns = BTreeMap::new();
         for p in &self.plugins {
+            let key = alias
+                .iter()
+                .find(|(l, _)| *l == p.facts.plugin)
+                .map_or_else(|| p.facts.plugin.clone(), |(_, a)| (*a).to_owned());
             for k in &p.manifest.kernel {
                 let f = hip.get_function(&p.module, &k.name)?;
-                fns.insert((p.facts.plugin.clone(), k.name.clone()), (f, k));
+                fns.insert((key.clone(), k.name.clone()), (f, k));
             }
         }
         Ok(FunctionTable { fns })

@@ -1047,6 +1047,203 @@ pub fn macfn5_symbol(shape: ExpertShape, g: MoeGemm, tm: u32) -> Result<String> 
     Ok(s.strip_suffix("_sx").map(str::to_string).unwrap_or(s))
 }
 
+/// TQD-B: the code object of the tqd4 expert bodies + route glue (`tools/gen_tqd4.py`): Qwen4's tp2
+/// half shapes (gate_up N 512 K 2,048, down N 2,048 K 256), the tag-4 record read in place.
+pub const PLUGIN_TQD4: &str = "tqd4";
+/// TQD-B: the token rows a layer + the route's tqd4 item table + the down row map.
+pub const TQD4_TOK_SYMBOL: &str = "tqd4_tok_t256";
+/// TQD-B: the down input a routed route row (inverse gate_up rotation, silu, down rotation, q8).
+pub const TQD4_SILU_SYMBOL: &str = "tqd4_silu_t256";
+/// TQD-B: the down output's inverse rotation, in place.
+pub const TQD4_EPI_SYMBOL: &str = "tqd4_epi_t256";
+/// TQD-G: [`TQD4_SILU_SYMBOL`] on one wave a route row (in [`PLUGIN_TQD4_BACK`]; same grid / args,
+/// byte-equal: the fused back half's silu row).
+pub const TQD4_SILU_W8_SYMBOL: &str = "tqd4_silu_w8_t256";
+/// TP=1 (`IH = 512`) wave-per-row routed SiLU + rot (`rot_code` 0/1/2) + int8 quant in `tqd46_back`.
+pub const TQD4_SILU_W8_I512_SYMBOL: &str = "tqd4_silu_w8_t256_i512";
+/// TQD-G: [`TQD4_EPI_SYMBOL`] on one wave a route row (in [`PLUGIN_TQD4_BACK`]; same grid / args,
+/// byte-equal: the fused back half's epi fold over a row's 16 blocks).
+pub const TQD4_EPI_W8_SYMBOL: &str = "tqd4_epi_w8_t256";
+
+/// TQD-B: the tqd4 grouped body of a GEMM at a route's `tm` (rows a tile <= 16 tm): `m16` at tm 1,
+/// `m32` at tm 2, the decode-once prefill body (`pf`, any rows) otherwise; gate_up's K 2,048 strides
+/// 8 waves, down's K 256 4.
+#[must_use]
+pub fn tqd4_symbol(g: MoeGemm, tm: u32) -> String {
+    let (m, nw) = match g {
+        MoeGemm::GateUp => ("gu", 8),
+        MoeGemm::Down => ("dn", 4),
+    };
+    let form = match tm {
+        1 => "m16",
+        2 => "m32",
+        _ => "pf",
+    };
+    format!("tqd4_{m}_{form}_nw{nw}")
+}
+
+/// TQD-H: the tm 4 PREFILL body of a tqd4 GEMM in [`PLUGIN_TQD4_BACK`] (`tools/gen_tqd4_back.py`), or
+/// `None` (the GEMM keeps [`tqd4_symbol`]'s `pf` body): gate_up = `body_pf` with its exposed memory
+/// chains removed (a wave's W k tiles all loaded before the decode; the GEMM on all 8 waves = 4 token
+/// tiles x 2 K halves, activations a 16-k-tile group ahead): the tqd4 GEMM args, the same grid
+/// (N / 16, items), [`TQD4H_THREADS`]; byte-equal (exact int32, the same epilogue). Probe (T 2,048 /
+/// 8,192): 510 / 1,808 vs 858 / 2,751 us. The down twin was slower (444 vs 384 us): not built.
+#[must_use]
+pub fn tqd4h_pf_symbol(g: MoeGemm) -> Option<&'static str> {
+    match g {
+        MoeGemm::GateUp => Some("tqd4h_gu_pf_g16"),
+        MoeGemm::Down => None,
+    }
+}
+/// TQD-I (`--fn-tqd4-prefill tqdi`): the tm 4 band's routed down with `tqd4_epi`'s inverse output
+/// rotation FOLDED into its epilogue (`tools/gen_tqd4_back.py`'s `t4i_dn_pf`): a 128-column block a
+/// workgroup (8 waves = 8 n tiles, W decoded once into registers), args [`crate::abi::SIG_TQD4_GEMM_EPI`],
+/// grid (N / 128, items), [`TQD4H_THREADS`]; Y == `tqd4_dn_pf_nw4` + [`TQD4_EPI_W8_SYMBOL`] byte for byte
+/// (the epi launch is gone).
+pub const TQD4I_DN_EPI_SYMBOL: &str = "tqd4i_dn_pf_epi";
+/// QW4-W8a: 4-wave (128-thread), 2-N-tile/wave, bf16-LDS twin of [`TQD4I_DN_EPI_SYMBOL`] in
+/// `tqd46_back` (17.4 KiB LDS -> 3 WGs/CU, 100% bit-exact across t4 and t6 experts).
+pub const TQD4I_DN_EPI_W4N2_SYMBOL: &str = "tqd4i_dn_pf_epi_w4n2";
+/// TP=1 (`K = 512`) variant of [`TQD4I_DN_EPI_W4N2_SYMBOL`] in `tqd46_back`.
+pub const TQD4I_DN_EPI_W4N2_I512_SYMBOL: &str = "tqd4i_dn_pf_epi_w4n2_i512";
+pub const TQD4I_DN_EPI_W4N2_THREADS: u32 = 128;
+/// TQD-I (`--fn-tqd4-prefill tqdi`): the tm 4 band's routed gate_up at TWO n tiles a workgroup
+/// (`t4i_gu_n2`: each activation fragment feeds both decoded slabs; 64 KiB of LDS; items <= 64 rows),
+/// the tqd4 GEMM args, grid (N / [`TQD4I_GU_COLS`], items), [`TQD4H_THREADS`]; byte-equal to
+/// [`tqd4h_pf_symbol`]'s body. Probe c1 (T 2,048 / 8,192): 481 / 1,606 vs 509 / 1,794 us.
+pub const TQD4I_GU_SYMBOL: &str = "tqd4i_gu_pf_n2_g8";
+/// TQD-I: a [`TQD4I_GU_SYMBOL`] workgroup's output columns (2 n tiles of 16).
+pub const TQD4I_GU_COLS: u64 = 32;
+/// 4-n-tile/WG (64 cols/WG, grid.x = 8) double-buffered BK=8 compile-time-T6 prefill MoE gate_up
+/// in `tqd46_back` (16 KiB LDS = 4 WGs/CU, halves uncoalesced X loads, 100% bit-exact).
+pub const TQD4I_GU_N4_SYMBOL: &str = "tqd4i_gu_pf_n4_g8";
+/// TP=1 (`N = 1024`, grid.x = 16) variant of [`TQD4I_GU_N4_SYMBOL`] in `tqd46_back`.
+pub const TQD4I_GU_N4_I512_SYMBOL: &str = "tqd4i_gu_pf_n4_g8_i512";
+pub const TQD4I_GU_N4_COLS: u64 = 64;
+/// TQD-H: a [`tqd4h_pf_symbol`] workgroup's threads (8 waves).
+pub const TQD4H_THREADS: u32 = 256;
+
+/// TQD-D: the code object of the tqd4 fused back half (`tools/gen_tqd4_back.py`, from
+/// `moe_macfn7_q4` + `tqd4`): Qwen4's tp2 half only.
+pub const PLUGIN_TQD4_BACK: &str = "tqd4_back";
+/// FITQ-I2: the generic-by-code twins of [`PLUGIN_TQD4`] / [`PLUGIN_TQD4_BACK`] (`tools/gen_tqdmix.py`) for a FITQ
+/// import's tag-5 mixed-code tier: the same symbols and ABI, each record's code / unit read from its meta.
+pub const PLUGIN_TQDMIX: &str = "tqdmix";
+/// FITQ-I2: see [`PLUGIN_TQDMIX`].
+pub const PLUGIN_TQDMIX_BACK: &str = "tqdmix_back";
+/// Specialized `{t4, t6}`-only expert bodies (`tools/gen_tqd46.py`), loaded in place of `tqdmix`
+/// when a FITQ container uses only `t4`/`t6` routed experts.
+pub const PLUGIN_TQD46: &str = "tqd46";
+/// See [`PLUGIN_TQD46`].
+pub const PLUGIN_TQD46_BACK: &str = "tqd46_back";
+/// Native EXL3 v2 routed-expert bodies (`tools/gen_exl3_moe.py`), aliased onto `tqd4` / `tqd4_back`
+/// for `XtierFormat::Exl3` (tag-6) boots.
+pub const PLUGIN_EXL3: &str = "exl3_moe";
+/// See [`PLUGIN_EXL3`].
+pub const PLUGIN_EXL3_BACK: &str = "exl3_moe_back";
+/// Specialized `mul1` mixed-bitrate EXL3 v2 routed-expert bodies (`tools/gen_exl3_moe.py`), loaded
+/// when all routed experts use the `mul1` codebook across arbitrary bitrates.
+pub const PLUGIN_EXL3_MUL1: &str = "exl3_mul1";
+/// See [`PLUGIN_EXL3_MUL1`].
+pub const PLUGIN_EXL3_MUL1_BACK: &str = "exl3_mul1_back";
+/// Specialized `mul1 K=4`-only EXL3 v2 routed-expert bodies (`tools/gen_exl3_moe.py`), loaded in
+/// place of `exl3_moe` / `exl3_moe_back` when all routed experts are `mul1 K=4`.
+pub const PLUGIN_EXL3_K4: &str = "exl3_k4";
+/// See [`PLUGIN_EXL3_K4`].
+pub const PLUGIN_EXL3_K4_BACK: &str = "exl3_k4_back";
+/// Multi-rot_in FITQ expert glue (`crates/saber-kernels/hip/tqd_rot.hip`): `rot_in = 128` wave
+/// silu + `rot_in = 512` exact TP=2 cross-rank Hadamard-512 butterfly.
+pub const PLUGIN_TQD_ROT: &str = "tqd_rot";
+/// Multi-rot_in: wave-per-row silu + `H_128` + int8 quant (`rot_in = 128`, same ABI as
+/// `tqd4_silu_w8_t256`).
+pub const TQD_SILU_R128_SYMBOL: &str = "tqd_silu_r128_w8_t256";
+/// Multi-rot_in: phase 1 of TP=2 cross-rank `H_512` (`H_128^-1`, SwiGLU, `H_256` -> BF16 `U`).
+pub const TQD_SILU_H512_PRE_SYMBOL: &str = "tqd_silu_h512_pre_w8_t256";
+/// Multi-rot_in: phase 2 of TP=2 cross-rank `H_512` (chunked P2P butterfly + int8 quant `Q,sc,sa`).
+pub const TQD_H512_XCHG_Q8_SYMBOL: &str = "tqd_h512_xchg_q8_t256";
+/// Fixed workgroup count for [`TQD_H512_XCHG_Q8_SYMBOL`] (32 blocks -> lockstep per-block seq/flags).
+pub const TQD_H512_XCHG_BLOCKS: u32 = 32;
+/// TQD-D: (history; TQD-G's [`tqd4_back_gut`] no longer picks it) the one-token width (512 / 16 n tiles a
+/// workgroup each, 8 waves over k; the shared tile uses its first 4, MACFN7's at ks 1).
+pub const TQD4_BACK_GUT: u32 = 32;
+/// TQD-F / TQD-G: routed gate_up workgroups a tile by the block's tokens: 8 (four n tiles, 2 waves
+/// over k each) at ONE token, 4 (eight n tiles, a wave each over all k: MACFN7's shape) from 2.
+/// TQD-G re-probe after the scalar descriptor + the 8-deep W stream (`t4bprobe.py --pool 256 --time`,
+/// k5, us a block g32 / g8 / g4 vs MACFN7 v1): T1 25.3 / 23.4 / 25.5 vs 21.3, T2 32.5 / 28.7 / 28.6
+/// vs 31.9, T4 51.3 / 44.9 / 43.9 vs 50.7, T8 90.9 / 79.6 / 77.4 vs 83.9, T16 163.4 / 147.8 / 144.3
+/// vs 141.6, T33 276.8 / 259.1 / 254.9 vs 237.2 (TQD-F's rule 32 / 8 / 4 was set on the waterfalled
+/// object). The kernel reads the choice off the grid (`tools/gen_tqd4_back.py`); every width is the
+/// same int32 sum, byte for byte (the probe's `--guts` oracle).
+#[must_use]
+pub const fn tqd4_back_gut(tokens: u32) -> u32 {
+    if tokens <= 1 {
+        8
+    } else {
+        4
+    }
+}
+/// TQD-D: the tqd4 fused back half, with FN137's fused reduce (`far`) or not (the token rows
+/// always ride the launch).
+#[must_use]
+pub fn tqd4_back_symbol(far: bool) -> &'static str {
+    if far {
+        "tqd4_back_h2_far_tk"
+    } else {
+        "tqd4_back_h2_tk"
+    }
+}
+/// TQD-D: the 1-D grid of [`tqd4_back_symbol`]: the gate ticket, 2 T token rows (MACaQ + tqd4),
+/// [`tqd4_back_gut`] gate_up workgroups a tile, 16 down workgroups a tile (H 2,048 / 128).
+#[must_use]
+pub const fn tqd4_back_grid(tokens: u32, tiles_cap: u32) -> u32 {
+    1 + 2 * tokens + tiles_cap * tqd4_back_gut(tokens) + tiles_cap * 16
+}
+/// TP=1 (`IH = 512`) fused back-half symbol in `tqd46_back`.
+pub const TQD4_BACK_I512_SYMBOL: &str = "tqd4_back_h2_tk_i512";
+/// TP=1 (`IH = 512`) routed gate_up workgroups per tile (`N = 1024 = 64` n-tiles: 16 WGs of 4
+/// n-tiles at T <= 1, 8 WGs of 8 n-tiles from T >= 2; shared expert uses NBG = 8 <= GUT).
+#[must_use]
+pub const fn tqd4_back_gut_i512(tokens: u32) -> u32 {
+    if tokens <= 1 {
+        16
+    } else {
+        8
+    }
+}
+/// TP=1 (`IH = 512`) 1-D grid for [`TQD4_BACK_I512_SYMBOL`].
+#[must_use]
+pub const fn tqd4_back_grid_i512(tokens: u32, tiles_cap: u32) -> u32 {
+    1 + 2 * tokens + tiles_cap * tqd4_back_gut_i512(tokens) + tiles_cap * 16
+}
+/// Native EXL3 fused back-half gate_up workgroups per tile:
+/// - `T <= 1`: 8 (4 n-tiles/WG, 2 waves/n-tile split-K -> 80 WGs > 64 CUs)
+/// - `2 <= T <= 16`: 4 (8 n-tiles/WG -> keeps `b=1` DFlash-2 & `c=2` at `10.7 ms/step` with parallel shared expert)
+/// - `T > 16`: 2 (16 n-tiles/WG -> halves `had128(bi * suh)` & `gdone` atomics for `c=4`/`c=8`, `840+ agg t/s`)
+#[must_use]
+pub const fn exl3_back_gut(tokens: u32) -> u32 {
+    if tokens <= 1 {
+        8
+    } else if tokens <= 24 {
+        4
+    } else {
+        2
+    }
+}
+/// Native EXL3 1-D grid for [`tqd4_back_symbol`] using [`exl3_back_gut`].
+#[must_use]
+pub const fn exl3_back_grid(tokens: u32, tiles_cap: u32) -> u32 {
+    1 + 2 * tokens + tiles_cap * exl3_back_gut(tokens) + tiles_cap * 16
+}
+
+/// TQD-B: the threads a block of [`tqd4_symbol`]'s body (32 a wave).
+#[must_use]
+pub fn tqd4_threads(g: MoeGemm) -> u32 {
+    match g {
+        MoeGemm::GateUp => 256,
+        MoeGemm::Down => 128,
+    }
+}
+
 /// MACFN9: the code object of the MACaQ prefill tiles (`macfn9_i4_*`, generated by
 /// `tools/gen_macfn9_pf.py` from `moe_macfn3`'s GEMM body).
 pub const PLUGIN_MACFN9: &str = "moe_macfn9";
@@ -1065,6 +1262,27 @@ pub fn macfn9_prefill_symbol(shape: ExpertShape, g: MoeGemm, tm: u32) -> Result<
     Ok(match g {
         MoeGemm::GateUp => "macfn9_i4_bk128_ks1_tm4_g1_wc",
         MoeGemm::Down => "macfn9_i4_bk64_ks1_tm4_g0_wc",
+    }
+    .to_string())
+}
+
+/// FN-MQFLAT: the code object of the GLOBAL-addressed MACaQ prefill twins (`mqflat_i4_*`, generated by
+/// `tools/gen_mqflat.py` from `moe_macfn3`'s GEMM body).
+pub const PLUGIN_MQFLAT: &str = "moe_mqflat";
+/// FN-MQFLAT (`--fn-macaq-prefill go`): the MACaQ prefill cell at tm 4 with the W fragments read through an
+/// address-space(1) pointer (GLOBAL, not FLAT: LOADcnt only), the slab's A chunks loaded first and branchless
+/// (counted waits past the W loads) and LDS-only slab barriers (card 1 probe p1, 2026-11-30: gate_up 0.956 /
+/// 0.931 x, down 0.969 / 0.939 x the parent at T 2,048 / 8,192; 0 differing). Byte-equal by construction (the
+/// parent's WMMA block and epilogue text). Only tm 4 has a twin.
+pub fn mqflat_prefill_symbol(shape: ExpertShape, g: MoeGemm, tm: u32) -> Result<String> {
+    if shape != ExpertShape::TpHalf || tm != 4 {
+        return Err(Error::Rule(format!(
+            "FN-MQFLAT: no MACaQ prefill twin at {shape:?} tm {tm} (the TP half at tm 4 only)"
+        )));
+    }
+    Ok(match g {
+        MoeGemm::GateUp => "mqflat_i4_bk128_ks1_tm4_g1_go",
+        MoeGemm::Down => "mqflat_i4_bk64_ks1_tm4_g0_go",
     }
     .to_string())
 }

@@ -96,7 +96,8 @@ pub use loader::{
     LoadedPlugin, PluginFacts, PluginSet,
 };
 pub use peer::{
-    IpcExchange, ProtocolDigest, RankPeer, ResetEpochs, TcpExchange, ThreadPairExchange,
+    one_proc_pair, one_proc_requested, IpcExchange, ProtocolDigest, RankPeer, ResetEpochs,
+    TcpExchange, ThreadPairExchange,
 };
 pub use steploop::{BucketShape, Stats, StepLoopConfig, StepLoopRow};
 pub use tp2::{

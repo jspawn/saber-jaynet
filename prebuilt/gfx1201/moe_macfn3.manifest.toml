@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "moe_macfn3"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/moe_macfn3.hip"
-source_sha256 = "37e940b101f4683216e111b7e9c14dc53081de6d0d6018d24bfc9e2a53496a0b"
+source_sha256 = "6d3d5d1e274ab530403dae968b1d8f43c962caf5810cf6643556aeb5e3b2bcdb"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "08ab75b8f0df9aa424171da4ae9b3868a53c89e7b9c0e90ffe259a5bf8a059c1"
+build_hash = "c0523df00d2ba8d5c4620b24f186b090cd5a22c31573da36f491bdf633f482ce"
 hsaco = "moe_macfn3.hsaco"
-hsaco_sha256 = "e44ef99c5897f9688b167a7f0943cef3131d470c26829291c99c4f76a68a39a0"
+hsaco_sha256 = "8b2bb01805cfb90a85a8ce820daf38636e828ad2448f4841315f4672930ad3b6"
 
 [[kernel]]
 name = "macfn3_i4_bk128_ks1_tm1_g0"
@@ -2363,12 +2363,12 @@ name = "i"
 [[kernel]]
 name = "macfn3_tok_hadi8_sh_t256"
 symbol = "macfn3_tok_hadi8_sh_t256.kd"
-kernarg_segment_size = 112
+kernarg_segment_size = 368
 kernarg_segment_align = 8
 group_segment_fixed_size = 32
 private_segment_fixed_size = 0
 vgpr_count = 44
-sgpr_count = 28
+sgpr_count = 33
 wavefront_size = 32
 max_flat_workgroup_size = 256
 

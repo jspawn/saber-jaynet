@@ -16,9 +16,7 @@
 //! SPARE: the pad rows and the swaps use it every step) are carved into whole expert strides; a
 //! stride is lendable while every sequence slot it overlaps is free.
 
-#[cfg(test)]
-use super::plan::{self, LAYERS};
-#[cfg(test)]
+use super::plan::{self, geo_layers};
 use saber_model::qwen4_exp::LayerKind;
 
 /// The layout of the per-sequence state pools (`--fn-pools-layout`).
@@ -72,7 +70,6 @@ pub struct SeqGeom {
 }
 
 impl SeqGeom {
-    #[cfg(test)]
     #[must_use]
     pub fn new(cb: u64, hb: u64, pool_w: u32) -> SeqGeom {
         Self::new_with_passes(cb, hb, pool_w, 1)
@@ -81,11 +78,24 @@ impl SeqGeom {
     /// Looped Flash-Next: [`SeqGeom::new`] extended with `12 * (passes - 1)` extra core GDN layers.
     #[must_use]
     pub fn new_with_passes(cb: u64, hb: u64, pool_w: u32, passes: u32) -> SeqGeom {
-        let len = super::looped::pool_len(passes);
-        let mut off = vec![[0u64; 3]; len];
+        let mut off = if passes <= 1 {
+            vec![[0u64; 3]; geo_layers() as usize + 1]
+        } else {
+            vec![[0u64; 3]; super::looped::pool_len(passes)]
+        };
+        let limit = if passes <= 1 {
+            geo_layers() as usize
+        } else {
+            off.len()
+        };
         let mut at = 0u64;
-        for (l, o) in off.iter_mut().enumerate() {
-            if !super::looped::pool_is_qsa(l) {
+        for (l, o) in off.iter_mut().enumerate().take(limit) {
+            let is_qsa = if passes <= 1 {
+                plan::kind(l as u32) == LayerKind::Qsa
+            } else {
+                super::looped::pool_is_qsa(l)
+            };
+            if !is_qsa {
                 *o = [at, at + cb, at + cb + hb];
                 at += cb + hb + u64::from(pool_w) * hb;
             }
@@ -113,6 +123,21 @@ impl SeqGeom {
             u32::try_from(self.s / self.hb).expect("GDN index"),
         )
     }
+}
+
+/// FN183: the conv rows' window slots a sequence slot holds: `conv_l` (the kernels' window,
+/// `cs_dim`), or under the live-row tail the `conv_l..=conv_l + 3` whose region is smallest (the
+/// region rounds to a multiple of both strides: `conv_l` 7 at the served dims would round each
+/// region up by ~19.7 MB; the rows past `conv_l` are padding no kernel reads -- `cs_seq` is the slot
+/// stride, `cs_dim` stays `conv_l`).
+#[must_use]
+pub fn conv_slot(conv: u64, conv_l: u64, hb: u64, rows: u32, tail: bool) -> u64 {
+    if !tail {
+        return conv_l;
+    }
+    (conv_l..=conv_l + 3)
+        .min_by_key(|&c| (SeqGeom::new(conv * c * 2, hb, rows).s, c))
+        .unwrap_or(conv_l)
 }
 
 /// One lendable span: the byte offset of sequence slot 0's rows inside its owner and the bytes
@@ -184,25 +209,35 @@ pub fn spans_with_passes(
                 seq_bytes: g.s,
             }]
         }
-        PoolsLayout::Layer => (0..len)
-            .filter(|&l| !super::looped::pool_is_qsa(l))
-            .flat_map(|_| {
-                [
-                    Span {
-                        off: hb,
-                        seq_bytes: u64::from(pool_w) * hb,
-                    },
-                    Span {
-                        off: hb,
-                        seq_bytes: hb,
-                    },
-                    Span {
-                        off: cb,
-                        seq_bytes: cb,
-                    },
-                ]
-            })
-            .collect(),
+        PoolsLayout::Layer => {
+            let n_gdn = if passes <= 1 {
+                (0..geo_layers())
+                    .filter(|&l| plan::kind(l) != LayerKind::Qsa)
+                    .count()
+            } else {
+                (0..len)
+                    .filter(|&l| !super::looped::pool_is_qsa(l))
+                    .count()
+            };
+            (0..n_gdn)
+                .flat_map(|_| {
+                    [
+                        Span {
+                            off: hb,
+                            seq_bytes: u64::from(pool_w) * hb,
+                        },
+                        Span {
+                            off: hb,
+                            seq_bytes: hb,
+                        },
+                        Span {
+                            off: cb,
+                            seq_bytes: cb,
+                        },
+                    ]
+                })
+                .collect()
+        }
     }
 }
 
@@ -224,7 +259,7 @@ mod tests {
             assert!(g.s >= g.content && g.s - g.content < cb / gcd(cb, hb) * hb);
             // every per-layer base (region 0 + offset - stride) inside the allocation
             for (l, o) in g.off.iter().enumerate() {
-                if plan::kind(l as u32) == LayerKind::Qsa || l == LAYERS as usize {
+                if plan::kind(l as u32) == LayerKind::Qsa || l == geo_layers() as usize {
                     continue;
                 }
                 assert!(g.lead + o[0] >= cb && g.lead + o[2] >= hb && g.lead + o[1] >= hb);
@@ -305,6 +340,7 @@ mod tests {
             live: 1,
             pad: Some(8),
             idx,
+            tail: None,
         };
         // b2 at width 4 (one live sequence, one pad row at the SPARE), pool_w 4
         let (tb, offs) = ChunkConsts::host_verify_at(&[5, 0], 4, &[1, 1], &[0, 0], 4, 4, law(None));
@@ -339,5 +375,80 @@ mod tests {
             .map(|(_, x)| x.0)
             .collect();
         assert_eq!(moved, vec!["cidx", "sidx"]);
+    }
+
+    /// FN183: under the live-row tail (rows 4, stride 5) every entry of every sequence's sidx row
+    /// lands on that sequence's own rows -- entries 0..4 its snapshots, entry 4 its live row (right
+    /// below snapshot 0) -- for every GDN layer's base one row lower, no entry is the null index 0
+    /// (slot 0 included), no two (sequence, entry) pairs share a row, and no entry touches a conv
+    /// row or another region. NEGATIVE CONTROL: the same tables read against the unshifted base
+    /// miss (slot 0's live row would need index 0, the kernels' null slot).
+    #[test]
+    fn fn183_the_tail_sends_the_widest_row_to_the_sequence_s_own_live_row() {
+        use crate::flashnext::exec::{ChunkConsts, PadLaw};
+        let get = |tb: &[u8], offs: &[(&'static str, usize)], name: &str, n: usize| -> Vec<i64> {
+            let o = offs.iter().find(|x| x.0 == name).expect("table").1;
+            (0..n)
+                .map(|i| {
+                    i64::from(i32::from_le_bytes(
+                        tb[o + 4 * i..o + 4 * i + 4].try_into().unwrap(),
+                    ))
+                })
+                .collect()
+        };
+        // conv window 3 + 5 - 1 (the stride's), 4 snapshot rows
+        let cb = 5120 * 7 * 2;
+        let (rows, pool_w) = (4u32, 5u32);
+        let g = SeqGeom::new(cb, HB, rows);
+        let r0 = g.lead;
+        let law = PadLaw {
+            live: 8,
+            pad: Some(8),
+            idx: Some(g.idx()),
+            tail: Some(rows),
+        };
+        let hb = HB as i64;
+        for (b, w) in [(1usize, 5u32), (1, 2), (2, 3), (8, 3), (8, 5)] {
+            let pos: Vec<u32> = (0..b as u32).map(|i| 7 + i).collect();
+            let (na, dr) = (vec![1; b], vec![0; b]);
+            let law = PadLaw { live: b, ..law };
+            let (tb, offs) = ChunkConsts::host_verify_at(&pos, w, &na, &dr, 4, pool_w, law);
+            let sidx = get(&tb, &offs, "sidx", b * pool_w as usize);
+            assert!(sidx.iter().all(|&x| x > 0), "a null index: {sidx:?}");
+            for l in 0..geo_layers() as usize {
+                if plan::kind(l as u32) == LayerKind::Qsa {
+                    continue;
+                }
+                let o = g.off[l];
+                let base = (r0 + o[2]) as i64 - 2 * hb;
+                let ctl = (r0 + o[2]) as i64 - hb;
+                let mut seen = std::collections::BTreeSet::new();
+                for (e, &x) in sidx.iter().enumerate() {
+                    let (s, t) = ((e / pool_w as usize) as u64, (e % pool_w as usize) as u64);
+                    let reg = r0 + s * g.s;
+                    let want = if t == u64::from(rows) {
+                        reg + o[1]
+                    } else {
+                        reg + o[2] + t * HB
+                    };
+                    assert_eq!(base + x * hb, want as i64, "b{b} w{w} l{l} s{s} t{t}");
+                    assert_ne!(ctl + x * hb, want as i64, "the control must miss");
+                    let a = (base + x * hb) as u64;
+                    assert!(a >= reg && a + HB <= reg + g.s, "inside the region");
+                    assert!(
+                        a >= reg + o[0] + cb || a + HB <= reg + o[0],
+                        "off the conv row"
+                    );
+                    assert!(seen.insert(a), "two entries share a row");
+                }
+            }
+        }
+        // the tail's region is the uniform rows-4 region (the bytes AUTO_TABLE's boot holds at
+        // this conv window), one snapshot row a layer less than the stride's uniform region
+        let full = SeqGeom::new(cb, HB, pool_w);
+        let ngdn = (0..geo_layers())
+            .filter(|&l| plan::kind(l) != LayerKind::Qsa)
+            .count() as u64;
+        assert_eq!(g.content + ngdn * HB, full.content);
     }
 }

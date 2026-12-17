@@ -43,6 +43,10 @@ extern "C" __global__ __launch_bounds__(128) void fn141_bgemm_sk_m16_d{d}{suf}(
   fn141_bgemm_sk16_body<{d}, {k80}>(a, w, part, cnt, c, m, n, k);
 }}
 """
+# QW4-WP2b: the router split-K GEMM is Flash-Next's K 2,560 (80 k-steps a slice); a Qwen4 HC
+# object (FN_GEOM_QW4) leaves it out.
+BG_OPEN = "\n#ifndef FN_GEOM_QW4"
+BG_CLOSE = "#endif  // FN_GEOM_QW4\n"
 SHIP_BG = ((16, 1),)
 PROBE_BG = ((16, 0), (16, 1), (20, 1), (40, 1))
 SHIP = (("fn141_up_bf16_v2_s1d_h8", 0, 1, 1, 1), ("fn141_up_q8_v2_s1d_h8", 1, 1, 1, 1))  # NN (hc8_up_scale_law.py)
@@ -62,7 +66,7 @@ def derive(syms, bgs):
     while lines[k].startswith("//"):
         k += 1
     prefix = "\n".join(lines[k:])
-    return HEADER + prefix + open(BODY).read() + "".join(SYM.format(name=n, quant=q, tail=t, nn=x, mf=f) for n, q, t, x, f in syms) + "".join(BG.format(d=d, k80=k, suf="k80" if k else "") for d, k in bgs)
+    return HEADER + prefix + open(BODY).read() + "".join(SYM.format(name=n, quant=q, tail=t, nn=x, mf=f) for n, q, t, x, f in syms) + BG_OPEN + "".join(BG.format(d=d, k80=k, suf="k80" if k else "") for d, k in bgs) + BG_CLOSE
 
 
 def main():

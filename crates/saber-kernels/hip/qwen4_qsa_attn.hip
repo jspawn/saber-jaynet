@@ -6,7 +6,7 @@
 namespace {
 using namespace sattn;
 using GatherPrefill = PrefillSpec<8, false, false, false, true, Skip::None, false>;
-using GatherPrefillBq32 = PrefillSpec<8, false, false, false, true, Skip::Wave, false, 32>;
+using GatherPrefillBq32 = PrefillSpec<8, false, false, false, true, Skip::Wave, false, false, false, 32>;
 using GatherDecodeNw4 = DecodeSpec<8, 4, false, KeyMap::List, RowSrc::Uniform, MaskBy::Bits, Tail::Partial>;
 using GatherDecodeNw1 = DecodeSpec<8, 1, false, KeyMap::List, RowSrc::Uniform, MaskBy::Bits, Tail::Partial>;
 }  // namespace

@@ -109,43 +109,62 @@ impl Drafter {
         tcap: u64,
         opt: &DraftOpt,
     ) -> anyhow::Result<Self> {
-        // INK48: PACK-DRIVEN -- the Saber drafter pack (build_ink2_dflash2.py, checked by
-        // check_ink2_dflash2.py), never the raw checkpoint: the rank-0 shard serves TP=2 and TP=1
-        let man: Value = serde_json::from_str(
-            &std::fs::read_to_string(ck.join("manifest.json")).with_context(|| {
-                format!(
-                    "{}: no DFlash2 drafter pack (tools/pack/build_ink2_dflash2.py)",
-                    ck.display()
-                )
-            })?,
-        )?;
-        ensure!(
-            man["format"].as_str() == Some(PACK_FORMAT)
-                && man["ranks"] == serde_json::json!({"tp2": [0], "tp1": [0]}),
-            "{}: not a {PACK_FORMAT} pack (format {:?})",
-            ck.display(),
-            man["format"]
-        );
-        let cfg = &man["config"];
-        let dc = &cfg["dflash_config"];
-        ensure!(
-            cfg["hidden_size"].as_u64() == Some(D)
-                && cfg["num_hidden_layers"].as_u64() == Some(NL2 as u64)
-                && cfg["num_attention_heads"].as_u64() == Some(H2)
-                && cfg["num_key_value_heads"].as_u64() == Some(KV)
-                && cfg["intermediate_size"].as_u64() == Some(FF2)
-                && cfg["sliding_window"].as_u64() == Some(RING)
-                && dc["block_size"].as_u64() == Some(BLOCK)
-                && dc["selector_rank"].as_u64() == Some(RANK)
-                && dc["selector_top_k"].as_u64() == Some(TOPK)
-                && dc["mask_token_id"].as_u64() == Some(u64::from(MASK_ID))
-                && dc["selector_softcap_mode"].as_str() == Some("after_correction")
-                && dc["target_layer_ids"] == serde_json::json!([5, 23, 41, 48]),
-            "{}: not the INK47 DFlash2 geometry",
-            ck.display()
-        );
-        let recs = &man["records"];
+        // Native `.fitq` Inkling 2 D-Flash 2 drafter: zero disk repack, direct BF16 or on-the-fly
+        // INK14 / INK50 group-32 W8 quantization directly from the `.fitq` container.
+        let fitq_df2: Option<saber_mem::fitq::FitqFile> = if let Some((fp, _)) =
+            saber_mem::fitq::resolve_fitq_target(ck)
+        {
+            Some(
+                saber_mem::fitq::FitqFile::open(&fp)
+                    .with_context(|| format!("opening Inkling2 DFlash2 fitq {}", fp.display()))?,
+            )
+        } else {
+            None
+        };
+        let man: Option<Value> = if fitq_df2.is_none() {
+            let m: Value = serde_json::from_str(
+                &std::fs::read_to_string(ck.join("manifest.json")).with_context(|| {
+                    format!(
+                        "{}: no DFlash2 drafter pack or .fitq container",
+                        ck.display()
+                    )
+                })?,
+            )?;
+            ensure!(
+                m["format"].as_str() == Some(PACK_FORMAT)
+                    && m["ranks"] == serde_json::json!({"tp2": [0], "tp1": [0]}),
+                "{}: not a {PACK_FORMAT} pack (format {:?})",
+                ck.display(),
+                m["format"]
+            );
+            let cfg = &m["config"];
+            let dc = &cfg["dflash_config"];
+            ensure!(
+                cfg["hidden_size"].as_u64() == Some(D)
+                    && cfg["num_hidden_layers"].as_u64() == Some(NL2 as u64)
+                    && cfg["num_attention_heads"].as_u64() == Some(H2)
+                    && cfg["num_key_value_heads"].as_u64() == Some(KV)
+                    && cfg["intermediate_size"].as_u64() == Some(FF2)
+                    && cfg["sliding_window"].as_u64() == Some(RING)
+                    && dc["block_size"].as_u64() == Some(BLOCK)
+                    && dc["selector_rank"].as_u64() == Some(RANK)
+                    && dc["selector_top_k"].as_u64() == Some(TOPK)
+                    && dc["mask_token_id"].as_u64() == Some(u64::from(MASK_ID))
+                    && dc["selector_softcap_mode"].as_str() == Some("after_correction")
+                    && dc["target_layer_ids"] == serde_json::json!([5, 23, 41, 48]),
+                "{}: not the INK47 DFlash2 geometry",
+                ck.display()
+            );
+            Some(m)
+        } else {
+            println!(
+                "inkdf2: loading Inkling 2 DFlash2 drafter directly from native .fitq {}",
+                ck.display()
+            );
+            None
+        };
         let read = |n: &str, dt: &str, es: u64| -> anyhow::Result<(Vec<u8>, Vec<u64>)> {
+            let recs = &man.as_ref().context("manifest")?["records"];
             let r = &recs[n];
             let f = r["file"]
                 .as_str()
@@ -170,6 +189,44 @@ impl Drafter {
             Ok((b, shape))
         };
         let tw = |c: &mut Card<'_, '_>, n: &str, q8: bool| -> anyhow::Result<Tw> {
+            if let Some(fq) = &fitq_df2 {
+                let key = if fq.has(n) {
+                    n.to_string()
+                } else {
+                    let alt = format!("model.{n}");
+                    if fq.has(&alt) {
+                        alt
+                    } else {
+                        n.to_string()
+                    }
+                };
+                let t = fq
+                    .tensor(&key)
+                    .with_context(|| format!("dflash2 fitq missing {key}"))?;
+                let shape = t.shape.clone();
+                if !q8 {
+                    let b = fq.decode_tensor_bf16(&key)?;
+                    return Ok(Tw {
+                        addr: c.up(&b)?,
+                        es: 2,
+                        shape,
+                        sc: 0,
+                    });
+                }
+                let (w, rows, cols) = fq.decode_matrix_f32(&key)?;
+                let (codes, sc) = saber_mem::fitq::quant_ink_w8(&w, rows, cols);
+                let tw = Tw {
+                    addr: c.up(&codes)?,
+                    es: 1,
+                    shape: vec![rows as u64, cols as u64],
+                    sc: c.up(&sc)?,
+                };
+                ensure!(
+                    tw.addr % 16 == 0 && tw.sc % 16 == 0,
+                    "dflash2 fitq w8 {key}: unaligned upload"
+                );
+                return Ok(tw);
+            }
             if !q8 {
                 let (b, shape) = read(n, "BF16", 2)?;
                 return Ok(Tw {
@@ -227,42 +284,56 @@ impl Drafter {
         let fc = tw(c, "fc.weight", w8)?;
         ensure!(fc.shape == [D, 4 * D], "dflash2 fc {:?}", fc.shape);
         if opt.iu8 {
-            // INK50: the pack must declare the iu8 form over exactly these records + geometry
-            let t = &man["iu8"];
-            ensure!(
-                t["law"].as_str() == Some(IU8_LAW),
-                "{}: no iu8 section (rebuild with tools/pack/build_ink2_dflash2.py, INK50)",
-                ck.display()
-            );
-            let mut ws: Vec<(String, &Tw)> = vec![("fc.weight".into(), &fc)];
-            for (i, lw) in l.iter().enumerate() {
-                for (s, w) in [
-                    ("self_attn.q_proj", &lw.q),
-                    ("self_attn.k_proj", &lw.k),
-                    ("self_attn.v_proj", &lw.v),
-                    ("self_attn.o_proj", &lw.o),
-                    ("mlp.gate_proj", &lw.gate),
-                    ("mlp.up_proj", &lw.up),
-                    ("mlp.down_proj", &lw.down),
-                ] {
-                    ws.push((format!("layers.{i}.{s}.weight"), w));
-                }
-            }
-            let tr = t["records"].as_object().context("iu8 records")?;
-            ensure!(tr.len() == ws.len(), "iu8: {} records", tr.len());
-            for (n, w) in ws {
-                let e = &tr.get(&n).with_context(|| format!("iu8: no {n}"))?;
-                let (nn, k) = (w.shape[0], w.shape[1]);
+            if let Some(m) = &man {
+                // INK50: the pack must declare the iu8 form over exactly these records + geometry
+                let t = &m["iu8"];
                 ensure!(
-                    w.sc != 0
-                        && e["n"].as_u64() == Some(nn)
-                        && e["k"].as_u64() == Some(k)
-                        && e["waves"].as_u64() == Some(iu8_waves(k))
-                        && k % 128 == 0
-                        && k <= 4 * D,
-                    "iu8 {n}: the pack's {e} vs the engine's n {nn} k {k} waves {}",
-                    iu8_waves(k)
+                    t["law"].as_str() == Some(IU8_LAW),
+                    "{}: no iu8 section (rebuild with tools/pack/build_ink2_dflash2.py, INK50)",
+                    ck.display()
                 );
+                let mut ws: Vec<(String, &Tw)> = vec![("fc.weight".into(), &fc)];
+                for (i, lw) in l.iter().enumerate() {
+                    for (s, w) in [
+                        ("self_attn.q_proj", &lw.q),
+                        ("self_attn.k_proj", &lw.k),
+                        ("self_attn.v_proj", &lw.v),
+                        ("self_attn.o_proj", &lw.o),
+                        ("mlp.gate_proj", &lw.gate),
+                        ("mlp.up_proj", &lw.up),
+                        ("mlp.down_proj", &lw.down),
+                    ] {
+                        ws.push((format!("layers.{i}.{s}.weight"), w));
+                    }
+                }
+                let tr = t["records"].as_object().context("iu8 records")?;
+                ensure!(tr.len() == ws.len(), "iu8: {} records", tr.len());
+                for (n, w) in ws {
+                    let e = &tr.get(&n).with_context(|| format!("iu8: no {n}"))?;
+                    let (nn, k) = (w.shape[0], w.shape[1]);
+                    ensure!(
+                        w.sc != 0
+                            && e["n"].as_u64() == Some(nn)
+                            && e["k"].as_u64() == Some(k)
+                            && e["waves"].as_u64() == Some(iu8_waves(k))
+                            && k % 128 == 0
+                            && k <= 4 * D,
+                        "iu8 {n}: the pack's {e} vs the engine's n {nn} k {k} waves {}",
+                        iu8_waves(k)
+                    );
+                }
+            } else {
+                // Native .fitq: verify K % 128 == 0 & scales present on every W8 projection.
+                for lw in &l {
+                    for w in [&lw.q, &lw.k, &lw.v, &lw.o, &lw.gate, &lw.up, &lw.down] {
+                        ensure!(
+                            w.sc != 0 && w.shape[1] % 128 == 0 && w.shape[1] <= 4 * D,
+                            "dflash2 fitq iu8: invalid w8 shape {:?}",
+                            w.shape
+                        );
+                    }
+                }
+                ensure!(fc.sc != 0 && fc.shape[1] % 128 == 0 && fc.shape[1] <= 4 * D);
             }
         }
         let hn = tw(c, "hidden_norm.weight", false)?.addr;
@@ -279,6 +350,14 @@ impl Drafter {
         // the target head: the two vocab halves (INK41: one card = one whole record, two views)
         let whole = head0.rows() == VPAD;
         let half = VPAD / 2;
+        let rf = if dir.join("vocab_rank.u32").is_file() {
+            Some(dir.join("vocab_rank.u32"))
+        } else if ck.join("vocab_rank.u32").is_file() {
+            Some(ck.join("vocab_rank.u32"))
+        } else {
+            None
+        };
+        let use_pruned = opt.vocab > 0 && (fitq_df2.is_none() || rf.is_some());
         let full = if whole {
             let cols = head0.shape[1];
             let sc = |r: u64| {
@@ -302,7 +381,7 @@ impl Drafter {
                     sc: sc(half),
                 },
             ]
-        } else if opt.vocab == 0 {
+        } else if !use_pruned {
             vec![
                 head0.clone(),
                 super::super::put_dense(c, pk, "lm_head.weight", Some(1), true)?,
@@ -310,10 +389,10 @@ impl Drafter {
         } else {
             Vec::new()
         };
-        let sub = if opt.vocab == 0 {
+        let sub = if !use_pruned {
             None
         } else {
-            let rf = dir.join("vocab_rank.u32");
+            let rf = rf.unwrap_or_else(|| dir.join("vocab_rank.u32"));
             let rb =
                 std::fs::read(&rf).with_context(|| format!("{}: no rank file", rf.display()))?;
             ensure!(

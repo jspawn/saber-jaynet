@@ -47,9 +47,30 @@ pub const PARTS: u64 = 2;
 /// The intermediate rows (gate_up) / K (down) of one part.
 pub const INTER_H: u64 = INTER / PARTS;
 /// Layers.
-pub const LAYERS: u64 = 48;
+/// QW4-WP1c: the boot geometry's layers (Flash-Next 48; was the const `LAYERS`).
+pub fn geo_layers() -> u64 {
+    u64::from(super::boot_geom().layers)
+}
 /// Experts a layer.
 pub const EXPERTS: u64 = 512;
+
+/// QW4-WP1c: the boot geometry's record dims the BOOT checks a tp2 / xtier header against (this
+/// module's consts stay the Flash-Next split tool's): hidden, whole / half intermediate, experts.
+pub fn geo_hidden() -> u64 {
+    super::exec::geo_h()
+}
+/// QW4-WP1c: the boot geometry's whole expert intermediate (Flash-Next [`INTER`]).
+pub fn geo_inter() -> u64 {
+    u64::from(super::boot_geom().moe_inter)
+}
+/// QW4-WP1c: one part's intermediate (Flash-Next [`INTER_H`]).
+pub fn geo_inter_h() -> u64 {
+    geo_inter() / PARTS
+}
+/// QW4-WP1c: the boot geometry's experts a layer (Flash-Next [`EXPERTS`]).
+pub fn geo_experts() -> u64 {
+    u64::from(super::boot_geom().experts)
+}
 /// The split file of rank r.
 pub const FILE: &str = "experts.tp2.xtier";
 
@@ -187,8 +208,8 @@ fn check_source(h: &XtierHeader, r: u32) -> anyhow::Result<()> {
         h.split_parts == 0
             && h.hidden as u64 == HIDDEN
             && h.inter as u64 == INTER
-            && h.layers as u64 == LAYERS
-            && h.experts as u64 * 2 == EXPERTS
+            && h.layers as u64 == geo_layers()
+            && h.experts as u64 * 2 == geo_experts()
             && h.first_expert == r * h.experts
             && h.sub == sub
             && h.payload == payload
@@ -200,13 +221,13 @@ fn check_source(h: &XtierHeader, r: u32) -> anyhow::Result<()> {
 
 pub fn half_header(r: u32, plan_sha256: [u8; 32]) -> XtierHeader {
     let (sub, payload, stride) = half_layout();
-    let records = LAYERS * EXPERTS;
+    let records = geo_layers() * EXPERTS;
     let table_off = 4096;
     let table_bytes = records * 32;
     let data_off = dio::align_up(table_off + table_bytes);
     XtierHeader {
         rank: r,
-        layers: LAYERS as u32,
+        layers: geo_layers() as u32,
         first_expert: 0,
         experts: EXPERTS as u32,
         stride,
@@ -290,7 +311,7 @@ pub fn build(src: &Path, out: &Path) -> anyhow::Result<Built> {
         AlignedBuf::zeroed(hstride as usize),
     ];
     let t0 = std::time::Instant::now();
-    for l in 0..LAYERS {
+    for l in 0..geo_layers() {
         for e in 0..EXPERTS {
             read_source(&xs, l, e, &mut whole)?;
             for (h, b) in half.iter_mut().enumerate() {
@@ -338,7 +359,7 @@ pub fn build(src: &Path, out: &Path) -> anyhow::Result<Built> {
         bytes[r] = h.file_bytes;
         meta.push(json!({
             "rank": r, "file": format!("rank{r}/{FILE}"), "split_index": r,
-            "first_expert": 0, "experts": EXPERTS, "layers": LAYERS, "records": LAYERS * EXPERTS,
+            "first_expert": 0, "experts": EXPERTS, "layers": geo_layers(), "records": geo_layers() * EXPERTS,
             "record": {"sub": h.sub, "payload": h.payload, "stride": h.stride},
             "data_off": h.data_off, "file_bytes": h.file_bytes,
             "table_sha256": hex::encode(h.table_sha256),
@@ -363,7 +384,7 @@ pub fn build(src: &Path, out: &Path) -> anyhow::Result<Built> {
     )?;
     Ok(Built {
         out,
-        records: LAYERS * EXPERTS,
+        records: geo_layers() * EXPERTS,
         bytes,
     })
 }
@@ -404,7 +425,7 @@ pub fn check(src: &Path, out: &Path) -> anyhow::Result<Checked> {
                 && h.sub == ds
                 && h.payload == hpay
                 && h.stride == hstride
-                && h.experts as u64 == EXPERTS
+                && h.experts as u64 == geo_experts()
                 && h.first_expert == 0,
             "rank {r}: the split file's header is not the FN80a law ({h:?})"
         );
@@ -418,7 +439,7 @@ pub fn check(src: &Path, out: &Path) -> anyhow::Result<Checked> {
     ];
     let mut c = Checked::default();
     let t0 = std::time::Instant::now();
-    for l in 0..LAYERS {
+    for l in 0..geo_layers() {
         for e in 0..EXPERTS {
             read_source(&xs, l, e, &mut whole)?;
             let i = l * EXPERTS + e;

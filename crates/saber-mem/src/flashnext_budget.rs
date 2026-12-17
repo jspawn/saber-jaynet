@@ -94,6 +94,89 @@ pub struct RuntimeParams {
     pub prefill_arena: u64,
     /// Decode + head arena.
     pub decode_arena: u64,
+    /// QW4-WP1: the model geometry of the runtime classes (Flash-Next's by default).
+    pub geom: LedgerGeom,
+}
+
+/// QW4-WP1: the per-rank geometry the runtime classes are sized by -- [`geometry`]'s consts for
+/// Flash-Next ([`LedgerGeom::FLASHNEXT`]), the checkpoint's dims for another family member
+/// ([`LedgerGeom::of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerGeom {
+    /// GDN layers.
+    pub gdn_layers: u64,
+    /// GDN v-heads a rank x k dim x v dim.
+    pub gdn_state_elems_per_layer: u64,
+    /// GDN conv channels a rank x (kernel - 1), bf16.
+    pub gdn_conv_bytes_per_layer: u64,
+    /// One PLE conv history row: the HC width x bf16 (replicated).
+    pub ple_conv_row_bytes: u64,
+    /// Expert records a rank (layers x local experts or half records).
+    pub expert_records: u64,
+    /// The xptr tables: layers x 2 GEMMs x (local experts + shared) x 3 pointers x 8 B.
+    pub xptr_bytes: u64,
+}
+
+impl LedgerGeom {
+    /// Flash-Next at TP=2 EP=2: exactly [`geometry`]'s consts.
+    pub const FLASHNEXT: LedgerGeom = LedgerGeom {
+        gdn_layers: geometry::GDN_LAYERS,
+        gdn_state_elems_per_layer: geometry::GDN_STATE_ELEMS_PER_LAYER,
+        gdn_conv_bytes_per_layer: geometry::GDN_CONV_BYTES_PER_LAYER,
+        ple_conv_row_bytes: geometry::PLE_CONV_ROW_BYTES,
+        expert_records: geometry::EXPERT_RECORDS,
+        xptr_bytes: geometry::XPTR_BYTES,
+    };
+
+    /// The per-rank classes' geometry from the model's dims: `layers` decoder layers, of them
+    /// `gdn_layers` GDN; `hv_rank` GDN value heads a rank of `k` x `v`; `conv_rank` conv channels a
+    /// rank at kernel `conv_kernel`; HC width `hc_width`; `eloc` local experts (or half records'
+    /// experts) a rank.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn of(
+        layers: u64,
+        gdn_layers: u64,
+        hv_rank: u64,
+        k: u64,
+        v: u64,
+        conv_rank: u64,
+        conv_kernel: u64,
+        hc_width: u64,
+        eloc: u64,
+    ) -> LedgerGeom {
+        LedgerGeom {
+            gdn_layers,
+            gdn_state_elems_per_layer: hv_rank * k * v,
+            gdn_conv_bytes_per_layer: conv_rank * (conv_kernel - 1) * 2,
+            ple_conv_row_bytes: hc_width * 2,
+            expert_records: layers * eloc,
+            xptr_bytes: layers * 2 * (eloc + 1) * 3 * 8,
+        }
+    }
+
+    /// PLE conv bytes a sequence at `spec` (FN6's two ping-pong slots of `9 + spec` rows).
+    #[must_use]
+    pub const fn ple_conv_bytes_per_seq(&self, spec: u64) -> u64 {
+        2 * (geometry::PLE_CONV_STATE_ROWS + spec) * self.ple_conv_row_bytes
+    }
+}
+
+/// QW4-WP1: the KV bytes a token a rank (bf16) and the indexer's compressed-key bytes a token, for
+/// `kv_layers` attention layers (QSA + MTP), `kv_heads_rank` x `head_dim`, an indexer key of
+/// `idx_dim` compressed by `compress`: Flash-Next (13, 1, 256, 128, 4) = (13,312, 832).
+#[must_use]
+pub const fn kv_token_bytes(
+    kv_layers: u64,
+    kv_heads_rank: u64,
+    head_dim: u64,
+    idx_dim: u64,
+    compress: u64,
+) -> (u64, u64) {
+    (
+        kv_layers * 2 * kv_heads_rank * head_dim * 2,
+        kv_layers * idx_dim * 2 / compress,
+    )
 }
 
 impl Default for RuntimeParams {
@@ -107,6 +190,7 @@ impl Default for RuntimeParams {
             gdn_state: StateDtype::F16,
             prefill_arena: 1024 * MIB,
             decode_arena: 512 * MIB,
+            geom: LedgerGeom::FLASHNEXT,
         }
     }
 }
@@ -144,7 +228,7 @@ impl RuntimeParams {
     /// The runtime classes of one rank.
     #[must_use]
     pub fn classes(&self) -> Vec<Class> {
-        use geometry::*;
+        let g = &self.geom;
         let state_b = match self.gdn_state {
             StateDtype::F16 => 2,
             StateDtype::F32 => 4,
@@ -158,16 +242,19 @@ impl RuntimeParams {
             ),
             Class::new(
                 "fn.gdn_state",
-                slots * GDN_LAYERS * GDN_STATE_ELEMS_PER_LAYER * state_b,
+                slots * g.gdn_layers * g.gdn_state_elems_per_layer * state_b,
             ),
-            Class::new("fn.gdn_conv", slots * GDN_LAYERS * GDN_CONV_BYTES_PER_LAYER),
+            Class::new(
+                "fn.gdn_conv",
+                slots * g.gdn_layers * g.gdn_conv_bytes_per_layer,
+            ),
             Class::new(
                 "fn.ple_conv",
-                self.max_seqs * ple_conv_bytes_per_seq(self.gdn_slots_per_seq.saturating_sub(1)),
+                self.max_seqs * g.ple_conv_bytes_per_seq(self.gdn_slots_per_seq.saturating_sub(1)),
             ),
             Class::new("fn.arena.prefill", self.prefill_arena),
             Class::new("fn.arena.decode", self.decode_arena),
-            Class::new("xtier.xptr", XPTR_BYTES),
+            Class::new("xtier.xptr", g.xptr_bytes),
         ]
     }
 }
@@ -431,11 +518,16 @@ impl Ep2Budget {
     }
 }
 
+/// Minimum live `MemAvailable` kept unpinned when live memory telemetry is present.
+pub const AVAIL_FREE_FLOOR: u64 = 4 * GIB;
+
 /// The host side: the pinned RAM L2 per rank beside the box and the 27B's pinned use.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostBudget {
     /// `MemTotal` of the box.
     pub mem_total: u64,
+    /// Optional live `MemAvailable` from `/proc/meminfo` (None in synthetic tests).
+    pub mem_available: Option<u64>,
     /// What the box itself uses (OS, services): 8 GiB on this box (`free -g`).
     pub box_used: u64,
     /// RAM left free for the OS page cache and the other workstreams: 16 GiB.
@@ -452,6 +544,8 @@ pub struct HostBudget {
     /// FN99: the token embedding half in pinned RAM per rank (`--fn-embed-placement ram`, read in
     /// place by the drafter chain; 0 = the VRAM half, FN22's).
     pub embed_per_rank: u64,
+    /// FN113: the tiered prefix tree's pinned RAM slab per rank (`--fn-prefix-tree-ram-gib`).
+    pub prefix_tree_per_rank: u64,
 }
 
 impl HostBudget {
@@ -460,6 +554,7 @@ impl HostBudget {
     pub fn this_box(mem_total: u64) -> HostBudget {
         HostBudget {
             mem_total,
+            mem_available: None,
             box_used: 8 * GIB,
             free_floor: 16 * GIB,
             serve_pinned: 4 * GIB,
@@ -467,7 +562,16 @@ impl HostBudget {
             ple_cache_per_rank: GIB,
             kv_ram_per_rank: 0,
             embed_per_rank: 0,
+            prefix_tree_per_rank: 0,
         }
+    }
+
+    /// Attach a live `MemAvailable` reading so pinning never crowds live host RAM past
+    /// [`AVAIL_FREE_FLOOR`].
+    #[must_use]
+    pub fn with_mem_available(mut self, avail: u64) -> HostBudget {
+        self.mem_available = Some(avail);
+        self
     }
 
     /// FN99: with the embedding half of `bytes` a rank in pinned RAM.
@@ -484,8 +588,15 @@ impl HostBudget {
         self
     }
 
-    /// FN45b4: the bytes the boot pins: the serve plane + every rank's L2 (+ spare), PLE cache
-    /// and KV slab. `l2_slots` per rank.
+    /// FN113: with the tiered prefix tree's pinned RAM slab of `bytes` a rank.
+    #[must_use]
+    pub fn with_prefix_tree(mut self, bytes: u64) -> HostBudget {
+        self.prefix_tree_per_rank = bytes;
+        self
+    }
+
+    /// FN45b4: the bytes the boot pins: the serve plane + every rank's L2 (+ spare), PLE cache,
+    /// KV slab, embedding half, and prefix tree RAM tier. `l2_slots` per rank.
     #[must_use]
     pub fn pinned(&self, l2_slots: &[u64], stride: u64) -> u64 {
         self.serve_pinned
@@ -496,27 +607,62 @@ impl HostBudget {
                         + self.ple_cache_per_rank
                         + self.kv_ram_per_rank
                         + self.embed_per_rank
+                        + self.prefix_tree_per_rank
                 })
                 .sum::<u64>()
     }
 
-    /// FN45b4: refuse a boot whose pinned bytes ([`Self::pinned`]) exceed [`Self::pinnable`]
-    /// (the expert RAM cache is NOT shrunk to make room: that needs a replay number).
+    /// Bytes the engine may pin on this host considering both static `MemTotal` reserves and
+    /// (when set) live `MemAvailable` minus [`AVAIL_FREE_FLOOR`].
+    #[must_use]
+    pub fn effective_pinnable(&self) -> u64 {
+        let stat = self.pinnable();
+        match self.mem_available {
+            Some(avail) => stat.min(avail.saturating_sub(AVAIL_FREE_FLOOR)),
+            None => stat,
+        }
+    }
+
+    /// FN45b4: refuse a boot whose pinned bytes ([`Self::pinned`]) exceed
+    /// [`Self::effective_pinnable`] (the expert RAM cache is NOT shrunk to make room: that needs a
+    /// replay number).
     pub fn check(&self, l2_slots: &[u64], stride: u64) -> Result<(), BudgetError> {
-        let (want, have) = (self.pinned(l2_slots, stride), self.pinnable());
+        let (want, have) = (self.pinned(l2_slots, stride), self.effective_pinnable());
         if want > have {
             let g = |b: u64| b as f64 / GIB as f64;
+            let pt = if self.prefix_tree_per_rank > 0 {
+                format!(
+                    " + prefix tree {} x {:.2}",
+                    l2_slots.len(),
+                    g(self.prefix_tree_per_rank)
+                )
+            } else {
+                String::new()
+            };
+            let cap_why = match self.mem_available {
+                Some(avail) if avail.saturating_sub(AVAIL_FREE_FLOOR) < self.pinnable() => {
+                    format!(
+                        "live MemAvailable {:.2} - floor {:.0} (MemTotal {:.2})",
+                        g(avail),
+                        g(AVAIL_FREE_FLOOR),
+                        g(self.mem_total)
+                    )
+                }
+                _ => format!(
+                    "MemTotal {:.2} - box {:.0} - free floor {:.0}",
+                    g(self.mem_total),
+                    g(self.box_used),
+                    g(self.free_floor)
+                ),
+            };
             return Err(BudgetError::Plan(format!(
-                "the host pins {:.2} GiB (serve {:.2} + L2 + PLE + KV RAM {} x {:.2}) past the \
-                 {:.2} GiB pinnable (MemTotal {:.2} - box {:.0} - free floor {:.0})",
+                "the host pins {:.2} GiB (serve {:.2} + L2 + PLE + KV RAM {} x {:.2}{pt}) past the \
+                 {:.2} GiB pinnable ({cap_why})",
                 g(want),
                 g(self.serve_pinned),
                 l2_slots.len(),
                 g(self.kv_ram_per_rank),
                 g(have),
-                g(self.mem_total),
-                g(self.box_used),
-                g(self.free_floor)
             )));
         }
         Ok(())
@@ -535,7 +681,7 @@ impl HostBudget {
         step: u64,
     ) -> u64 {
         let base = self.clone().with_kv_ram(0).pinned(l2_slots, stride);
-        let left = self.pinnable().saturating_sub(base) / l2_slots.len().max(1) as u64;
+        let left = self.effective_pinnable().saturating_sub(base) / l2_slots.len().max(1) as u64;
         let per = left.saturating_sub(kv_align) / (8 * kv_token_bytes);
         per / step * step
     }
@@ -552,7 +698,7 @@ impl HostBudget {
     /// what fits. One more slot per rank is the swap spare.
     #[must_use]
     pub fn default_l2_slots(&self, complement: u64, stride: u64) -> u64 {
-        let avail = self.pinnable().saturating_sub(
+        let avail = self.effective_pinnable().saturating_sub(
             self.serve_pinned + self.ranks * (self.ple_cache_per_rank + self.embed_per_rank),
         );
         let fit = (avail / self.ranks / stride).saturating_sub(1);
@@ -567,7 +713,7 @@ impl HostBudget {
         l2_slots: u64,
         stride: u64,
     ) -> Result<(), BudgetError> {
-        ledger.declare(Pool::HostPinned, self.pinnable())?;
+        ledger.declare(Pool::HostPinned, self.effective_pinnable())?;
         ledger.reserve(Pool::HostPinned, "serve.pinned", self.serve_pinned)?;
         for r in 0..self.ranks {
             ledger.reserve(
@@ -594,6 +740,13 @@ impl HostBudget {
                     self.embed_per_rank,
                 )?;
             }
+            if self.prefix_tree_per_rank > 0 {
+                ledger.reserve(
+                    Pool::HostPinned,
+                    &format!("ptree.ram.rank{r}"),
+                    self.prefix_tree_per_rank,
+                )?;
+            }
         }
         Ok(())
     }
@@ -603,12 +756,16 @@ impl HostBudget {
     pub fn boot_line(&self, l2_slots: u64, complement: u64, stride: u64) -> String {
         let g = |b: u64| b as f64 / GIB as f64;
         let l2 = (l2_slots + 1) * stride;
+        let avail_note = match self.mem_available {
+            Some(a) => format!(" (MemAvailable {:.2})", g(a)),
+            None => String::new(),
+        };
         format!(
-            "fnhost: MemTotal {:.2} GiB - box {:.0} - free floor {:.0} = {:.2} GiB pinnable: serve {:.2} + {} x (L2 {} slots + 1 spare = {:.3} GiB + PLE cache {:.2} GiB{}{}) = {:.2} GiB | L2 {} the {} non-resident records per rank: {}",
+            "fnhost: MemTotal {:.2} GiB{avail_note} - box {:.0} - free floor {:.0} = {:.2} GiB pinnable: serve {:.2} + {} x (L2 {} slots + 1 spare = {:.3} GiB + PLE cache {:.2} GiB{}{}{}) = {:.2} GiB | L2 {} the {} non-resident records per rank: {}",
             g(self.mem_total),
             g(self.box_used),
             g(self.free_floor),
-            g(self.pinnable()),
+            g(self.effective_pinnable()),
             g(self.serve_pinned),
             self.ranks,
             l2_slots,
@@ -619,6 +776,11 @@ impl HostBudget {
             } else {
                 String::new()
             },
+            if self.prefix_tree_per_rank > 0 {
+                format!(" + prefix tree {:.2} GiB", g(self.prefix_tree_per_rank))
+            } else {
+                String::new()
+            },
             if self.embed_per_rank > 0 {
                 format!(" + embed {:.3} GiB", g(self.embed_per_rank))
             } else {
@@ -626,7 +788,11 @@ impl HostBudget {
             },
             g(self.serve_pinned
                 + self.ranks
-                    * (l2 + self.ple_cache_per_rank + self.kv_ram_per_rank + self.embed_per_rank)),
+                    * (l2
+                        + self.ple_cache_per_rank
+                        + self.kv_ram_per_rank
+                        + self.prefix_tree_per_rank
+                        + self.embed_per_rank)),
             if l2_slots >= complement { "covers" } else { "does NOT cover" },
             complement,
             if l2_slots >= complement {
@@ -635,5 +801,47 @@ impl HostBudget {
                 "demand (misses read from NVMe on their layer)"
             }
         )
+    }
+}
+
+#[cfg(test)]
+mod qw4_tests {
+    use super::*;
+
+    #[test]
+    fn qw4_ledger_geometry_of_flashnext_dims_is_the_old_consts() {
+        // Flash-Next at tp2 EP: 48 layers, 36 GDN, 24 v heads a rank of 128 x 128, conv 5,120 a
+        // rank at kernel 4, HC width 10,240, 256 local experts.
+        assert_eq!(
+            LedgerGeom::of(48, 36, 24, 128, 128, 5120, 4, 10_240, 256),
+            LedgerGeom::FLASHNEXT
+        );
+        assert_eq!(kv_token_bytes(13, 1, 256, 128, 4), (13_312, 832));
+        assert_eq!(RuntimeParams::default().geom, LedgerGeom::FLASHNEXT);
+        for spec in 0..5 {
+            assert_eq!(
+                LedgerGeom::FLASHNEXT.ple_conv_bytes_per_seq(spec),
+                geometry::ple_conv_bytes_per_seq(spec)
+            );
+        }
+        // Qwen4-35B-A3B at tp2 with the tp2 half records: 40 layers, 30 GDN, 16 v heads a rank,
+        // conv 4,096 a rank, HC width 8,192, 256 experts' halves a rank (docs/QWEN4-35B.md §2).
+        let q = LedgerGeom::of(40, 30, 16, 128, 128, 4096, 4, 8192, 256);
+        assert_eq!(q.expert_records, 10_240);
+        assert_eq!(q.gdn_state_elems_per_layer, 16 * 128 * 128);
+        assert_eq!(q.xptr_bytes, 40 * 2 * 257 * 3 * 8);
+        assert_eq!(kv_token_bytes(11, 1, 256, 128, 4), (11_264, 704));
+        let rt = RuntimeParams {
+            geom: q,
+            ..RuntimeParams::default()
+        };
+        let fnx = RuntimeParams::default().classes();
+        let c = rt.classes();
+        let get = |v: &[Class], n: &str| v.iter().find(|c| c.name == n).unwrap().bytes;
+        assert_eq!(
+            get(&c, "fn.gdn_state") * 36 * 24,
+            get(&fnx, "fn.gdn_state") * 30 * 16
+        );
+        assert_eq!(get(&c, "fn.ple_conv") * 10, get(&fnx, "fn.ple_conv") * 8);
     }
 }

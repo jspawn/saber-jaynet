@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "flashnext_qsa128"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_qsa128.hip"
-source_sha256 = "b233daedaffdc99ee3c4b4fe19abe6ccda8bc7e20c524961df2157d58b03352f"
+source_sha256 = "98bbddbf6e161fb39fa879e8fdd369edf4029d9546931142c10fe492653e437a"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "9637273338822aa51145f043e1ccc3e96f5d2558f734ef7c1a3f5d9f1882715f"
+build_hash = "544c3829861243851a607833c3531c1700ea358e9727b8d5a3f8876d8e40a211"
 hsaco = "flashnext_qsa128.hsaco"
-hsaco_sha256 = "224d3ec2e37faaf04a654c88ae551f18dcf5b7d43de5b51396f6dcdf15e90fb8"
+hsaco_sha256 = "353d6405e4a06343d097a244d6e7f6e2d9ad6a0b3da86d680faf4f42cda596e9"
 
 [[kernel]]
 name = "fn128_qsa_score_s1"
@@ -81,13 +81,355 @@ value_kind = "by_value"
 name = "rt"
 
 [[kernel]]
+name = "fn128_qsa_score_wmma_r32"
+symbol = "fn128_qsa_score_wmma_r32.kd"
+kernarg_segment_size = 68
+kernarg_segment_align = 8
+group_segment_fixed_size = 32768
+private_segment_fixed_size = 0
+vgpr_count = 159
+sgpr_count = 24
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "comp"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "bt"
+
+[[kernel.arg]]
+offset = 24
+size = 4
+value_kind = "by_value"
+name = "max_blocks"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "pos"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "scores"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "by_value"
+name = "sstride"
+
+[[kernel.arg]]
+offset = 56
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 60
+size = 4
+value_kind = "by_value"
+name = "rows_per_seq"
+
+[[kernel.arg]]
+offset = 64
+size = 4
+value_kind = "by_value"
+name = "rt"
+
+[[kernel]]
+name = "fn128_qsa_score_wmma_r32_g128"
+symbol = "fn128_qsa_score_wmma_r32_g128.kd"
+kernarg_segment_size = 68
+kernarg_segment_align = 8
+group_segment_fixed_size = 32768
+private_segment_fixed_size = 0
+vgpr_count = 140
+sgpr_count = 27
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "comp"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "bt"
+
+[[kernel.arg]]
+offset = 24
+size = 4
+value_kind = "by_value"
+name = "max_blocks"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "pos"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "scores"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "by_value"
+name = "sstride"
+
+[[kernel.arg]]
+offset = 56
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 60
+size = 4
+value_kind = "by_value"
+name = "rows_per_seq"
+
+[[kernel.arg]]
+offset = 64
+size = 4
+value_kind = "by_value"
+name = "rt"
+
+[[kernel]]
+name = "fn128_qsa_score_wmma_r32_g512"
+symbol = "fn128_qsa_score_wmma_r32_g512.kd"
+kernarg_segment_size = 68
+kernarg_segment_align = 8
+group_segment_fixed_size = 32768
+private_segment_fixed_size = 0
+vgpr_count = 174
+sgpr_count = 32
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "comp"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "bt"
+
+[[kernel.arg]]
+offset = 24
+size = 4
+value_kind = "by_value"
+name = "max_blocks"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "pos"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "scores"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "by_value"
+name = "sstride"
+
+[[kernel.arg]]
+offset = 56
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 60
+size = 4
+value_kind = "by_value"
+name = "rows_per_seq"
+
+[[kernel.arg]]
+offset = 64
+size = 4
+value_kind = "by_value"
+name = "rt"
+
+[[kernel]]
+name = "fn128_qsa_topk512_h8_k16"
+symbol = "fn128_qsa_topk512_h8_k16.kd"
+kernarg_segment_size = 36
+kernarg_segment_align = 8
+group_segment_fixed_size = 4240
+private_segment_fixed_size = 0
+vgpr_count = 91
+sgpr_count = 60
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "scores"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "by_value"
+name = "sstride"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "pos"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "sel"
+
+[[kernel.arg]]
+offset = 32
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel]]
+name = "fn128_qsa_topk512_h8_k32"
+symbol = "fn128_qsa_topk512_h8_k32.kd"
+kernarg_segment_size = 36
+kernarg_segment_align = 8
+group_segment_fixed_size = 4240
+private_segment_fixed_size = 0
+vgpr_count = 156
+sgpr_count = 106
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "scores"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "by_value"
+name = "sstride"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "pos"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "sel"
+
+[[kernel.arg]]
+offset = 32
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel]]
+name = "fn128_qsa_topk512_h8_k8"
+symbol = "fn128_qsa_topk512_h8_k8.kd"
+kernarg_segment_size = 36
+kernarg_segment_align = 8
+group_segment_fixed_size = 4240
+private_segment_fixed_size = 0
+vgpr_count = 62
+sgpr_count = 38
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "scores"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "by_value"
+name = "sstride"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "pos"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "sel"
+
+[[kernel.arg]]
+offset = 32
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel]]
 name = "fn128_qsa_topk512_k16"
 symbol = "fn128_qsa_topk512_k16.kd"
 kernarg_segment_size = 36
 kernarg_segment_align = 8
 group_segment_fixed_size = 4708
 private_segment_fixed_size = 0
-vgpr_count = 60
+vgpr_count = 77
 sgpr_count = 60
 wavefront_size = 32
 max_flat_workgroup_size = 512
@@ -129,7 +471,7 @@ kernarg_segment_size = 36
 kernarg_segment_align = 8
 group_segment_fixed_size = 4708
 private_segment_fixed_size = 0
-vgpr_count = 92
+vgpr_count = 97
 sgpr_count = 107
 wavefront_size = 32
 max_flat_workgroup_size = 512
@@ -171,7 +513,7 @@ kernarg_segment_size = 36
 kernarg_segment_align = 8
 group_segment_fixed_size = 5284
 private_segment_fixed_size = 0
-vgpr_count = 93
+vgpr_count = 97
 sgpr_count = 106
 wavefront_size = 32
 max_flat_workgroup_size = 1024
@@ -213,7 +555,7 @@ kernarg_segment_size = 36
 kernarg_segment_align = 8
 group_segment_fixed_size = 4708
 private_segment_fixed_size = 0
-vgpr_count = 50
+vgpr_count = 67
 sgpr_count = 38
 wavefront_size = 32
 max_flat_workgroup_size = 512
@@ -249,14 +591,212 @@ value_kind = "by_value"
 name = "m"
 
 [[kernel]]
+name = "fn128_qsa_union_bm"
+symbol = "fn128_qsa_union_bm.kd"
+kernarg_segment_size = 104
+kernarg_segment_align = 8
+group_segment_fixed_size = 49536
+private_segment_fixed_size = 0
+vgpr_count = 35
+sgpr_count = 49
+wavefront_size = 32
+max_flat_workgroup_size = 512
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "sel"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "pos"
+
+[[kernel.arg]]
+offset = 16
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 20
+size = 4
+value_kind = "by_value"
+name = "R"
+
+[[kernel.arg]]
+offset = 24
+size = 4
+value_kind = "by_value"
+name = "cps"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "bt"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "max_blocks"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "who"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "by_value"
+name = "wstride"
+
+[[kernel.arg]]
+offset = 64
+size = 8
+value_kind = "global_buffer"
+name = "kslot"
+
+[[kernel.arg]]
+offset = 72
+size = 8
+value_kind = "global_buffer"
+name = "kmask"
+
+[[kernel.arg]]
+offset = 80
+size = 8
+value_kind = "global_buffer"
+name = "kbits"
+
+[[kernel.arg]]
+offset = 88
+size = 8
+value_kind = "global_buffer"
+name = "nkeys"
+
+[[kernel.arg]]
+offset = 96
+size = 8
+value_kind = "by_value"
+name = "kstride"
+
+[[kernel]]
+name = "fn128_qsa_union_bm_tree"
+symbol = "fn128_qsa_union_bm_tree.kd"
+kernarg_segment_size = 112
+kernarg_segment_align = 8
+group_segment_fixed_size = 49376
+private_segment_fixed_size = 0
+vgpr_count = 27
+sgpr_count = 57
+wavefront_size = 32
+max_flat_workgroup_size = 512
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "sel"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "pos"
+
+[[kernel.arg]]
+offset = 16
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 20
+size = 4
+value_kind = "by_value"
+name = "R"
+
+[[kernel.arg]]
+offset = 24
+size = 4
+value_kind = "by_value"
+name = "cps"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "bt"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "max_blocks"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "who"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "by_value"
+name = "wstride"
+
+[[kernel.arg]]
+offset = 64
+size = 8
+value_kind = "global_buffer"
+name = "kslot"
+
+[[kernel.arg]]
+offset = 72
+size = 8
+value_kind = "global_buffer"
+name = "kmask"
+
+[[kernel.arg]]
+offset = 80
+size = 8
+value_kind = "global_buffer"
+name = "kbits"
+
+[[kernel.arg]]
+offset = 88
+size = 8
+value_kind = "global_buffer"
+name = "nkeys"
+
+[[kernel.arg]]
+offset = 96
+size = 8
+value_kind = "by_value"
+name = "kstride"
+
+[[kernel.arg]]
+offset = 104
+size = 8
+value_kind = "global_buffer"
+name = "anc"
+
+[[kernel]]
 name = "fn128_qsa_union_s"
 symbol = "fn128_qsa_union_s.kd"
 kernarg_segment_size = 104
 kernarg_segment_align = 8
 group_segment_fixed_size = 53488
 private_segment_fixed_size = 0
-vgpr_count = 36
-sgpr_count = 48
+vgpr_count = 35
+sgpr_count = 49
 wavefront_size = 32
 max_flat_workgroup_size = 512
 
@@ -351,8 +891,8 @@ kernarg_segment_size = 104
 kernarg_segment_align = 8
 group_segment_fixed_size = 53488
 private_segment_fixed_size = 0
-vgpr_count = 36
-sgpr_count = 48
+vgpr_count = 35
+sgpr_count = 49
 wavefront_size = 32
 max_flat_workgroup_size = 1024
 

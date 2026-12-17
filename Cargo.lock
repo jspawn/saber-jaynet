@@ -1488,11 +1488,11 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "saber-abi"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "saber-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1524,7 +1524,7 @@ dependencies = [
 
 [[package]]
 name = "saber-console"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1550,7 +1550,7 @@ dependencies = [
 
 [[package]]
 name = "saber-cpux"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "libc",
  "saber-test-scratch",
@@ -1558,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "saber-engine"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "saber-exec"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "saber-abi",
  "saber-hip",
@@ -1594,7 +1594,7 @@ dependencies = [
 
 [[package]]
 name = "saber-hip"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "libc",
  "libloading",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "saber-hsa"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "libc",
  "libloading",
@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "saber-kernels"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "hex",
  "serde",
@@ -1627,7 +1627,7 @@ dependencies = [
 
 [[package]]
 name = "saber-mem"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "hex",
  "libc",
@@ -1643,9 +1643,11 @@ dependencies = [
 
 [[package]]
 name = "saber-model"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "fancy-regex",
  "hex",
  "minijinja",
  "minijinja-contrib",
@@ -1660,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "saber-plan"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "hex",
  "saber-kernels",
@@ -1675,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "saber-sched"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -1692,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "saber-serve"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1714,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "saber-shadow"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1733,11 +1735,11 @@ dependencies = [
 
 [[package]]
 name = "saber-test-scratch"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "saber-vision-input"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "image-webp",

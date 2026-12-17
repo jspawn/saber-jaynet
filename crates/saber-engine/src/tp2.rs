@@ -168,6 +168,27 @@ pub enum PeerRole {
     Follower,
 }
 
+/// An in-process [`saber_exec::IpcExchange`] handle (e.g. [`saber_exec::peer::ThreadPairExchange`])
+/// carried inside [`PeerConfig`] for single-process dual-GPU TP=2 (zero loopback TCP RTTs).
+#[derive(Clone)]
+pub struct InProcessExchange(pub std::sync::Arc<dyn saber_exec::IpcExchange>);
+
+impl std::fmt::Debug for InProcessExchange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InProcessExchange")
+            .field("rank", &self.0.rank())
+            .finish()
+    }
+}
+
+impl PartialEq for InProcessExchange {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for InProcessExchange {}
+
 /// How this process meets its peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerConfig {
@@ -181,6 +202,9 @@ pub struct PeerConfig {
     /// while it has nothing to do: a follower that hears nothing for this long exits and gives the
     /// card back rather than sitting on it (`CLAUDE.md`: every wait is deadline-bounded).
     pub deadline_s: u64,
+    /// Optional in-process exchange (`SABER_ONE_PROC=1`): when `Some`, both ranks run in one OS
+    /// process over `ThreadPairExchange` + direct UVA P2P instead of loopback TCP + `hipIpcOpenMemHandle`.
+    pub in_process: Option<InProcessExchange>,
 }
 
 /// What rank 0 tells rank 1 to do.

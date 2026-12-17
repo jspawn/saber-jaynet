@@ -15,10 +15,11 @@ enum class RowSrc { Uniform, Ragged };      // q_len for every sequence, or cu_q
 enum class MaskBy { Causal, Ancestor, Bits };
 enum class Tail { Partial, Merge, MergeDrop };
 
-template <int GQA_, int NW_, bool KV8_, KeyMap KM_, RowSrc RS_, MaskBy MB_, Tail TL_>
+template <int GQA_, int NW_, bool KV8_, KeyMap KM_, RowSrc RS_, MaskBy MB_, Tail TL_, bool I8_ = false>
 struct DecodeSpec {
   static constexpr int GQA = GQA_, NW = NW_;
   static constexpr bool KV8 = KV8_;
+  static constexpr bool I8 = I8_;
   static constexpr KeyMap KM = KM_;
   static constexpr RowSrc RS = RS_;
   static constexpr MaskBy MB = MB_;
@@ -211,6 +212,45 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
   const float kd = a.kscale ? a.kscale[seq * a.nkvh + kvh] : 1.0f;
   const float mul = (a.sm_scale * kd) * kLog2e;
 
+#ifdef SATTN_OPT_QV_LDS
+  // Q as the B operand of the score WMMA: keep low chunks in registers and stage high chunks in
+  // lane-private LDS. For NW=4 on bf16/fp8 KV, staging only 4 chunks (2 KiB/wave) cuts total LDS
+  // from 28,672 -> 20,480 B (lifting occupancy from 2 -> 3 WGs/CU = +50%) with PRIV=0!
+  constexpr int kQvHi = (NW == 4 && !S::KV8) ? 4 : 8;
+  constexpr int kQvLo = 16 - kQvHi;
+  u32x4 qv_lo[kQvLo];
+  __shared__ u32x4 qv_hi[NW][kQvHi][32];
+  {
+    const uint16_t* qp = (const uint16_t*)a.query + (tok * a.nqh + qhead) * kHead + 8 * hh;
+#pragma unroll
+    for (int t = 0; t < kQvLo; ++t) qv_lo[t] = ld16(qp + 16 * t);
+#pragma unroll
+    for (int t = 0; t < kQvHi; ++t) qv_hi[wv][t][lane] = ld16(qp + 16 * (kQvLo + t));
+  }
+  auto q_convert = [&]() {
+#pragma unroll
+    for (int t = 0; t < kQvLo; ++t) {
+      const u32x4 w = qv_lo[t];
+      u32x4 o;
+      o.x = rtz_pair(bf_lo(w.x) * mul, bf_hi(w.x) * mul);
+      o.y = rtz_pair(bf_lo(w.y) * mul, bf_hi(w.y) * mul);
+      o.z = rtz_pair(bf_lo(w.z) * mul, bf_hi(w.z) * mul);
+      o.w = rtz_pair(bf_lo(w.w) * mul, bf_hi(w.w) * mul);
+      qv_lo[t] = o;
+    }
+#pragma unroll
+    for (int t = 0; t < kQvHi; ++t) {
+      const u32x4 w = qv_hi[wv][t][lane];
+      u32x4 o;
+      o.x = rtz_pair(bf_lo(w.x) * mul, bf_hi(w.x) * mul);
+      o.y = rtz_pair(bf_lo(w.y) * mul, bf_hi(w.y) * mul);
+      o.z = rtz_pair(bf_lo(w.z) * mul, bf_hi(w.z) * mul);
+      o.w = rtz_pair(bf_lo(w.w) * mul, bf_hi(w.w) * mul);
+      qv_hi[wv][t][lane] = o;
+    }
+  };
+#define SATTN_QF(t) ((t) < kQvLo ? __builtin_bit_cast(f16x8, qv_lo[(t)]) : __builtin_bit_cast(f16x8, qv_hi[wv][(t) - kQvLo][lane]))
+#else
   // Q as the B operand of the score WMMA: lane (c, h) holds dims 16 t + 8 h .. +7 of row c, f16 RTZ (the raw
   // bf16 chunks are converted in place, after the first tile's V fetch has been issued)
   u32x4 qv[16];
@@ -232,6 +272,7 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
     }
   };
 #define SATTN_QF(t) __builtin_bit_cast(f16x8, qv[t])
+#endif
 
   // mask inputs
   int klimit = 0, tail0 = 0;
@@ -285,14 +326,22 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
       return wv + NW * n;
     }
   };
-  auto v_put = [&](int job, u32x4 raw) {
+  auto v_put = [&](int job, u32x4 raw, float vsc) {
     const int kg = job & 1;
     if constexpr (S::KV8) {
       const int d = 64 * (job >> 1) + 16 * vg + 2 * vi;
       u32x2 ev, od;
       unzip_pairs(raw, ev, od);
-      *lds_ptr((f16x8*)&sm.vt[d * VR + 8 * kg]) = e4m3x8_to_f16(ev);
-      *lds_ptr((f16x8*)&sm.vt[(d + 1) * VR + 8 * kg]) = e4m3x8_to_f16(od);
+      if constexpr (S::I8) {
+        float sv[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) sv[k] = __shfl(vsc, 8 * vg + k, 32);
+        *lds_ptr((f16x8*)&sm.vt[d * VR + 8 * kg]) = i8x8_to_f16_v(ev, sv);
+        *lds_ptr((f16x8*)&sm.vt[(d + 1) * VR + 8 * kg]) = i8x8_to_f16_v(od, sv);
+      } else {
+        *lds_ptr((f16x8*)&sm.vt[d * VR + 8 * kg]) = e4m3x8_to_f16(ev);
+        *lds_ptr((f16x8*)&sm.vt[(d + 1) * VR + 8 * kg]) = e4m3x8_to_f16(od);
+      }
     } else {
       const int d = 32 * (job >> 1) + 8 * vg + vi;
       *lds_ptr((f16x8*)&sm.vt[d * VR + 8 * kg]) = bf16x8_to_f16(raw);
@@ -308,13 +357,26 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
   int page = 0, page_next = 0;
   if constexpr (S::KM == KeyMap::Pages) page_next = btrow[t_lo];
   u32x4 vreg[S::kVPerWave];
+  float vsc_reg[S::kVPerWave];
   if constexpr (S::kVAhead) {
     page = page_next;
 #pragma unroll
     for (int n = 0; n < S::kVPerWave; ++n) {
       int job = vjob(n);
       const uint32_t vl[2] = {v_lane(t_lo, 0), v_lane(t_lo, 1)};
-      if (S::kVAll || job < S::kVJobs) vreg[n] = load_tr16(v_src(page, vl, job));
+      if (S::kVAll || job < S::kVJobs) {
+        vreg[n] = load_tr16(v_src(page, vl, job));
+        if constexpr (S::I8) {
+          const int db = job >> 1, kg = job & 1;
+          if constexpr (S::KM == KeyMap::List) {
+            const int s = slots[vl[kg]];
+            vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, s >> 4) + kVScaleOff + (s & 15) * 8 + db * 2));
+          } else {
+            const int key = min(t_lo * 16 + 8 * kg + vi, last);
+            vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, page) + kVScaleOff + (key & 15) * 8 + db * 2));
+          }
+        }
+      }
     }
   }
 
@@ -327,13 +389,26 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
     }
     const int k0 = t * 16;
     const uint8_t* kp;
+    float ksc[4];
     {
       int key = min(k0 + c, last);
       if constexpr (S::KM == KeyMap::List) {
         int s = slots[key];
-        kp = page_base<EB>(a, hb, s >> 4) + (uint32_t)(((s & 15) * kSlotElems + 8 * hh) * EB);
+        const uint8_t* kpb = page_base<EB>(a, hb, s >> 4);
+        kp = kpb + (uint32_t)(((s & 15) * kSlotElems + 8 * hh) * EB);
+        if constexpr (S::I8) {
+          const _Float16* ksp = (const _Float16*)(kpb + kKScaleOff + (s & 15) * 8);
+#pragma unroll
+          for (int g = 0; g < 4; ++g) ksc[g] = (float)ksp[g];
+        }
       } else {
-        kp = page_base<EB>(a, hb, page) + (uint32_t)(((key & 15) * kSlotElems + 8 * hh) * EB);
+        const uint8_t* kpb = page_base<EB>(a, hb, page);
+        kp = kpb + (uint32_t)(((key & 15) * kSlotElems + 8 * hh) * EB);
+        if constexpr (S::I8) {
+          const _Float16* ksp = (const _Float16*)(kpb + kKScaleOff + (key & 15) * 8);
+#pragma unroll
+          for (int g = 0; g < 4; ++g) ksc[g] = (float)ksp[g];
+        }
       }
     }
     typedef typename pick<S::KV8, u32x2, u32x4>::type KRaw;
@@ -346,12 +421,24 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
 #pragma unroll
         for (int n = n0; n < n0 + S::kVBatch && n < S::kVPerWave; ++n) {
           int job = vjob(n);
-          if (S::kVAll || job < S::kVJobs) vreg[n] = load_tr16(v_src(page, vl, job));
+          if (S::kVAll || job < S::kVJobs) {
+            vreg[n] = load_tr16(v_src(page, vl, job));
+            if constexpr (S::I8) {
+              const int db = job >> 1, kg = job & 1;
+              if constexpr (S::KM == KeyMap::List) {
+                const int s = slots[vl[kg]];
+                vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, s >> 4) + kVScaleOff + (s & 15) * 8 + db * 2));
+              } else {
+                const int key = min(t * 16 + 8 * kg + vi, last);
+                vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, page) + kVScaleOff + (key & 15) * 8 + db * 2));
+              }
+            }
+          }
         }
 #pragma unroll
         for (int n = n0; n < n0 + S::kVBatch && n < S::kVPerWave; ++n) {
           int job = vjob(n);
-          if (S::kVAll || job < S::kVJobs) v_put(job, vreg[n]);
+          if (S::kVAll || job < S::kVJobs) v_put(job, vreg[n], S::I8 ? vsc_reg[n] : 1.0f);
         }
         sched_fence();
       }
@@ -359,58 +446,131 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
 #pragma unroll
       for (int n = 0; n < S::kVPerWave; ++n) {
         int job = vjob(n);
-        if (S::kVAll || job < S::kVJobs) v_put(job, vreg[n]);
+        if (S::kVAll || job < S::kVJobs) v_put(job, vreg[n], S::I8 ? vsc_reg[n] : 1.0f);
       }
     }
     lds_sync();
+#ifndef SATTN_OPT_QV_LDS
     if constexpr (S::kVAhead) {
       if (t + 1 < t_hi) {
         const uint32_t vl[2] = {v_lane(t + 1, 0), v_lane(t + 1, 1)};
 #pragma unroll
         for (int n = 0; n < S::kVPerWave; ++n) {
           int job = vjob(n);
-          if (S::kVAll || job < S::kVJobs) vreg[n] = load_tr16(v_src(page_next, vl, job));
+          if (S::kVAll || job < S::kVJobs) {
+            vreg[n] = load_tr16(v_src(page_next, vl, job));
+            if constexpr (S::I8) {
+              const int db = job >> 1, kg = job & 1;
+              if constexpr (S::KM == KeyMap::List) {
+                const int s = slots[vl[kg]];
+                vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, s >> 4) + kVScaleOff + (s & 15) * 8 + db * 2));
+              } else {
+                const int key = min((t + 1) * 16 + 8 * kg + vi, last);
+                vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, page_next) + kVScaleOff + (key & 15) * 8 + db * 2));
+              }
+            }
+          }
         }
       }
     }
-
+#endif
     // ---- scores: A = K (row = key c of the tile, k = dims 16 t + 8 h ..), B = Q, chain over t ascending
     f32x8 sc = {0, 0, 0, 0, 0, 0, 0, 0};
     auto k_load = [&](KRaw (&r)[4], int g) {
 #pragma unroll
       for (int i = 0; i < 4; ++i) r[i] = *(const KRaw*)(kp + 16 * EB * (4 * g + i));
     };
-    auto k_widen = [&](const KRaw (&r)[4], f16x8 (&kf)[4]) {
+    auto k_widen = [&](const KRaw (&r)[4], f16x8 (&kf)[4], int g) {
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        if constexpr (S::KV8) {
+        if constexpr (S::I8) {
+          kf[i] = i8x8_to_f16_s(r[i], ksc[g]);
+        } else if constexpr (S::KV8) {
           kf[i] = e4m3x8_to_f16(r[i]);
         } else {
           kf[i] = bf16x8_to_f16(r[i]);
         }
       }
     };
+#ifdef SATTN_OPT_QV_LDS
+    auto v_ahead_prefetch = [&]() {
+      if constexpr (S::kVAhead) {
+        if (t + 1 < t_hi) {
+          const uint32_t vl[2] = {v_lane(t + 1, 0), v_lane(t + 1, 1)};
+#pragma unroll
+          for (int n = 0; n < S::kVPerWave; ++n) {
+            int job = vjob(n);
+            if (S::kVAll || job < S::kVJobs) {
+              vreg[n] = load_tr16(v_src(page_next, vl, job));
+              if constexpr (S::I8) {
+                const int db = job >> 1, kg = job & 1;
+                if constexpr (S::KM == KeyMap::List) {
+                  const int s = slots[vl[kg]];
+                  vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, s >> 4) + kVScaleOff + (s & 15) * 8 + db * 2));
+                } else {
+                  const int key = min((t + 1) * 16 + 8 * kg + vi, last);
+                  vsc_reg[n] = (float)(*(const _Float16*)(page_base<EB>(a, hb, page_next) + kVScaleOff + (key & 15) * 8 + db * 2));
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+#endif
     if constexpr (S::kKTwoInFlight) {
       KRaw kr[2][4];
       k_load(kr[0], 0);
+#ifdef SATTN_OPT_QV_LDS
+      // Issue next-tile V prefetch AFTER current-tile K group 0 loads so FIFO loadcnt retires K first.
+      v_ahead_prefetch();
+#endif
 #pragma unroll
       for (int g = 0; g < 4; ++g) {
         if (g + 1 < 4) k_load(kr[(g + 1) & 1], g + 1);
         sched_fence();
         f16x8 kf[4];
-        k_widen(kr[g & 1], kf);
+        k_widen(kr[g & 1], kf, g);
 #pragma unroll
         for (int i = 0; i < 4; ++i) sc = mma16(kf[i], SATTN_QF(4 * g + i), sc);
         sched_fence();
       }
+    } else if constexpr (!S::KV8) {
+      // Track B3: 2-wide K staging for bf16kv frees 16 VGPRs (eliminates 28B/16B spills while
+      // preserving 20,480 B LDS = 3 WGs/CU occupancy and exact mma16 chain order).
+      KRaw kr[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) kr[i] = *(const KRaw*)(kp + 16 * EB * i);
+#ifdef SATTN_OPT_QV_LDS
+      v_ahead_prefetch();
+#endif
+#pragma unroll
+      for (int g = 0; g < 8; ++g) {
+        sched_fence();
+        f16x8 kf[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) kf[i] = bf16x8_to_f16(kr[i]);
+        sched_fence();
+        if (g + 1 < 8) {
+#pragma unroll
+          for (int i = 0; i < 2; ++i) kr[i] = *(const KRaw*)(kp + 16 * EB * (2 * (g + 1) + i));
+        }
+        sched_fence();
+#pragma unroll
+        for (int i = 0; i < 2; ++i) sc = mma16(kf[i], SATTN_QF(2 * g + i), sc);
+      }
+      sched_fence();
     } else {
       KRaw kr[4];
       k_load(kr, 0);
+#ifdef SATTN_OPT_QV_LDS
+      v_ahead_prefetch();
+#endif
 #pragma unroll
       for (int g = 0; g < 4; ++g) {
         sched_fence();
         f16x8 kf[4];
-        k_widen(kr, kf);
+        k_widen(kr, kf, g);
         sched_fence();
         if (g + 1 < 4) k_load(kr, g + 1);
         sched_fence();
@@ -468,15 +628,27 @@ __device__ __forceinline__ void decode_body(const Params& a, int splits, const i
     const f16x8 pb = __builtin_bit_cast(f16x8, (u32x4){pw[0], pw[1], pw[2], pw[3]});
     // A = V^T (row = dim 16 g + c, k = keys 8 h ..), B = P
     const SATTN_LDS _Float16* vrow = lds_ptr(&sm.vt[c * VR + 8 * hh]);
+    if constexpr (!S::KV8 || NW == 3) {
 #pragma unroll
-    for (int g0 = 0; g0 < 16; g0 += 4) {
-      f16x8 vf[4];
+      for (int g0 = 0; g0 < 16; g0 += 2) {
+        const f16x8 vf0 = *(const SATTN_LDS f16x8*)(vrow + g0 * 16 * VR);
+        const f16x8 vf1 = *(const SATTN_LDS f16x8*)(vrow + (g0 + 1) * 16 * VR);
+        sched_fence();
+        acc[g0] = mma16(vf0, pb, acc[g0]);
+        acc[g0 + 1] = mma16(vf1, pb, acc[g0 + 1]);
+        sched_fence();
+      }
+    } else {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) vf[i] = *(const SATTN_LDS f16x8*)(vrow + (g0 + i) * 16 * VR);
-      sched_fence();
+      for (int g0 = 0; g0 < 16; g0 += 4) {
+        f16x8 vf[4];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) acc[g0 + i] = mma16(vf[i], pb, acc[g0 + i]);
-      sched_fence();
+        for (int i = 0; i < 4; ++i) vf[i] = *(const SATTN_LDS f16x8*)(vrow + (g0 + i) * 16 * VR);
+        sched_fence();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[g0 + i] = mma16(vf[i], pb, acc[g0 + i]);
+        sched_fence();
+      }
     }
   }
 

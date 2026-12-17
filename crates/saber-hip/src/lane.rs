@@ -129,7 +129,8 @@ impl Lane {
         let Some(p) = self.q.front_mut() else { return };
         let i = p.next;
         let n = p.jobs.len();
-        match issue(p.jobs[i]) {
+        let job = std::mem::replace(&mut p.jobs[i], RawJob::DeviceSynchronize);
+        match issue(job) {
             Ok(()) => {
                 p.next += 1;
                 if p.next == n {

@@ -85,6 +85,14 @@ pub fn verify_width_law(q_len: u32) -> Result<()> {
 
 /// The committed attention / MTP-expert launch table (workstream FN10).
 pub const PROD_ATTN_RULES_TEXT: &str = include_str!("../rules/flashnext_attn_gfx1201.toml");
+/// QW4-WP2c: Qwen4-35B-A3B's table at GQA 8 (the `flashnext_attn_g8` twins: widths 1..=8 at NW 4),
+/// measured on card 1. Flash-Next's table above is untouched.
+pub const G8_ATTN_RULES_TEXT: &str = include_str!("../rules/flashnext_attn_g8_gfx1201.toml");
+
+/// The GQA a table without a `gqa` key is for (every table before QW4-WP2c: Flash-Next's).
+const fn default_gqa() -> u32 {
+    GQA
+}
 
 /// The split law's constants at one kv head (`[decode_splits]`): the reference's, row for row.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -141,6 +149,10 @@ pub struct MtpSplitRow {
 pub struct AttnRules {
     pub schema_version: u32,
     pub name: String,
+    /// QW4-WP2c: the query heads per kv head the table's decode symbols are instantiated at (12 =
+    /// Flash-Next's `flashnext_attn`, 8 = Qwen4's `flashnext_attn_g8`); absent = 12.
+    #[serde(default = "default_gqa")]
+    pub gqa: u32,
     pub decode_splits: SplitLawConsts,
     pub decode_route: Vec<DecodeRouteRow>,
     pub mtp_expert_split: Vec<MtpSplitRow>,
@@ -164,6 +176,41 @@ impl AttnRules {
         Self::from_toml(PROD_ATTN_RULES_TEXT)
     }
 
+    /// QW4-WP2c: the committed table of a GQA (12 = [`Self::prod`] exactly, 8 = Qwen4's); any
+    /// other GQA has no decode instantiation and is refused by name.
+    pub fn for_gqa(gqa: u32) -> Result<Self> {
+        match gqa {
+            GQA => Self::prod(),
+            8 => Self::from_toml(G8_ATTN_RULES_TEXT),
+            _ => Err(Error::Rule(format!(
+                "flashnext decode attention: GQA {gqa} has no decode instantiation (12, 8)"
+            ))),
+        }
+    }
+
+    /// The verify-width law at this table's GQA: `DECODE_ROW_CAP / gqa` (5 at 12, 8 at 8).
+    #[must_use]
+    pub const fn max_verify_rows(&self) -> u32 {
+        DECODE_ROW_CAP / self.gqa
+    }
+
+    /// The verify-width law as a check at this table's GQA (== [`verify_width_law`] at GQA 12).
+    pub fn width_law(&self, q_len: u32) -> Result<()> {
+        if self.gqa == GQA {
+            return verify_width_law(q_len);
+        }
+        if q_len == 0 || q_len > self.max_verify_rows() {
+            return Err(Error::Rule(format!(
+                "flash-next decode attention: {q_len} query rows x GQA {} = {} rows; the decode \
+                 kernel holds {DECODE_ROW_CAP}, so the verify width is 1..={}",
+                self.gqa,
+                q_len * self.gqa,
+                self.max_verify_rows()
+            )));
+        }
+        Ok(())
+    }
+
     /// Parse and validate a table.
     pub fn from_toml(text: &str) -> Result<Self> {
         let r: AttnRules = toml::from_str(text).map_err(|e| Error::Parse(e.to_string()))?;
@@ -180,6 +227,12 @@ impl AttnRules {
                 law.kv_heads, law.tile
             )));
         }
+        if self.gqa != GQA && self.gqa != 8 {
+            return Err(Error::Rule(format!(
+                "flashnext attention rules: gqa {} has no decode instantiation (12, 8)",
+                self.gqa
+            )));
+        }
         if law.ceiling > DECLC_MAX_SPLITS || !law.ceiling.is_power_of_two() || law.floor == 0 {
             return Err(Error::Rule(format!(
                 "flashnext attention rules: ceiling {} must be a power of two <= {DECLC_MAX_SPLITS}",
@@ -188,7 +241,7 @@ impl AttnRules {
         }
         // Every (width, batch) has a row whose band reaches the top: no context falls off the
         // table.
-        for w in 1..=MAX_VERIFY_ROWS {
+        for w in 1..=self.max_verify_rows() {
             for b in DECODE_BATCHES {
                 if !self
                     .decode_route
@@ -202,7 +255,7 @@ impl AttnRules {
             }
         }
         for r in &self.decode_route {
-            verify_width_law(r.rows)?;
+            self.width_law(r.rows)?;
             if r.fill_target == 0 || !DECODE_BATCHES.contains(&r.batch) {
                 return Err(Error::Rule(format!(
                     "flashnext attention rules: bad row {r:?}"
@@ -238,7 +291,7 @@ impl AttnRules {
     /// The route row for `q_len` rows per sequence, `num_seqs` sequences, a plan context
     /// `max_ctx`: the smallest captured batch holding `num_seqs`, the first band holding `max_ctx`.
     pub fn row(&self, q_len: u32, max_ctx: u32, num_seqs: u32) -> Result<&DecodeRouteRow> {
-        verify_width_law(q_len)?;
+        self.width_law(q_len)?;
         let widest = DECODE_BATCHES[DECODE_BATCHES.len() - 1];
         let batch = DECODE_BATCHES
             .iter()
@@ -285,23 +338,30 @@ impl AttnRules {
 
     /// The split count a decode step takes (its row's fill target through the law).
     pub fn decode_splits(&self, q_len: u32, max_ctx: u32, num_seqs: u32) -> Result<u32> {
-        let row = self.row(q_len, max_ctx, num_seqs)?;
+        let widest = DECODE_BATCHES[DECODE_BATCHES.len() - 1];
+        let row = self.row(q_len, max_ctx, num_seqs.min(widest))?;
         Ok(self.splits_with_fill(row.fill_target, max_ctx, num_seqs))
     }
 
     /// The decode launch: splits, form, symbol. One segment is always the pair (declc has nothing
     /// to merge).
     pub fn decode_route(&self, q_len: u32, max_ctx: u32, num_seqs: u32) -> Result<DecodeRoute> {
-        let row = self.row(q_len, max_ctx, num_seqs)?;
+        let widest = DECODE_BATCHES[DECODE_BATCHES.len() - 1];
+        let row = self.row(q_len, max_ctx, num_seqs.min(widest))?;
         let splits = self.splits_with_fill(row.fill_target, max_ctx, num_seqs);
         let form = if splits < 2 || row.form == RowForm::Pair {
             AttnForm::DecodePair
         } else {
             AttnForm::DecodeDeclc
         };
-        let symbol = match form {
-            AttnForm::DecodeDeclc => routed_declc_symbol(q_len)?,
-            _ => format!("fn_attn_decode_h256_gqa12_bf16kv_nw{ROUTED_DECODE_NW}"),
+        let symbol = match (form, self.gqa) {
+            (AttnForm::DecodeDeclc, GQA) => routed_declc_symbol(q_len)?,
+            (_, GQA) => format!("fn_attn_decode_h256_gqa12_bf16kv_nw{ROUTED_DECODE_NW}"),
+            // QW4-WP2c: the `flashnext_attn_g8` twins (every width 1..=8 holds in NW 4's 64 rows)
+            (AttnForm::DecodeDeclc, g) => {
+                format!("fn_attn_declc_h256_gqa{g}_bf16kv_nw{ROUTED_DECODE_NW}")
+            }
+            (_, g) => format!("fn_attn_decode_h256_gqa{g}_bf16kv_nw{ROUTED_DECODE_NW}"),
         };
         Ok(DecodeRoute {
             splits,
@@ -739,6 +799,52 @@ pub fn symbols() -> Vec<(&'static str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qw4wp2c_attention_tables_by_gqa() {
+        // GQA 12 IS the committed Flash-Next table, routed exactly as before
+        let fn_ = AttnRules::for_gqa(12).unwrap();
+        let prod = AttnRules::prod().unwrap();
+        assert_eq!(fn_, prod);
+        assert_eq!(prod.gqa, 12);
+        assert_eq!(prod.max_verify_rows(), MAX_VERIFY_ROWS);
+        // GQA 8: widths 1..=8 at every batch and band, the g8 twins' symbols, the same split law
+        let g8 = AttnRules::for_gqa(8).unwrap();
+        assert_eq!((g8.gqa, g8.max_verify_rows()), (8, 8));
+        assert_eq!(
+            g8.max_verify_rows(),
+            crate::qw4::max_verify_rows(8, ROUTED_DECODE_NW)
+        );
+        assert_eq!(g8.decode_splits, prod.decode_splits);
+        for w in 1..=8 {
+            for b in [1, 2, 3, 4, 5, 8] {
+                for ctx in [1, 2048, 2049, 8192, 8193, 32768, 1 << 20] {
+                    let r = g8.decode_route(w, ctx, b).unwrap();
+                    assert!(
+                        r.symbol.contains("_gqa8_") && r.symbol.ends_with("_nw4"),
+                        "{}",
+                        r.symbol
+                    );
+                    // the split count is the law's at the row's fill target (a class, unchanged: 192)
+                    assert_eq!(r.splits, g8.splits_with_fill(192, ctx, b));
+                    if w <= MAX_VERIFY_ROWS {
+                        assert_eq!(r.splits, prod.decode_route(w, ctx, b).unwrap().splits);
+                        assert!(!prod
+                            .decode_route(w, ctx, b)
+                            .unwrap()
+                            .symbol
+                            .contains("gqa8"));
+                    }
+                }
+            }
+        }
+        // CONTROLS: width 9 at GQA 8 and width 6 at GQA 12 are refused; GQA 6 has no table
+        assert!(g8.decode_route(9, 2048, 1).is_err());
+        assert!(prod.decode_route(6, 2048, 1).is_err());
+        assert!(AttnRules::for_gqa(6).is_err());
+        let t = G8_ATTN_RULES_TEXT.replacen("gqa = 8", "gqa = 6", 1);
+        assert!(AttnRules::from_toml(&t).is_err());
+    }
 
     /// The verify-width law, asserted: widths 1..=5 fit the 64-row decode kernel at GQA 12 and map
     /// to NW 1, 2, 3, 3, 4; width 6 (MTP-5) and 0 are refused by name.

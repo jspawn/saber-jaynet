@@ -701,7 +701,7 @@ impl ReadyStep {
             bucket: self.bucket,
             step_index: self.step_index,
             slots: &self.slots,
-            padded_slots: self.bucket.batch - self.running,
+            padded_slots: self.bucket.batch.saturating_sub(self.running),
         }
     }
 }
@@ -4093,7 +4093,77 @@ impl Core {
             .iter()
             .position(|s| s.prefilling() && s.steppable())?;
         let remaining = self.running[index].prefill_room() as u32;
-        self.chunk_step(index, remaining.min(room), admitted)
+        let first = self.chunk_step(index, remaining.min(room), admitted)?;
+        // Item 1 (Batched Ragged Prefill): when enabled (`batch_max > 1`, e.g. FlashNext/Qwen4)
+        // and multiple short dense-band prompts are waiting simultaneously (`done_before + chunk <= 2051`),
+        // pack up to `batch_max` into one prefill forward pass (`SABER_PREFILL_BATCH=0` disables).
+        let max_batch = self.config.prefill.batch_max as usize;
+        let batch_on =
+            max_batch > 1 && std::env::var("SABER_PREFILL_BATCH").as_deref() != Ok("0");
+        if !batch_on {
+            return Some(first);
+        }
+        let Prepared::Ready(mut step) = first else {
+            return Some(first);
+        };
+        const DENSE_LIMIT: u32 = 2051;
+        let first_s = &step.slots[0];
+        let first_c = first_s.chunk.map_or(first_s.input_tokens.len() as u32, |c| c.prompt_tokens);
+        let first_ctx = first_s.context_len + first_c;
+        if first_ctx > DENSE_LIMIT {
+            return Some(Prepared::Ready(step));
+        }
+        let max_budget = room.min(self.config.prefill.room(false));
+        let mut total_rows = first_c;
+        for j in (index + 1)..self.running.len() {
+            if step.slots.len() >= max_batch || total_rows >= max_budget {
+                break;
+            }
+            let s = &self.running[j];
+            if !s.prefilling() || !s.steppable() {
+                continue;
+            }
+            let rem = (s.prefill_room() as u32).min(max_budget - total_rows);
+            if rem == 0 {
+                break;
+            }
+            let Some((chunk, _)) = self.config.prefill.chunk_for(rem) else {
+                continue;
+            };
+            let done_before = s.prefilled as u32;
+            if done_before + chunk > DENSE_LIMIT || total_rows + chunk > max_budget {
+                continue;
+            }
+            let last = s.prefilled + chunk as usize >= s.prefill_len;
+            let input: Vec<TokenId> =
+                s.tokens[s.prefilled..s.prefilled + chunk as usize].to_vec();
+            let slot_idx = step.slots.len() as u32;
+            step.slots.push(BatchSlot {
+                request_id: s.request_id,
+                seq_id: s.seq_id,
+                slot: slot_idx,
+                kv_blocks: s.kv.blocks.clone(),
+                gdn_set: s.gdn.set,
+                verify_width: 0,
+                input_tokens: input,
+                context_len: done_before,
+                first_step: s.prefilled == 0,
+                sampling: s.sampling(),
+                chunk: Some(PrefillChunk {
+                    prompt_tokens: chunk,
+                    tokens_done_before: done_before,
+                    last,
+                    next_prompt_token: if last {
+                        None
+                    } else {
+                        s.tokens.get(s.prefilled + chunk as usize).copied()
+                    },
+                }),
+            });
+            total_rows += chunk;
+        }
+        step.running = step.slots.len() as u32;
+        Some(Prepared::Ready(step))
     }
 
     /// C10: a PACKED step's chunks — [`crate::mixed_law::pack`] over the queued prompts' unpacked
@@ -4652,7 +4722,7 @@ impl Core {
             step_index: ready.step_index,
             bucket: ready.bucket,
             sequences: ready.running,
-            padded_slots: ready.bucket.batch - ready.running,
+            padded_slots: ready.bucket.batch.saturating_sub(ready.running),
             verify_width: ready.width,
             committed_tokens,
             admitted: ready.admitted,

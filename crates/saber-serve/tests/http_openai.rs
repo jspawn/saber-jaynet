@@ -2747,3 +2747,47 @@ async fn multi_token_step_hitting_eos_counts_only_up_to_eos() {
     assert_eq!(body["choices"][0]["finish_reason"], json!("stop"), "{body}");
     assert_eq!(body["usage"]["completion_tokens"], json!(3), "{body}");
 }
+
+/// QW4-WP6d: a 1M-context boot accepts a token-id prompt past axum's 2 MiB default body cap (the
+/// served 1M needle died as a connection reset: the 1,047,552-id body is ~7.3 MB). CONTROL: the
+/// 4,096-context boot keeps the 2 MiB cap and answers 413.
+#[tokio::test]
+async fn a_long_context_boot_accepts_a_body_past_two_mib() {
+    use saber_serve::server::{body_limit, BODY_LIMIT_FLOOR};
+    assert_eq!(body_limit(4096), BODY_LIMIT_FLOOR);
+    assert_eq!(body_limit(131_072), BODY_LIMIT_FLOOR);
+    assert_eq!(body_limit(1 << 20), 16 << 20);
+    // 700,000 byte-vocabulary ids of 3 digits: ~2.8 MB of JSON
+    let ids: Vec<u32> = (0..700_000u32).map(|i| 100 + i % 150).collect();
+    let body = json!({"model": "Qwen3.8", "prompt": ids, "max_tokens": 4});
+    assert!(serde_json::to_vec(&body).unwrap().len() > BODY_LIMIT_FLOOR);
+    for (ctx, want) in [(1u32 << 20, 200u16), (4096, 413)] {
+        let mut info = model_info();
+        info.max_model_len = ctx as usize;
+        let engine = Arc::new(MockEngine::new(info));
+        engine.push_script(MockScript::in_steps_of(
+            bytes_of("ok"),
+            1,
+            FinishReason::Stop,
+        ));
+        let state = ServerState::builder(
+            engine.clone(),
+            Arc::new(ByteCodec),
+            Arc::new(MinimalChatRenderer),
+        )
+        .build();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { saber_serve::server::serve(state, listener).await.unwrap() });
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/completions"))
+            .json(&body)
+            .send()
+            .await;
+        match r {
+            Ok(r) => assert_eq!(r.status().as_u16(), want, "ctx {ctx}"),
+            // the refused upload may surface as a reset before the 413 is read
+            Err(e) => assert_eq!(want, 413, "ctx {ctx}: {e}"),
+        }
+    }
+}

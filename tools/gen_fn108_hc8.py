@@ -174,7 +174,7 @@ def derive(src):
     ups = sub(ups, "      wf[u] = *(const bf16x8 *)(bp + (h + u) * 16);\n",
               "      {\n"
               "        const uint2 c = *(const uint2 *)(cp + (h + u) * 16);\n"
-              "        wf[u] = fn8_deq(c.x, c.y, sp[((h + u) * 16 + kh) / 80]);\n"
+              "        wf[u] = fn8_deq(c.x, c.y, sp[((h + u) * 16 + kh) / FN8_UG]);\n"
               "      }\n")
 
     # ---- the up "p" (prefill)
@@ -198,7 +198,7 @@ def derive(src):
               "    for (int s = 0; s < FN_S; ++s) {\n"
               "      const uint2 c = *(const uint2 *)(cp0 + (long)s * FN_H * FN_R + ks * 16);\n"
               "      wv[s] = make_uint4(c.x, c.y,\n"
-              "                         __float_as_uint(sp0[s * FN_H * 4 + (ks * 16 + kh) / 80]), 0u);\n"
+              "                         __float_as_uint(sp0[s * FN_H * 4 + (ks * 16 + kh) / FN8_UG]), 0u);\n"
               "    }\n")
     upp = sub(upp, """  auto fm = [&](const bf16x8 *av, const bf16x8 *wv) {
 #pragma unroll
@@ -240,11 +240,12 @@ def derive(src):
   FN8_DOWN2(fn_hc_down_expand_v2_##CFG##_h8, 1, MF, 4, NW, T, KC, PF, 1)                            \\
   FN8_DOWN2(fn_hc_down_combine_v2_##CFG##_h8, 2, MF, 4, NW, T, KC, PF, 1)                           \\
   FN8_DOWN2(fn_hc_down_final_v2_##CFG##_h8, 2, MF, 0, NW, T, KC, PF, 1)
-// the parents' cfg rows (flashnext_hc.hip FN_DOWN2_CFG / FN_DOWN2D_CFG)
-FN8_DOWN2_CFG(m1w7t1, 1, 7, 1, 640, 8)
-FN8_DOWN2_CFG(m1w3t1, 1, 3, 1, 320, 10)
-FN8_DOWN2_CFG(m2w21t1, 2, 21, 1, 320, 10)
-FN8_DOWN2D_CFG(m1w3t1d, 1, 3, 1, 320, 10)
+// the parents' cfg rows (flashnext_hc.hip FN_DOWN2_CFG / FN_DOWN2D_CFG; the chunk knobs are the
+// geometry block's, QW4-WP2b)
+FN8_DOWN2_CFG(m1w7t1, 1, 7, 1, FN_KC2, 8)
+FN8_DOWN2_CFG(m1w3t1, 1, 3, 1, FN_KC1, FN_PF1)
+FN8_DOWN2_CFG(m2w21t1, 2, 21, 1, FN_KC1, FN_PF1)
+FN8_DOWN2D_CFG(m1w3t1d, 1, 3, 1, FN_KC1, FN_PF1)
 
 #define FN8_UP2(NAME, BODY, NTH, ...)                                                             \\
   extern "C" __global__ __launch_bounds__(NTH) void NAME(                                         \\

@@ -570,3 +570,114 @@ impl Drop for IoUring {
         }
     }
 }
+
+/// FITQ-I4b (`--fn-ple-resident`): a READ-ONLY shared mapping of a whole file. Its pages are the
+/// kernel's page cache, so every process that maps the same file shares ONE copy in RAM (the two
+/// rank processes hold the PLE table once, not twice).
+pub struct RoMap {
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: the mapping is PROT_READ and never written through; shared immutable bytes are safe to
+// read from any thread, and `Drop` unmaps exactly once.
+unsafe impl Send for RoMap {}
+// SAFETY: as above (read-only shared bytes).
+unsafe impl Sync for RoMap {}
+
+impl std::fmt::Debug for RoMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RoMap({} B)", self.len)
+    }
+}
+
+impl RoMap {
+    /// Map `path` whole (read-only, shared); nothing is read until a page is touched or populated.
+    pub fn open(path: &Path) -> io::Result<RoMap> {
+        let file = File::open(path)?;
+        let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
+        if len == 0 {
+            return Err(io::Error::other("empty file"));
+        }
+        // SAFETY: a fresh read-only shared mapping of an open fd over its whole length; the
+        // mapping outlives the fd by POSIX rules; nothing aliases it mutably.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(RoMap {
+            ptr: p.cast_const().cast(),
+            len,
+        })
+    }
+
+    /// The mapped bytes.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: `ptr`/`len` are the live read-only mapping (unmapped only in `Drop`).
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// Fault `[off, off + len)` into RAM now (`MADV_POPULATE_READ`; falls back to touching one
+    /// byte a page when the kernel refuses it). Returns the bytes populated.
+    pub fn populate(&self, off: u64, len: u64) -> io::Result<u64> {
+        const PAGE: u64 = 4096;
+        let start = off / PAGE * PAGE;
+        let end = (off + len).min(self.len as u64);
+        if end <= start {
+            return Ok(0);
+        }
+        // SAFETY: the range lies inside the live mapping (clamped to `len` above, page aligned).
+        let rc = unsafe {
+            libc::madvise(
+                self.ptr.add(start as usize).cast_mut().cast(),
+                (end - start) as usize,
+                22, /* MADV_POPULATE_READ (Linux 5.14) */
+            )
+        };
+        if rc != 0 {
+            let b = self.bytes();
+            let mut acc = 0u8;
+            let mut p = start;
+            while p < end {
+                acc ^= std::hint::black_box(b[p as usize]);
+                p += PAGE;
+            }
+            std::hint::black_box(acc);
+        }
+        Ok(end - start)
+    }
+}
+
+impl Drop for RoMap {
+    fn drop(&mut self) {
+        // SAFETY: exactly the pointer/length `mmap` returned; no borrow outlives `&self`.
+        unsafe {
+            libc::munmap(self.ptr.cast_mut().cast(), self.len);
+        }
+    }
+}
+
+/// This thread's major page faults so far (`getrusage(RUSAGE_THREAD)`): the drive reads a
+/// page-cache-resident table still had to do.
+#[must_use]
+pub fn thread_majflt() -> u64 {
+    // SAFETY: `getrusage` writes the zeroed struct we own; RUSAGE_THREAD = 1 on Linux.
+    unsafe {
+        let mut u: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(1, &mut u) == 0 {
+            u.ru_majflt as u64
+        } else {
+            0
+        }
+    }
+}

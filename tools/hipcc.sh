@@ -5,7 +5,14 @@ set -euo pipefail
 src=$1; out=$2; shift 2
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 . "$REPO/tools/lib/container.sh"
-IMG=${SABER_IMAGE:-localhost/saber-dev:latest}
+if [ -n "${SABER_IMAGE:-}" ]; then
+  IMG=$SABER_IMAGE
+elif $CTR image exists localhost/saber-dev:rocm101 >/dev/null 2>&1; then
+  # Prefer AMD clang 24 (gfx1201 RDNA4 codegen: dual-issue, zero spills) when available.
+  IMG=localhost/saber-dev:rocm101
+else
+  IMG=localhost/saber-dev:latest
+fi
 # A WORKTREE'S `.cache` IS A SYMLINK, and a container has to be told what it points at.
 # `saber-kbuild` writes its preprocessed source under `$REPO/.cache/kbuild`, which in a worktree is
 # `/work/.cache -> ~/saber/.cache` and dangles inside the container unless the TARGET is

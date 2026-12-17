@@ -218,6 +218,8 @@ impl NullForward {
             kv_pool_blocks: max_blocks * max_seqs.max(1),
             max_blocks,
             max_ctx: max_blocks * 16,
+            pair_rows: 0,
+            pair_tail: 0,
             max_seqs,
             kv_block_bytes: 16 * 1024,
             // The stub has one "attention layer", so the per-layer figure IS the arena stride.

@@ -50,7 +50,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use saber_hip::{
@@ -60,6 +60,7 @@ use saber_hip::{
 use thiserror::Error;
 
 use crate::dio::{AlignedBuf, OpenMode};
+use crate::fitq_pack::FitqPackSource;
 use crate::ledger::{Ledger, LedgerError, Pool};
 use crate::pack::{
     align_up, BufferPool, DeliveryOrder, PackError, PackReader, PackStream, PinnedView, PoolBuf,
@@ -453,10 +454,19 @@ impl UploadStats {
     }
 }
 
+#[derive(Debug)]
+enum UploadSource {
+    Pack(PackStream),
+    Fitq {
+        reader: PackReader,
+        source: Arc<FitqPackSource>,
+    },
+}
+
 /// One rank's cold-start upload.
 #[derive(Debug)]
 pub struct Upload {
-    stream: PackStream,
+    source: UploadSource,
     plan: UploadPlan,
     cfg: UploadConfig,
 }
@@ -464,9 +474,21 @@ pub struct Upload {
 impl Upload {
     /// Open `path` for rank `rank` and work out what the upload will do.
     ///
-    /// `path` is either a `rank<r>.pack` file or the pack directory holding it. Nothing is read
-    /// beyond the header and the table; no device memory is touched.
+    /// `path` is a `rank<r>.pack` file, a pack directory holding it, or a native `.fitq` file /
+    /// model directory. Nothing is read beyond the header and the table; no device memory is
+    /// touched.
     pub fn open(path: &Path, rank: u32, cfg: UploadConfig) -> Result<Upload, UploadError> {
+        Self::open_with_target(path, rank, cfg, None)
+    }
+
+    /// Like [`Self::open`], with an optional `target_fallback` `.fitq` path used when uploading a
+    /// 27B D-Flash 2 drafter `.fitq` that omits `embed_tokens` or `lm_head`.
+    pub fn open_with_target(
+        path: &Path,
+        rank: u32,
+        cfg: UploadConfig,
+        target_fallback: Option<&Path>,
+    ) -> Result<Upload, UploadError> {
         if cfg.staging_slots == 0 {
             return Err(UploadError::Config("staging_slots must be >= 1".into()));
         }
@@ -475,6 +497,28 @@ impl Upload {
                 "staging_slot_bytes must be >= 1".into(),
             ));
         }
+
+        if crate::fitq::is_fitq_source(path) {
+            let tp = cfg.expect_tp.unwrap_or(2);
+            let reader = PackReader::open_fitq_for(path, rank, tp, target_fallback)?;
+            let source = reader
+                .fitq_source()
+                .cloned()
+                .ok_or_else(|| UploadError::Config("missing FitqPackSource".into()))?;
+            let mut cfg = cfg;
+            // Native .fitq streams materialized records straight to the sink via `copy_pageable`,
+            // so a compact pinned staging ring suffices (no multi-GiB pinned host reservation).
+            cfg.ring_from_pack = false;
+            cfg.staging_slots = cfg.staging_slots.min(4);
+            cfg.staging_slot_bytes = cfg.staging_slot_bytes.min(4 << 20);
+            let plan = plan_for(&reader, &cfg)?;
+            return Ok(Upload {
+                source: UploadSource::Fitq { reader, source },
+                plan,
+                cfg,
+            });
+        }
+
         let file = if path.is_dir() {
             path.join(format!("rank{rank}.pack"))
         } else {
@@ -543,7 +587,11 @@ impl Upload {
                     .unwrap_or(0),
             },
         )?;
-        Ok(Upload { stream, plan, cfg })
+        Ok(Upload {
+            source: UploadSource::Pack(stream),
+            plan,
+            cfg,
+        })
     }
 
     /// What this upload will do.
@@ -555,7 +603,10 @@ impl Upload {
     /// The pack behind it.
     #[must_use]
     pub fn reader(&self) -> &PackReader {
-        self.stream.reader()
+        match &self.source {
+            UploadSource::Pack(s) => s.reader(),
+            UploadSource::Fitq { reader, .. } => reader,
+        }
     }
 
     /// The configuration in force.
@@ -623,35 +674,86 @@ impl Upload {
         }
 
         let start = Instant::now();
-        let mut pipe = Pipeline::new(self.reader(), sink, pool, on_ready, self.plan);
-        let stream_stats = self.stream.run(pool, &mut pipe);
-        let drain = pipe.drain_all();
+        match &self.source {
+            UploadSource::Fitq { reader, source } => {
+                let mut on_ready = on_ready;
+                let mut counters = UploadCounters::default();
+                let mut spill_copy = Duration::ZERO;
+                let mut peak = 0u64;
+                let base = sink.arena_base();
+                let lo = self.plan.first_record;
+                let hi = lo + self.plan.records;
+                for idx in lo..hi {
+                    let rec = &reader.records()[idx];
+                    let bytes = source.materialize_record(idx)?;
+                    peak = peak.max(bytes.len() as u64);
+                    let dst_offset = rec.data_off - self.plan.first_data_off;
+                    let t_cp = Instant::now();
+                    sink.copy_pageable(dst_offset, &bytes)?;
+                    spill_copy += t_cp.elapsed();
+                    let addr = base.offset(dst_offset).ok_or_else(|| {
+                        UploadError::Config(format!(
+                            "device address overflow for record `{}`",
+                            reader.name(idx)
+                        ))
+                    })?;
+                    counters.reads_issued += 1;
+                    counters.hashes_verified += 1;
+                    counters.records_spilled += 1;
+                    counters.bytes_spilled += bytes.len() as u64;
+                    counters.records_published += 1;
+                    on_ready(RecordReady {
+                        index: idx,
+                        name: reader.name(idx),
+                        rank: self.plan.rank,
+                        addr,
+                        len: rec.length,
+                    });
+                }
+                Ok(UploadStats {
+                    plan: self.plan,
+                    counters,
+                    pool: PoolStats::default(),
+                    wall: start.elapsed(),
+                    submit: Duration::ZERO,
+                    event_wait: Duration::ZERO,
+                    spill_copy,
+                    h2d_busy: None,
+                    peak_stream_bytes: peak,
+                })
+            }
+            UploadSource::Pack(stream) => {
+                let mut pipe = Pipeline::new(stream.reader(), sink, pool, on_ready, self.plan);
+                let stream_stats = stream.run(pool, &mut pipe);
+                let drain = pipe.drain_all();
 
-        // The stashed error is the real one; the stream's is the wrapper the consumer returned.
-        if let Some(e) = pipe.failure.take() {
-            return Err(e);
+                // The stashed error is the real one; the stream's is the wrapper the consumer returned.
+                if let Some(e) = pipe.failure.take() {
+                    return Err(e);
+                }
+                let stream_stats = stream_stats?;
+                drain?;
+
+                let mut counters = pipe.counters;
+                counters.reads_issued = stream_stats.records;
+                counters.hashes_verified = if self.cfg.verify {
+                    stream_stats.records
+                } else {
+                    0
+                };
+                Ok(UploadStats {
+                    plan: self.plan,
+                    counters,
+                    pool: stream_stats.pool,
+                    wall: start.elapsed(),
+                    submit: pipe.submit,
+                    event_wait: pipe.event_wait,
+                    spill_copy: pipe.spill_copy,
+                    h2d_busy: pipe.h2d_busy,
+                    peak_stream_bytes: stream_stats.peak_inflight_bytes,
+                })
+            }
         }
-        let stream_stats = stream_stats?;
-        drain?;
-
-        let mut counters = pipe.counters;
-        counters.reads_issued = stream_stats.records;
-        counters.hashes_verified = if self.cfg.verify {
-            stream_stats.records
-        } else {
-            0
-        };
-        Ok(UploadStats {
-            plan: self.plan,
-            counters,
-            pool: stream_stats.pool,
-            wall: start.elapsed(),
-            submit: pipe.submit,
-            event_wait: pipe.event_wait,
-            spill_copy: pipe.spill_copy,
-            h2d_busy: pipe.h2d_busy,
-            peak_stream_bytes: stream_stats.peak_inflight_bytes,
-        })
     }
 }
 

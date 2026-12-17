@@ -134,6 +134,26 @@ pub struct LayerSpec {
     /// <= 64 rows ([`moe_block_fused`]), else FN4's seven launches. The MTP drafter's layer (bf16
     /// experts) is always [`MoeTrain::Legacy`].
     pub moe: MoeTrain,
+    /// QW4-WP6d: the largest decode batch (class rows) whose GDN update runs FUSED -- the
+    /// executor's law is `batch x the rank's value heads <= GDN_FUSED_MAX_ITEMS` (Flash-Next TP=2:
+    /// 24 heads, b1 only = [`FLASHNEXT_GDN_FUSED_ROWS`]; Qwen4 TP=2: 16 heads, b1 and b2).
+    /// [`gdn_fused_rows`] of the rank's heads.
+    pub gdn_fused_rows: u32,
+}
+
+/// QW4-WP6d: the fused GDN decode update's work items (sequences x the rank's value heads) cap
+/// (`saber_gfx1201.toml [gdn] fused_max_items`; the executor's `FUSED_MAX_ITEMS`).
+pub const GDN_FUSED_MAX_ITEMS: u32 = 32;
+
+/// QW4-WP6d: Flash-Next TP=2's fused rows (32 / 24 heads = 1): the form every Flash-Next
+/// declaration had before the law was keyed on the geometry.
+pub const FLASHNEXT_GDN_FUSED_ROWS: u32 = 1;
+
+/// QW4-WP6d: the largest decode batch whose GDN update is the fused one, at `hv_rank` value heads
+/// a rank.
+#[must_use]
+pub fn gdn_fused_rows(hv_rank: u32) -> u32 {
+    GDN_FUSED_MAX_ITEMS / hv_rank.max(1)
 }
 
 /// FN30: which MoE train a block runs. `Legacy` (THE DEFAULT since FN30's hold: FN4's seven at
@@ -301,7 +321,8 @@ pub fn layer_ops(r: &FlashNextRules, s: &LayerSpec) -> Vec<FnOp> {
                     }
                 }
                 Form::Decode { batch, .. } => {
-                    if batch <= 1 {
+                    // QW4-WP6d: keyed on the geometry (the executor's items law), not on b1
+                    if batch <= s.gdn_fused_rows {
                         v.push(op(
                             format!("l{l}.gdn.fused_update"),
                             Group::Core,
@@ -571,6 +592,7 @@ pub fn step_graph(
                     rows,
                     qsa_sparse: false,
                     moe: MoeTrain::default(),
+                    gdn_fused_rows: FLASHNEXT_GDN_FUSED_ROWS,
                 },
             )
         })
@@ -653,6 +675,7 @@ mod tests {
             rows: 64,
             qsa_sparse: false,
             moe: MoeTrain::Legacy,
+            gdn_fused_rows: FLASHNEXT_GDN_FUSED_ROWS,
         }
     }
 

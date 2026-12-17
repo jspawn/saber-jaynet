@@ -1,0 +1,81 @@
+schema_version = 1
+plugin = "flashnext_trunk8i_f1"
+arch = "gfx1201"
+source = "crates/saber-kernels/hip/flashnext_trunk8i_f1.hip"
+source_sha256 = "ab4f0ba48aa20429afd69cb2fe37db271ed9156dd6901b80feba3f8c7f543b07"
+flags = "--genco --offload-arch=gfx1201 -O3"
+build_hash = "988d5655f4fcd7af0fdb666422e78f37daac8cd34f21798da2d0f45ee964a9d6"
+hsaco = "flashnext_trunk8i_f1.hsaco"
+hsaco_sha256 = "31571206c1cfab7e77899d388c03b6b45d44971749fd3255bfda49f8f9f8217c"
+
+[[kernel]]
+name = "fn_gdn_norm_r8_sig_t256"
+symbol = "fn_gdn_norm_r8_sig_t256.kd"
+kernarg_segment_size = 72
+kernarg_segment_align = 8
+group_segment_fixed_size = 8192
+private_segment_fixed_size = 0
+vgpr_count = 81
+sgpr_count = 23
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "z"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "by_value"
+name = "zs"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "out"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "scales"
+
+[[kernel.arg]]
+offset = 56
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 60
+size = 4
+value_kind = "by_value"
+name = "eps"
+
+[[kernel.arg]]
+offset = 64
+size = 8
+value_kind = "global_buffer"
+name = "sg"

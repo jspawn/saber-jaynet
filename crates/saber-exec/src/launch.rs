@@ -378,6 +378,8 @@ enum IpcRegion {
     },
     /// Opened from the peer's handle. NOT owned: `hipIpcCloseMemHandle` on drop, never `hipFree`.
     Peer { ptr: ImportedPtr },
+    /// Direct UVA peer address in single-process TP=2 (no `hipIpcCloseMemHandle` on drop).
+    PeerDirect { addr: DeviceAddr },
 }
 
 impl IpcRegion {
@@ -385,6 +387,7 @@ impl IpcRegion {
         match self {
             IpcRegion::Mine { ptr, .. } => ptr.addr(),
             IpcRegion::Peer { ptr } => ptr.addr(),
+            IpcRegion::PeerDirect { addr } => *addr,
         }
     }
 
@@ -392,7 +395,7 @@ impl IpcRegion {
         match self {
             IpcRegion::Mine { ptr, .. } => ptr.len(),
             // The peer's region is mapped, not owned; its size is the peer's business.
-            IpcRegion::Peer { .. } => 0,
+            IpcRegion::Peer { .. } | IpcRegion::PeerDirect { .. } => 0,
         }
     }
 }
@@ -734,6 +737,158 @@ impl Launcher {
         Ok(report)
     }
 
+    /// Dispatch a sequence of ops in ONE `HipThread::run_batch` call (`Job::Launch`), collapsing
+    /// thousands of per-kernel channel round-trips (e.g. Dense 27B eager prefill) into a single
+    /// hop. Automatically flushes any buffered launches before a cold workspace allocation/memset.
+    pub fn launch_ops_batched(
+        &mut self,
+        ctx: &LaunchCtx<'_>,
+        ops: &[(&[&LaunchDescriptor], &ArgBindings)],
+        stream: &Stream,
+    ) -> Result<LaunchReport> {
+        struct Pending<'f> {
+            function: &'f saber_hip::Function<'f>,
+            grid: [u32; 3],
+            block: [u32; 3],
+            shared_bytes: u32,
+            kernarg: Vec<u8>,
+            op_name: String,
+        }
+        let mut total = LaunchReport {
+            launches: 0,
+            scratch_allocated: 0,
+            persistent_allocated: 0,
+        };
+        let mut queue: Vec<Pending<'_>> = Vec::with_capacity(
+            ops.iter().map(|(ds, _)| ds.len()).sum(),
+        );
+        let flush = |queue: &mut Vec<Pending<'_>>,
+                     counters: &Arc<LaunchCounters>,
+                     total: &mut LaunchReport|
+         -> Result<()> {
+            if queue.is_empty() {
+                return Ok(());
+            }
+            let jobs: Vec<saber_hip::Job<'_>> = queue
+                .iter()
+                .map(|p| saber_hip::Job::Launch {
+                    function: p.function,
+                    grid: p.grid,
+                    block: p.block,
+                    dynamic_lds: p.shared_bytes,
+                    stream,
+                    kernargs: &p.kernarg,
+                })
+                .collect();
+            ctx.hip.run_batch(&jobs)?;
+            for p in queue.drain(..) {
+                total.launches += 1;
+                counters.hit_launched();
+                match p.op_name.as_str() {
+                    "allreduce_exact_nq" => counters.hit_ar_fused_nq(),
+                    "gemm_decode_ar_nq" => counters.hit_ar_fused_gemm(),
+                    "allreduce_exact" | "allreduce_wht" => counters.hit_ar_plain(),
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
+
+        for &(descs, args) in ops {
+            let expected = match descs.first() {
+                Some(d) => d.n_launches,
+                None => continue,
+            };
+            let mut op_launches = 0u32;
+            for desc in descs {
+                let Some((function, decl)) = ctx.functions.get(&desc.plugin, &desc.kernel) else {
+                    return Err(Error::NotFound(format!(
+                        "`{}` has no kernel `{}` loaded (plugin not loaded, or the symbol is not in it)",
+                        desc.plugin, desc.kernel
+                    )));
+                };
+                self.check_against_manifest(desc, decl)?;
+                // Cold workspace alloc/memset can resize scratch or issue stream memsets; flush
+                // queued launches first so ordering and slab lifetimes stay exact.
+                let mut scratch_idx = 0usize;
+                let shape = args.shape();
+                let needs_flush = desc.workspaces.iter().any(|w| match w.kind {
+                    WorkspaceKind::Scratch => {
+                        let miss = self
+                            .scratch
+                            .get(scratch_idx)
+                            .is_none_or(|s| s.len() < w.bytes);
+                        scratch_idx += 1;
+                        miss
+                    }
+                    WorkspaceKind::Persistent => {
+                        let key = PersistentKey {
+                            plugin: desc.plugin.clone(),
+                            op: desc.op.clone(),
+                            m: shape.m,
+                            n: shape.n,
+                            k: shape.k,
+                            name: w.name.clone(),
+                        };
+                        self.persistent.get(&key).is_none_or(|p| p.len() < w.bytes)
+                    }
+                    WorkspaceKind::IpcPeerVisible => {
+                        !self.ipc.contains_key(&self.ipc_key(desc, args, &w.name))
+                    }
+                });
+                if needs_flush {
+                    flush(&mut queue, &self.counters, &mut total)?;
+                }
+                let mut rep = LaunchReport {
+                    launches: 0,
+                    scratch_allocated: 0,
+                    persistent_allocated: 0,
+                };
+                let workspaces = self.assign_workspaces(ctx, desc, args, stream, &mut rep)?;
+                total.scratch_allocated += rep.scratch_allocated;
+                total.persistent_allocated += rep.persistent_allocated;
+                let kernarg = pack_kernarg(desc, args, &workspaces, Some(&self.counters))?;
+                if let Some(rec) = self.recorder.as_mut() {
+                    rec.push(DispatchRecord {
+                        plugin: desc.plugin.clone(),
+                        kernel: desc.kernel.clone(),
+                        op: desc.op.clone(),
+                        grid: desc.grid,
+                        block: desc.block,
+                        shared_bytes: desc.shared_bytes,
+                        kernarg: kernarg.clone(),
+                        pointer_slots: desc
+                            .args
+                            .iter()
+                            .filter(|a| a.size == 8 && matches!(a.value, ArgValue::Buffer { .. }))
+                            .map(|a| a.offset)
+                            .collect(),
+                    });
+                }
+                queue.push(Pending {
+                    function,
+                    grid: desc.grid,
+                    block: desc.block,
+                    shared_bytes: desc.shared_bytes,
+                    kernarg,
+                    op_name: desc.op.clone(),
+                });
+                op_launches += 1;
+            }
+            if op_launches != expected {
+                return Err(Error::launch(
+                    &descs[0].kernel,
+                    format!(
+                        "op `{}` declared n_launches = {expected} but issued {op_launches}",
+                        descs[0].op
+                    ),
+                ));
+            }
+        }
+        flush(&mut queue, &self.counters, &mut total)?;
+        Ok(total)
+    }
+
     /// The descriptor's byte layout against the manifest the code object was validated to.
     ///
     /// The loader has already proved that the manifest matches the `.hsaco`. This proves that the
@@ -877,6 +1032,28 @@ impl Launcher {
             // The base region must already exist here: this rank exports it in the same pass, and
             // `assign_workspaces` walks the descriptor in declaration order with the base first.
             let base_key = self.ipc_key(desc, args, &base);
+            if peer.is_in_process() {
+                let mine_u64 = match self.ipc.get(&base_key) {
+                    Some(IpcRegion::Mine { ptr, .. }) => ptr.addr().as_u64(),
+                    _ => {
+                        return Err(Error::launch(
+                            &desc.kernel,
+                            format!(
+                                "workspace `{}` was resolved before its base `{base}`; the descriptor \
+                                 must declare a region before the peer's view of it",
+                                w.name
+                            ),
+                        ))
+                    }
+                };
+                let peer_u64 = peer.swap_addr(&base, mine_u64)?;
+                let addr = DeviceAddr::NULL.offset(peer_u64).ok_or_else(|| {
+                    Error::launch(&desc.kernel, format!("invalid in-process peer addr for `{base}`"))
+                })?;
+                self.counters.hit_ipc_opened();
+                self.ipc.insert(key, IpcRegion::PeerDirect { addr });
+                return Ok(addr);
+            }
             let handle = match self.ipc.get(&base_key) {
                 Some(IpcRegion::Mine { ptr, .. }) => ctx.hip.ipc_export(ptr)?,
                 _ => {
@@ -976,7 +1153,7 @@ impl Launcher {
                 let epoch = match self.ipc.get(&key) {
                     Some(IpcRegion::Mine { epoch, .. }) => *epoch,
                     // The peer's view has no epoch of its own; the peer accounts for it.
-                    Some(IpcRegion::Peer { .. }) | None => 0,
+                    Some(IpcRegion::Peer { .. } | IpcRegion::PeerDirect { .. }) | None => 0,
                 };
                 d.num(epoch);
             }

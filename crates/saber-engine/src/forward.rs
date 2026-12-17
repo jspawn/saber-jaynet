@@ -698,6 +698,13 @@ pub struct ForwardFacts {
     pub max_blocks: u32,
     /// Tokens one sequence may reach, as the plans were built for it.
     pub max_ctx: u32,
+    /// Q27-WAVE3 (`q27wv`): the prefill step the scheduler may offer a prompt with nothing
+    /// decoding -- two grid chunks (`2 x` the top rung) the engine re-cuts and runs as a wavefront
+    /// pair; 0 = off (TP=1, the lever off, or the pair stood down at boot).
+    pub pair_rows: u32,
+    /// Q27-AR (`q27wt`): the smallest partial B the scheduler may pair a prompt's tail with
+    /// (`saber_sched::PrefillChunking::pair_tail`); 0 = off (or the pair off).
+    pub pair_tail: u32,
     /// Sequences the engine sized its GDN state for.
     pub max_seqs: u32,
     /// Bytes of one KV block across every attention layer, as the engine allocated it. The

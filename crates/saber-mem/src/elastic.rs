@@ -129,6 +129,9 @@ pub struct Elastic {
     /// Segments lent now.
     pub lent: u32,
     calm: u32,
+    calm_ticks: u32,
+    band_segs: u32,
+    lend_gap: u32,
     /// The counters.
     pub counts: ElasticCounts,
 }
@@ -137,10 +140,26 @@ impl Elastic {
     /// A controller with `lent` segments lent at boot.
     #[must_use]
     pub fn new(geom: ElasticGeom, lent: u32) -> Elastic {
+        Self::with_hysteresis(geom, lent, CALM_TICKS, BAND_SEGS, 0)
+    }
+
+    /// A controller with explicit hysteresis parameters: `calm_ticks` quiet steps before the first
+    /// lend, `band_segs` segments of unlent slack, and `lend_gap` steps between consecutive lends.
+    #[must_use]
+    pub fn with_hysteresis(
+        geom: ElasticGeom,
+        lent: u32,
+        calm_ticks: u32,
+        band_segs: u32,
+        lend_gap: u32,
+    ) -> Elastic {
         Elastic {
             geom,
             lent,
             calm: 0,
+            calm_ticks: calm_ticks.max(1),
+            band_segs,
+            lend_gap,
             counts: ElasticCounts {
                 max_lent: lent,
                 min_lent: lent,
@@ -176,12 +195,12 @@ impl Elastic {
             return if n > 0 { Move::Reclaim(n) } else { Move::Hold };
         }
         let surplus = (cap - need) / sp;
-        if surplus <= u64::from(BAND_SEGS) || self.lent >= self.geom.segs {
+        if surplus <= u64::from(self.band_segs) || self.lent >= self.geom.segs {
             self.calm = 0;
             return Move::Hold;
         }
         self.calm += 1;
-        if self.calm < CALM_TICKS {
+        if self.calm < self.calm_ticks {
             return Move::Hold;
         }
         if !can_lend() {
@@ -234,6 +253,9 @@ impl Elastic {
             Move::Lend => {
                 self.lent += 1;
                 self.counts.lends += 1;
+                if self.lend_gap > 0 {
+                    self.calm = self.calm_ticks.saturating_sub(self.lend_gap);
+                }
             }
         }
         self.counts.max_lent = self.counts.max_lent.max(self.lent);

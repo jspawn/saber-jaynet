@@ -1,0 +1,891 @@
+schema_version = 1
+plugin = "flashnext_t8far_h2048"
+arch = "gfx1201"
+source = "crates/saber-kernels/hip/flashnext_t8far_h2048.hip"
+source_sha256 = "2cc3f4a0ca586716bedca98c8b886982792bebbe1eebe630632026132244dbd1"
+flags = "--genco --offload-arch=gfx1201 -O3"
+build_hash = "a88566cb6be528c09965b050ef2659566a428a2e2c43affab5d137d58ca4ef02"
+hsaco = "flashnext_t8far_h2048.hsaco"
+hsaco_sha256 = "8f7ca494f95eb9e0cfcf3b3dbd8e54075477f6a426efc903844d5635bb65fd8d"
+
+[[kernel]]
+name = "fn164_delay_h2048"
+symbol = "fn164_delay_h2048.kd"
+kernarg_segment_size = 8
+kernarg_segment_align = 8
+group_segment_fixed_size = 0
+private_segment_fixed_size = 0
+vgpr_count = 0
+sgpr_count = 8
+wavefront_size = 32
+max_flat_workgroup_size = 1024
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "by_value"
+name = "ticks"
+
+[[kernel]]
+name = "fn164_far_fn111_t8_a8w8_n64_ldc_chk_h2048"
+symbol = "fn164_far_fn111_t8_a8w8_n64_ldc_chk_h2048.kd"
+kernarg_segment_size = 128
+kernarg_segment_align = 8
+group_segment_fixed_size = 4228
+private_segment_fixed_size = 0
+vgpr_count = 115
+sgpr_count = 49
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "ldc"
+
+[[kernel.arg]]
+offset = 56
+size = 72
+value_kind = "by_value"
+name = "fa"
+
+[[kernel]]
+name = "fn164_far_fn111_t8_a8w8_n64_ldc_ctl_h2048"
+symbol = "fn164_far_fn111_t8_a8w8_n64_ldc_ctl_h2048.kd"
+kernarg_segment_size = 128
+kernarg_segment_align = 8
+group_segment_fixed_size = 4228
+private_segment_fixed_size = 0
+vgpr_count = 115
+sgpr_count = 45
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "ldc"
+
+[[kernel.arg]]
+offset = 56
+size = 72
+value_kind = "by_value"
+name = "fa"
+
+[[kernel]]
+name = "fn164_far_fn111_t8_a8w8_n64_ldc_h2048"
+symbol = "fn164_far_fn111_t8_a8w8_n64_ldc_h2048.kd"
+kernarg_segment_size = 128
+kernarg_segment_align = 8
+group_segment_fixed_size = 4228
+private_segment_fixed_size = 0
+vgpr_count = 115
+sgpr_count = 49
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "ldc"
+
+[[kernel.arg]]
+offset = 56
+size = 72
+value_kind = "by_value"
+name = "fa"
+
+[[kernel]]
+name = "fn164_far_fn141_t8_a8w8_n64_pf4_ldc_chk_h2048"
+symbol = "fn164_far_fn141_t8_a8w8_n64_pf4_ldc_chk_h2048.kd"
+kernarg_segment_size = 128
+kernarg_segment_align = 8
+group_segment_fixed_size = 4228
+private_segment_fixed_size = 0
+vgpr_count = 186
+sgpr_count = 44
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "ldc"
+
+[[kernel.arg]]
+offset = 56
+size = 72
+value_kind = "by_value"
+name = "fa"
+
+[[kernel]]
+name = "fn164_far_fn141_t8_a8w8_n64_pf4_ldc_ctl_h2048"
+symbol = "fn164_far_fn141_t8_a8w8_n64_pf4_ldc_ctl_h2048.kd"
+kernarg_segment_size = 128
+kernarg_segment_align = 8
+group_segment_fixed_size = 4228
+private_segment_fixed_size = 0
+vgpr_count = 186
+sgpr_count = 40
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "ldc"
+
+[[kernel.arg]]
+offset = 56
+size = 72
+value_kind = "by_value"
+name = "fa"
+
+[[kernel]]
+name = "fn164_far_fn141_t8_a8w8_n64_pf4_ldc_h2048"
+symbol = "fn164_far_fn141_t8_a8w8_n64_pf4_ldc_h2048.kd"
+kernarg_segment_size = 128
+kernarg_segment_align = 8
+group_segment_fixed_size = 4228
+private_segment_fixed_size = 0
+vgpr_count = 186
+sgpr_count = 44
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "ldc"
+
+[[kernel.arg]]
+offset = 56
+size = 72
+value_kind = "by_value"
+name = "fa"
+
+[[kernel]]
+name = "fn164_far_fn_t8p_a8w8_d2w4_ldc_chk_h2048"
+symbol = "fn164_far_fn_t8p_a8w8_d2w4_ldc_chk_h2048.kd"
+kernarg_segment_size = 128
+kernarg_segment_align = 8
+group_segment_fixed_size = 13060
+private_segment_fixed_size = 0
+vgpr_count = 168
+sgpr_count = 34
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "ldc"
+
+[[kernel.arg]]
+offset = 56
+size = 72
+value_kind = "by_value"
+name = "fa"
+
+[[kernel]]
+name = "fn164_far_fn_t8p_a8w8_d2w4_ldc_ctl_h2048"
+symbol = "fn164_far_fn_t8p_a8w8_d2w4_ldc_ctl_h2048.kd"
+kernarg_segment_size = 128
+kernarg_segment_align = 8
+group_segment_fixed_size = 13060
+private_segment_fixed_size = 0
+vgpr_count = 168
+sgpr_count = 28
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "ldc"
+
+[[kernel.arg]]
+offset = 56
+size = 72
+value_kind = "by_value"
+name = "fa"
+
+[[kernel]]
+name = "fn164_far_fn_t8p_a8w8_d2w4_ldc_h2048"
+symbol = "fn164_far_fn_t8p_a8w8_d2w4_ldc_h2048.kd"
+kernarg_segment_size = 128
+kernarg_segment_align = 8
+group_segment_fixed_size = 13060
+private_segment_fixed_size = 0
+vgpr_count = 168
+sgpr_count = 34
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "ldc"
+
+[[kernel.arg]]
+offset = 56
+size = 72
+value_kind = "by_value"
+name = "fa"
+
+[[kernel]]
+name = "fn164_far_fn_t8p_a8w8_d4w4_ldc_chk_h2048"
+symbol = "fn164_far_fn_t8p_a8w8_d4w4_ldc_chk_h2048.kd"
+kernarg_segment_size = 128
+kernarg_segment_align = 8
+group_segment_fixed_size = 26116
+private_segment_fixed_size = 0
+vgpr_count = 253
+sgpr_count = 34
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "ldc"
+
+[[kernel.arg]]
+offset = 56
+size = 72
+value_kind = "by_value"
+name = "fa"
+
+[[kernel]]
+name = "fn164_far_fn_t8p_a8w8_d4w4_ldc_ctl_h2048"
+symbol = "fn164_far_fn_t8p_a8w8_d4w4_ldc_ctl_h2048.kd"
+kernarg_segment_size = 128
+kernarg_segment_align = 8
+group_segment_fixed_size = 26116
+private_segment_fixed_size = 0
+vgpr_count = 253
+sgpr_count = 28
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "ldc"
+
+[[kernel.arg]]
+offset = 56
+size = 72
+value_kind = "by_value"
+name = "fa"
+
+[[kernel]]
+name = "fn164_far_fn_t8p_a8w8_d4w4_ldc_h2048"
+symbol = "fn164_far_fn_t8p_a8w8_d4w4_ldc_h2048.kd"
+kernarg_segment_size = 128
+kernarg_segment_align = 8
+group_segment_fixed_size = 26116
+private_segment_fixed_size = 0
+vgpr_count = 253
+sgpr_count = 34
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "ldc"
+
+[[kernel.arg]]
+offset = 56
+size = 72
+value_kind = "by_value"
+name = "fa"

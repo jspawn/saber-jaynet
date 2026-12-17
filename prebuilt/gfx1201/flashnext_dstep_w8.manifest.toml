@@ -1,0 +1,159 @@
+schema_version = 1
+plugin = "flashnext_dstep_w8"
+arch = "gfx1201"
+source = "crates/saber-kernels/hip/flashnext_dstep_w8.hip"
+source_sha256 = "cca5d2cd515eb7f6e0a52aa5f66e03e7405cb7cbde6afd029a1c2e45d9bad792"
+flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
+build_hash = "da2fe387656dc1ba4654b820faa7c1c4acc1c40f38f555c105a86ae50d057188"
+hsaco = "flashnext_dstep_w8.hsaco"
+hsaco_sha256 = "0c4bf51392bc290ece6a874012dc34e2d3386a7e93a274a696b972489fca48e6"
+
+[[kernel]]
+name = "fn119_draw_walk_w8"
+symbol = "fn119_draw_walk_w8.kd"
+kernarg_segment_size = 52
+kernarg_segment_align = 8
+group_segment_fixed_size = 16480
+private_segment_fixed_size = 0
+vgpr_count = 70
+sgpr_count = 43
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "seam_a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "seam_b"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rp"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "sq"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "out"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "rowout"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "nseq"
+
+[[kernel]]
+name = "fn119_expf_probe_w8"
+symbol = "fn119_expf_probe_w8.kd"
+kernarg_segment_size = 16
+kernarg_segment_align = 8
+group_segment_fixed_size = 2048
+private_segment_fixed_size = 0
+vgpr_count = 16
+sgpr_count = 35
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "out"
+
+[[kernel.arg]]
+offset = 8
+size = 4
+value_kind = "by_value"
+name = "base"
+
+[[kernel.arg]]
+offset = 12
+size = 4
+value_kind = "by_value"
+name = "per"
+
+[[kernel]]
+name = "fn119a_walk_w8"
+symbol = "fn119a_walk_w8.kd"
+kernarg_segment_size = 64
+kernarg_segment_align = 8
+group_segment_fixed_size = 16484
+private_segment_fixed_size = 0
+vgpr_count = 69
+sgpr_count = 44
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "seam_a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "win"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "ctr"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "rp"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sq"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "out"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "rowout"
+
+[[kernel.arg]]
+offset = 56
+size = 4
+value_kind = "by_value"
+name = "nseq"
+
+[[kernel.arg]]
+offset = 60
+size = 4
+value_kind = "by_value"
+name = "rows_max"

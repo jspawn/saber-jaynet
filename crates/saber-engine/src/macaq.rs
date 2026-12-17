@@ -14,8 +14,14 @@ use saber_mem::pack::PackReader;
 /// The record whose presence marks a MACaQ-Hadamard pack (every such pack binds it).
 pub const MARK: &str = "model.language_model.layers.0.macaq_had32.in_t";
 
-/// Does this pack (a directory of `rank<r>.pack` or one rank's file) carry the MACaQ records?
+/// Does this pack (a directory of `rank<r>.pack`, one rank's file, or a native `.fitq`) carry
+/// the MACaQ records?
 pub fn pack_is_macaq(pack: &Path) -> Result<bool, String> {
+    if saber_mem::fitq::is_fitq_source(pack) {
+        let reader = PackReader::open_fitq_for(pack, 0, 2, None)
+            .map_err(|e| format!("opening fitq `{}`: {e}", pack.display()))?;
+        return Ok(reader.index_of(MARK).is_some());
+    }
     let file = if pack.is_dir() {
         pack.join("rank0.pack")
     } else {
@@ -59,6 +65,13 @@ pub const W8_SUFFIX: &str = ".w8";
 /// file carries the same record set; the per-rank bytes are checked at upload by the plan's layouts).
 /// An ordinary pack answers the empty set, so the arm is the PACK: Bc3 / Bc6 / Bc10 are three packs.
 pub fn pack_w8_ops(pack: &Path) -> Result<std::collections::BTreeSet<String>, String> {
+    if saber_mem::fitq::is_fitq_source(pack) {
+        let reader = PackReader::open_fitq_for(pack, 0, 2, None)
+            .map_err(|e| format!("opening fitq `{}`: {e}", pack.display()))?;
+        return Ok(w8_ops_of(
+            (0..reader.records().len()).map(|i| reader.name(i)),
+        ));
+    }
     let file = if pack.is_dir() {
         pack.join("rank0.pack")
     } else {
@@ -97,6 +110,17 @@ pub const IU8_W8_SUFFIX: &str = ".wi8";
 /// iu8 records without the MACaQ `t` records is refused by name. (An engine without iu8 support refuses
 /// an iu8 pack at upload: its plan asks for the `<op>.w` MXFP4 records the pack does not carry.)
 pub fn pack_iu8(pack: &Path) -> Result<Option<std::collections::BTreeSet<String>>, String> {
+    if saber_mem::fitq::is_fitq_source(pack) {
+        let reader = PackReader::open_fitq_for(pack, 0, 2, None)
+            .map_err(|e| format!("opening fitq `{}`: {e}", pack.display()))?;
+        let transforms = vec![saber_kernels::macaq_iu8::FORMAT.to_owned()];
+        return iu8_decide(
+            (0..reader.records().len()).map(|i| reader.name(i)),
+            Some(&transforms),
+            reader.index_of(MARK).is_some(),
+            &pack.display().to_string(),
+        );
+    }
     let file = if pack.is_dir() {
         pack.join("rank0.pack")
     } else {
@@ -197,6 +221,10 @@ pub const DRAFT_IU8_MARK: &str = "layer.0.attn.qkv.wi4";
 /// # Errors
 /// An unreadable pack, and the three mismatches.
 pub fn draft_iu8(file: &Path) -> Result<bool, String> {
+    if saber_mem::fitq::is_fitq_source(file) {
+        // Native 27B D-Flash 2 `.fitq` drafters always materialize as `macaq_iu8d/1` (`.wi4`).
+        return Ok(true);
+    }
     let reader =
         PackReader::open(file).map_err(|e| format!("opening `{}`: {e}", file.display()))?;
     let manifest = file.with_file_name("manifest.json");

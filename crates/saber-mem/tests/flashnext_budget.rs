@@ -309,3 +309,38 @@ fn the_kv_lending_line_balances_the_ledger_in_every_state() {
         Err(LedgerError::OverCommit { .. })
     ));
 }
+
+#[test]
+fn host_budget_tracks_prefix_tree_and_live_mem_available() {
+    const GIB: u64 = 1 << 30;
+    let mut h = HostBudget::this_box(64 * GIB).with_kv_ram(6 * GIB);
+    h.serve_pinned = GIB / 2;
+    h.ple_cache_per_rank = GIB / 2;
+    // With 4.5 GiB/rank prefix tree (9 GiB total on TP=2), pinned bytes include prefix tree
+    // separately from KV RAM and appear in both boot_line and refusal errors.
+    let h_pt = h.clone().with_prefix_tree(9 * (GIB / 2));
+    assert_eq!(
+        h_pt.pinned(&[0, 0], geometry::EXPERT_STRIDE)
+            - h.pinned(&[0, 0], geometry::EXPERT_STRIDE),
+        9 * GIB
+    );
+    assert!(h_pt.check(&[0, 0], geometry::EXPERT_STRIDE).is_ok());
+    let line = h_pt.boot_line(0, 0, geometry::EXPERT_STRIDE);
+    assert!(line.contains("prefix tree 4.50 GiB"), "{line}");
+    let mut led = Ledger::new();
+    h_pt.declare(&mut led, 0, geometry::EXPERT_STRIDE).unwrap();
+
+    // Tight live MemAvailable caps effective_pinnable below static MemTotal reserves.
+    let tight = h_pt.clone().with_mem_available(20 * GIB);
+    assert_eq!(tight.effective_pinnable(), 16 * GIB);
+    let err = tight
+        .check(&[0, 0], geometry::EXPERT_STRIDE)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("prefix tree 2 x 4.50"), "{err}");
+    assert!(err.contains("MemAvailable 20.00"), "{err}");
+
+    // Plenty of live MemAvailable does not raise effective_pinnable above static MemTotal cap.
+    let roomy = h_pt.with_mem_available(58 * GIB);
+    assert_eq!(roomy.effective_pinnable(), roomy.pinnable());
+}

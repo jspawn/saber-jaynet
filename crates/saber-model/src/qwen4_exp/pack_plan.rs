@@ -49,7 +49,10 @@
 
 use serde_json::{json, Value};
 
-use super::config::{LayerKind, ModeloptAlgo, Qwen4ExpConfig, ScaleEncoding};
+use super::config::{
+    LayerKind, ModelFamily, ModeloptAlgo, QuantConfig, Qwen4ExpConfig, ScaleEncoding,
+};
+use super::geom::QwGeom;
 
 /// Expert-parallel ranks.
 pub const EP: u32 = 2;
@@ -482,6 +485,103 @@ impl PleTier {
     }
 }
 
+/// QW4-WP3: the MACaQ int4 routed-expert tier of a bf16 checkpoint -- xtier v2 tag 3
+/// `MACAQ_I4ROW_TSH` (MACFN3), ONE TP=2 half of every expert on each rank (record `L * E + e`),
+/// written by the quantizer + `tools/capture/macfn3/m3pack.py`, not by the plan builder. The half
+/// record law is `saber_mem::xtier::record_layout_macaq(hidden, inter / 2)`: gate_up int4
+/// `[inter, hidden]` (gate half ++ up half) + f32 row scales, 16 B meta, down int4
+/// `[hidden, inter / 2]` + f32 whole-row scales + the expert's down t `[inter / 2]`, each
+/// sub-record 256-aligned, the record 4 KiB-aligned (Flash-Next 304 pages, Qwen4 195).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacaqTier {
+    /// Model hidden (the gate_up K, the down N).
+    pub hidden: u64,
+    /// The expert intermediate (whole; a half carries `inter / 2`).
+    pub inter: u64,
+    /// Routed experts a layer (every rank carries a half of each).
+    pub experts: u64,
+    /// Decoder layers.
+    pub layers: u64,
+    /// Sub-records `(offset, length)`: gate_up.wi4, gate_up.wi4s, meta, down.wi4, down.wi4s, down.t.
+    pub sub: [(u64, u64); 6],
+    /// Payload bytes of a half record.
+    pub payload: u64,
+    /// Record stride (4 KiB-aligned).
+    pub stride: u64,
+}
+
+impl MacaqTier {
+    /// The tier of `c` (the half record at `inter / 2`).
+    #[must_use]
+    pub fn new(c: &Qwen4ExpConfig) -> Self {
+        let hidden = u64::from(c.hidden_size);
+        let inter = u64::from(c.moe.intermediate);
+        let ih = inter / u64::from(TP);
+        let lens = [
+            ih * hidden,
+            2 * ih * 4,
+            16,
+            hidden * ih / 2,
+            hidden * 4,
+            ih * 4,
+        ];
+        let mut sub = [(0u64, 0u64); 6];
+        let mut off = 0u64;
+        for (i, &len) in lens.iter().enumerate() {
+            sub[i] = (off, len);
+            off = (off + len).div_ceil(SUB_ALIGN) * SUB_ALIGN;
+        }
+        let payload = sub[5].0 + sub[5].1;
+        Self {
+            hidden,
+            inter,
+            experts: u64::from(c.moe.num_experts),
+            layers: u64::from(c.num_layers()),
+            sub,
+            payload,
+            stride: payload.div_ceil(RECORD_ALIGN) * RECORD_ALIGN,
+        }
+    }
+    /// Records a rank's file holds (`layers x experts` halves).
+    #[must_use]
+    pub fn records(&self) -> u64 {
+        self.layers * self.experts
+    }
+    /// A rank's tier bytes (records x stride; the header and table excluded).
+    #[must_use]
+    pub fn rank_bytes(&self) -> u64 {
+        self.records() * self.stride
+    }
+    /// The bf16 checkpoint bytes the tier consumes (gate_up + down of every routed expert).
+    #[must_use]
+    pub fn checkpoint_bytes(&self) -> u64 {
+        self.records() * 3 * self.inter * self.hidden * 2
+    }
+    /// The plan's `macaq` block.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let n = [
+            "gate_up.wi4",
+            "gate_up.wi4s",
+            "meta",
+            "down.wi4",
+            "down.wi4s",
+            "down.t",
+        ];
+        json!({
+            "format": "MACAQ_I4ROW_TSH", "tag": 3, "split": "tp2", "parts": TP,
+            "hidden": self.hidden, "inter": self.inter, "inter_half": self.inter / u64::from(TP),
+            "experts": self.experts, "layers": self.layers, "records_per_rank": self.records(),
+            "sub": n.iter().zip(self.sub).map(|(k, (o, l))| json!({"name": k, "offset": o, "length": l}))
+                .collect::<Vec<_>>(),
+            "payload": self.payload, "stride": self.stride, "pages": self.stride / RECORD_ALIGN,
+            "rank_bytes": self.rank_bytes(),
+            "source": "model.language_model.layers.{layer}.mlp.experts.{gate_up_proj [E, 2I, H], down_proj [E, H, I]}",
+            "files": ["rank{r}/experts.macaq.xtier", "rank{r}/experts.tsh", "rank{r}/experts.tsh.json"],
+        })
+    }
+}
+
 /// Which checkpoint a plan is built from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackSource {
@@ -489,6 +589,11 @@ pub enum PackSource {
     Quark,
     /// FN144: NVIDIA ModelOpt FP4-Local (the lossless path).
     Fp4Local,
+    /// QW4-WP3: an all-bf16 checkpoint (Qwen4-35B-A3B): every dense record is a bf16 identity
+    /// (the shared expert too), the routed experts are FUSED tensors (`experts.gate_up_proj`
+    /// `[E, 2I, H]`, `experts.down_proj` `[E, H, I]`) quantized OFF the plan by the MACaQ
+    /// quantizer into the tp2 half-record tier ([`MacaqTier`]); there is no MXFP4 EP tier.
+    Bf16,
 }
 
 impl PackSource {
@@ -498,6 +603,7 @@ impl PackSource {
         match self {
             PackSource::Quark => "quark",
             PackSource::Fp4Local => "fp4_local",
+            PackSource::Bf16 => "bf16",
         }
     }
 }
@@ -513,8 +619,10 @@ pub struct PackPlan {
     /// the `dense` records already own -- no byte rewritten, no ledger line (the engine loads the
     /// alias INSTEAD of its members, so the members' ledger lines are its bytes).
     pub aliases: Vec<Alias>,
-    /// One expert tier per rank.
+    /// One expert tier per rank (empty for a [`PackSource::Bf16`] checkpoint).
     pub experts: Vec<ExpertTier>,
+    /// QW4-WP3: the MACaQ tp2 half-record tier a bf16 checkpoint's routed experts go to.
+    pub macaq: Option<MacaqTier>,
     /// The PLE table.
     pub ple: PleTier,
 }
@@ -525,6 +633,8 @@ struct Builder<'a> {
     aliases: Vec<Alias>,
     /// FN144: building from the FP4-Local checkpoint.
     fp4: bool,
+    /// QW4-WP3: building from an all-bf16 checkpoint (fused routed experts).
+    bf16: bool,
 }
 
 impl Builder<'_> {
@@ -792,6 +902,31 @@ impl Builder<'_> {
 
     /// The MXFP4 trio of one merged Quark GEMM (the shared expert), replicated.
     fn quark_trio(&mut self, op: &str, class: Class, weights: &[(String, u64, u64)]) {
+        if self.bf16 {
+            // QW4-WP3: the bf16 shared expert, replicated, gate_up merged (the MACaQ `shq` file
+            // is the served form; these records are its source and the bf16 control).
+            let n: u64 = weights.iter().map(|w| w.1).sum();
+            let k = weights[0].2;
+            let sources: Vec<Slice> = weights
+                .iter()
+                .map(|(t, rows, kk)| Slice::whole(t.clone(), &[*rows, *kk]))
+                .collect();
+            let kind = if sources.len() == 1 {
+                SourceKind::Bf16
+            } else {
+                SourceKind::Bf16Merged
+            };
+            self.push(
+                format!("{op}.w"),
+                class,
+                Placement::Shared,
+                kind,
+                "BF16",
+                vec![n, k],
+                sources,
+            );
+            return;
+        }
         if self.fp4 {
             // FN144: the shared expert is MXFP8 in FP4-Local (trained so): carried as stored,
             // replicated, gate_up merged.
@@ -918,6 +1053,26 @@ impl PackPlan {
         Self::build(c, false)
     }
 
+    /// QW4-WP3: the plan of an all-bf16 checkpoint (`quantization_config` absent: Qwen4-35B-A3B).
+    pub fn bf16(c: &Qwen4ExpConfig) -> Result<Self, String> {
+        if !matches!(c.quant, QuantConfig::Bf16) {
+            return Err(
+                "bf16: the checkpoint carries a quantization_config (not an all-bf16 checkpoint)"
+                    .into(),
+            );
+        }
+        Ok(Self::build(c, false))
+    }
+
+    /// The plan the checkpoint's own quantization selects: FP4-Local, all-bf16, or Quark.
+    pub fn for_checkpoint(c: &Qwen4ExpConfig) -> Result<Self, String> {
+        if c.quant.is_fp4_local() {
+            Self::fp4local(c)
+        } else {
+            Ok(Self::build(c, false))
+        }
+    }
+
     /// FN144: the EP=2 / TP=2 plan for the FP4-Local checkpoint (the lossless path; module docs).
     pub fn fp4local(c: &Qwen4ExpConfig) -> Result<Self, String> {
         if !c.quant.is_fp4_local() {
@@ -941,11 +1096,13 @@ impl PackPlan {
     }
 
     fn build(c: &Qwen4ExpConfig, fp4: bool) -> Self {
+        let bf16 = !fp4 && matches!(c.quant, QuantConfig::Bf16);
         let mut b = Builder {
             c,
             out: Vec::new(),
             aliases: Vec::new(),
             fp4,
+            bf16,
         };
         let h = u64::from(c.hidden_size);
         let v = u64::from(c.vocab_size);
@@ -1136,6 +1293,32 @@ impl PackPlan {
             for r in 0..EP {
                 for e in (u64::from(r) * per)..(u64::from(r + 1) * per) {
                     let x = format!("{m}.experts.{e}");
+                    if bf16 {
+                        // QW4-WP3: the FUSED tensors, one expert = one dim-0 row of each
+                        // (`gate_up_proj[e]` = gate rows then up rows: the merged layout).
+                        let ne = u64::from(c.moe.num_experts);
+                        let gu = format!("{m}.experts.gate_up_proj");
+                        let dn = format!("{m}.experts.down_proj");
+                        b.push(
+                            format!("mtp.layer.{ml}.expert.{e}.gate_up.w"),
+                            Class::MtpExperts,
+                            Placement::Rank(r),
+                            SourceKind::Bf16,
+                            "BF16",
+                            vec![2 * e_inter, h],
+                            vec![Slice::rows(gu, &[ne, 2 * e_inter, h], e, e + 1)],
+                        );
+                        b.push(
+                            format!("{x}.down_proj.weight"),
+                            Class::MtpExperts,
+                            Placement::Rank(r),
+                            SourceKind::Bf16,
+                            "BF16",
+                            vec![h, e_inter],
+                            vec![Slice::rows(dn, &[ne, h, e_inter], e, e + 1)],
+                        );
+                        continue;
+                    }
                     if fp4 {
                         // FN144: W4A16 NVFP4, plain E4M3 scales -> the trio, resident.
                         b.nvfp4_trio(
@@ -1200,7 +1383,9 @@ impl PackPlan {
             ExpertRecordLayout::new(h, e_inter)
         };
         let per = c.moe.num_experts / EP;
+        let macaq = bf16.then(|| MacaqTier::new(c));
         let experts = (0..EP)
+            .filter(|_| !bf16)
             .map(|r| ExpertTier {
                 rank: r,
                 first_expert: r * per,
@@ -1223,12 +1408,15 @@ impl PackPlan {
         Self {
             source: if fp4 {
                 PackSource::Fp4Local
+            } else if bf16 {
+                PackSource::Bf16
             } else {
                 PackSource::Quark
             },
             dense: b.out,
             aliases: b.aliases,
             experts,
+            macaq,
             ple,
         }
     }
@@ -1253,6 +1441,11 @@ impl PackPlan {
                 Class::Experts,
                 t.records() * (t.record.checkpoint_bytes() + t.record.wref_bytes()),
             );
+        }
+        if let Some(m) = &self.macaq {
+            for r in 0..TP {
+                add(format!("rank{r}"), Class::Experts, m.rank_bytes());
+            }
         }
         out.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         out
@@ -1311,6 +1504,9 @@ impl PackPlan {
         for t in &self.experts {
             add(Class::Experts, t.records() * t.record.checkpoint_bytes());
         }
+        if let Some(m) = &self.macaq {
+            add(Class::Experts, m.checkpoint_bytes());
+        }
         out.sort_by_key(|e| e.0);
         out
     }
@@ -1368,10 +1564,11 @@ impl PackPlan {
             .iter()
             .map(|(cl, b)| json!({"class": cl.key(), "bytes": b}))
             .collect();
-        json!({
-            "model": "qwen4_exp",
+        let per = c.moe.num_experts / EP;
+        let mut v = json!({
+            "model": c.family.model_type(),
             "source": self.source.key(),
-            "layout": {"ep": EP, "tp": TP, "owner": "rank r owns experts [256r, 256r+256) of every layer"},
+            "layout": {"ep": EP, "tp": TP, "owner": format!("rank r owns experts [{per}r, {per}r+{per}) of every layer")},
             "declared_defaults": c.declared_defaults().iter()
                 .map(|d| json!({"key": d.key, "value": d.value, "source": d.source}))
                 .collect::<Vec<_>>(),
@@ -1392,7 +1589,14 @@ impl PackPlan {
             },
             "ledger": ledger,
             "consumed_by_class": consumed,
-        })
+        });
+        // QW4-WP3: the geometry block + the MACaQ tier for every non-Flash-Next plan (a Flash-Next
+        // plan stays byte-identical: its manifest resolves to Flash-Next's dims without a block).
+        if c.family != ModelFamily::Qwen4Exp || self.macaq.is_some() {
+            v["dims"] = QwGeom::from_config(c).to_manifest_dims();
+            v["macaq"] = self.macaq.as_ref().map_or(Value::Null, MacaqTier::to_json);
+        }
+        v
     }
 }
 

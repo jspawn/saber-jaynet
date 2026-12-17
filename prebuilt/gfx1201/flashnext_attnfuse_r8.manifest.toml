@@ -1,0 +1,93 @@
+schema_version = 1
+plugin = "flashnext_attnfuse_r8"
+arch = "gfx1201"
+source = "crates/saber-kernels/hip/flashnext_attnfuse_r8.hip"
+source_sha256 = "2d013f7b735109a8013b75207dafa9fe18daf824907b04ee54791bbd7955d787"
+flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
+build_hash = "1ff9f4bdc49a904a813cf7eb0bc5f2c972e6f4f6567ebf90f6a188e14110d399"
+hsaco = "flashnext_attnfuse_r8.hsaco"
+hsaco_sha256 = "6909ae9b05ba3c4f3d802b4f136561a58161c694e0e4ae08de030fa0cfa14779"
+
+[[kernel]]
+name = "fn_attnfuse_combine_gate_r8_h256"
+symbol = "fn_attnfuse_combine_gate_r8_h256.kd"
+kernarg_segment_size = 208
+kernarg_segment_align = 8
+group_segment_fixed_size = 9220
+private_segment_fixed_size = 0
+vgpr_count = 76
+sgpr_count = 38
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 136
+value_kind = "by_value"
+name = "a"
+
+[[kernel.arg]]
+offset = 136
+size = 4
+value_kind = "by_value"
+name = "splits"
+
+[[kernel.arg]]
+offset = 140
+size = 4
+value_kind = "by_value"
+name = "tile"
+
+[[kernel.arg]]
+offset = 144
+size = 8
+value_kind = "global_buffer"
+name = "gate"
+
+[[kernel.arg]]
+offset = 152
+size = 8
+value_kind = "global_buffer"
+name = "gated"
+
+[[kernel.arg]]
+offset = 160
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 168
+size = 8
+value_kind = "global_buffer"
+name = "scales"
+
+[[kernel.arg]]
+offset = 176
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 180
+size = 4
+value_kind = "by_value"
+name = "hd"
+
+[[kernel.arg]]
+offset = 184
+size = 4
+value_kind = "by_value"
+name = "gs"
+
+[[kernel.arg]]
+offset = 192
+size = 8
+value_kind = "global_buffer"
+name = "i8sg"
+
+[[kernel.arg]]
+offset = 200
+size = 8
+value_kind = "global_buffer"
+name = "i8ctr"

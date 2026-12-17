@@ -20,7 +20,10 @@ use super::store::Ckpt;
 pub const STEM: &str = "mtp_fp8";
 /// Routed MTP experts per EP rank.
 pub const ELOC: u32 = 256;
-const H: usize = 2560;
+/// QW4-WP1c: the boot geometry's hidden (was the const `H` = 2,560).
+fn geo_h() -> usize {
+    super::exec::geo_h() as usize
+}
 const I: usize = 640;
 
 /// The record names of expert `e` (gate_up weight, gate_up scales, down weight, down scales).
@@ -76,14 +79,14 @@ pub fn expert_bytes(ck: &Ckpt, e: u32) -> anyhow::Result<[Vec<u8>; 4]> {
         );
         Ok(scales_f32(&b))
     };
-    let mut gu = w("gate_proj", I, H)?;
-    gu.extend(w("up_proj", I, H)?);
+    let mut gu = w("gate_proj", I, geo_h())?;
+    gu.extend(w("up_proj", I, geo_h())?);
     let mut gs = s("gate_proj", 5 * 20)?;
     gs.extend(s("up_proj", 5 * 20)?);
     Ok([
-        preshuffle(&gu, 2 * I, H),
+        preshuffle(&gu, 2 * I, geo_h()),
         gs,
-        preshuffle(&w("down_proj", H, I)?, H, I),
+        preshuffle(&w("down_proj", geo_h(), I)?, geo_h(), I),
         s("down_proj", 20 * 5)?,
     ])
 }

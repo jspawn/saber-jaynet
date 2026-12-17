@@ -1,0 +1,105 @@
+schema_version = 1
+plugin = "flashnext_qsa_g8"
+arch = "gfx1201"
+source = "crates/saber-kernels/hip/flashnext_qsa_g8.hip"
+source_sha256 = "d1ae415af32526f188870968686bf9b8cffa8b34f3bc026f6f794cc508fb3c5e"
+flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
+build_hash = "10ff005c8a44efd2fa360d686f89536a595ae4d99e77f288beeb827e76370e17"
+hsaco = "flashnext_qsa_g8.hsaco"
+hsaco_sha256 = "1f0fb20f85a0f44dd237cd2e6f3178631797a5484dfd37f61f3fd3da89c25ddd"
+
+[[kernel]]
+name = "fn_qsa_union_r64"
+symbol = "fn_qsa_union_r64.kd"
+kernarg_segment_size = 104
+kernarg_segment_align = 8
+group_segment_fixed_size = 544
+private_segment_fixed_size = 0
+vgpr_count = 26
+sgpr_count = 60
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "sel"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "pos"
+
+[[kernel.arg]]
+offset = 16
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 20
+size = 4
+value_kind = "by_value"
+name = "R"
+
+[[kernel.arg]]
+offset = 24
+size = 4
+value_kind = "by_value"
+name = "cps"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "bt"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "max_blocks"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "who"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "by_value"
+name = "wstride"
+
+[[kernel.arg]]
+offset = 64
+size = 8
+value_kind = "global_buffer"
+name = "kslot"
+
+[[kernel.arg]]
+offset = 72
+size = 8
+value_kind = "global_buffer"
+name = "kmask"
+
+[[kernel.arg]]
+offset = 80
+size = 8
+value_kind = "global_buffer"
+name = "kbits"
+
+[[kernel.arg]]
+offset = 88
+size = 8
+value_kind = "global_buffer"
+name = "nkeys"
+
+[[kernel.arg]]
+offset = 96
+size = 8
+value_kind = "by_value"
+name = "kstride"

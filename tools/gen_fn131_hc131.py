@@ -42,12 +42,24 @@ HEADER = """\
 # (cfg, NW, NP, KW, PF, DPP, DL) -- MUST match saber_kernels::flashnext::down131::ROUTE
 # (m1w3t1d: band M <= 1, sps 4; m1w7t1: band M 2..64, sps 2). Fixed: TS 0, LN 1, SB 1, IP 0,
 # FU 1, NN 1, waves-per-EU 8 (<= 192 VGPRs: the grid stays resident). Measured (LEDGER FN131).
-SHIP = [("m1w3t1d", 3, 4, 640, 10, 1, 24), ("m1w7t1", 7, 8, 1280, 10, 0, 24)]
+# QW4-WP2b: KW / PF are the geometry block's knobs (FN131_KW4 = kw at sps 4, FN131_KW2 = at sps 2,
+# FN131_PF the ring): 640 / 1,280 / 10 at Flash-Next's 2,560, 512 / 1,024 / 8 at Qwen4's 2,048.
+SHIP = [("m1w3t1d", 3, 4, "FN131_KW4", "FN131_PF", 1, 24), ("m1w7t1", 7, 8, "FN131_KW2", "FN131_PF", 0, 24)]
 MODES = (("mix", 0, 4), ("expand", 1, 4), ("combine", 2, 4), ("final", 2, 0))
 
 SYMS_HEAD = """
 // ============================================================================ FN131: the symbols
 // The parent's kernarg layout (FN8_DOWN2); TS 0 (no stamps), LN 1, SB 1, IP 0, FU 1, NN 1.
+// QW4-WP2b: the K slice (the whole slab) and the ring per geometry (kw = FN_H / sps).
+#ifndef FN_GEOM_QW4
+#define FN131_KW4 640
+#define FN131_KW2 1280
+#define FN131_PF 10
+#else
+#define FN131_KW4 512
+#define FN131_KW2 1024
+#define FN131_PF 8
+#endif
 #define FN131_SHIP(NAME, MODE, NINJ, NW, NP, KW, PF, DPP, DL)                                    \\
   extern "C" __global__ __launch_bounds__((NW + NP) * 32, 8) void NAME(                         \\
       const __bf16 *__restrict__ src, const __bf16 *__restrict__ blk,                             \\
