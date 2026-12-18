@@ -817,6 +817,7 @@ impl Drop for Child {
 /// and duplicating ~509 MiB of host-RAM embeddings across rank 0 and rank 1).
 #[derive(Clone)]
 struct SharedBootRecs {
+    head: Option<Arc<super::trunk8i::FitqHead>>,
     fitq: Option<Arc<saber_mem::fitq::FitqFile>>,
     exl3: Option<Arc<saber_mem::exl3::Exl3Ckpt>>,
     recs: Arc<PackRecs>,
@@ -2663,6 +2664,9 @@ pub fn engine_worker(
             );
         }
         let shared_boot = SharedBootRecs {
+            head: shared_fitq
+                .as_ref()
+                .map(|fq| Arc::new(super::trunk8i::FitqHead::new(fq))),
             fitq: shared_fitq,
             exl3: shared_exl3,
             recs: shared_recs,
@@ -2942,8 +2946,8 @@ fn run_rank(
             p.source
         );
     }
-    let (fitq_file, exl3_ckpt, recs) = if let Some(sb) = shared_boot {
-        (sb.fitq, sb.exl3, sb.recs)
+    let (fitq_file, exl3_ckpt, recs, fitq_head) = if let Some(sb) = shared_boot {
+        (sb.fitq, sb.exl3, sb.recs, sb.head)
     } else {
         let fitq_file = if let Some((fp, _)) = saber_mem::fitq::resolve_fitq_target(pack) {
             let t_fq = Instant::now();
@@ -3004,7 +3008,10 @@ fn run_rank(
                 t.elapsed().as_secs_f64() * 1e3
             );
         }
-        (fitq_file, exl3_ckpt, recs)
+        let head = fitq_file
+            .as_ref()
+            .map(|fq| Arc::new(super::trunk8i::FitqHead::new(fq)));
+        (fitq_file, exl3_ckpt, recs, head)
     };
     let mut decls = decls;
     let t46 = f.experts_fmt() == saber_mem::xtier::XtierFormat::TqdMix
@@ -3312,10 +3319,10 @@ fn run_rank(
         // I8-TRUNK-B2 / WS-7 / Option A native FITQ: load rotated int8 trunk + shared lm_head
         // directly from the `.fitq` container in memory when FITQ-backed, else from the overlay dir.
         let ov = if f.i8r() {
-            if let Some(fq) = recs.fitq() {
+            if let Some(head) = fitq_head.as_deref() {
                 let t_ov = Instant::now();
                 let (ov, zr, tot) =
-                    super::trunk8i::Overlay::from_fitq_tp(fq, rank, tp_size, &f.fn_i8r_rot)?;
+                    super::trunk8i::Overlay::from_fitq_tp(head, rank, tp_size, &f.fn_i8r_rot)?;
                 println!(
                     "fni8r rank{rank}: native FITQ trunk8i ({}, {} records, zero-requant {zr}/{tot}, tp={tp_size}) \
                      built in memory in {:.2} s (zero disk repack)",
@@ -5389,7 +5396,7 @@ fn run_rank(
             em.dims.tp,
             t8h,
             t8h_sg,
-            fitq_file.as_ref(),
+            fitq_head.as_deref(),
             &f.fn_df2_hot_vocab,
             DF2_TAP_ROWS.max(u64::from(f.max_chunk())),
             max_seqs() as usize + 1,
@@ -5454,6 +5461,7 @@ fn run_rank(
         }
         rk.df2 = Some(d);
     }
+    drop(fitq_head);
     if f.spec_tree_rows() > 0 {
         rk.tree = Some(TreeBufs::alloc(hip, &rk.dev.stream, &dm, &rk.pools, &rk.lws)?);
         if rank == 0 {

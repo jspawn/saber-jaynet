@@ -1009,7 +1009,7 @@ impl Df2 {
             2,
             t8_head,
             t8_head_sg,
-            target_fitq,
+            target_fitq.map(super::trunk8i::FitqHead::new).as_ref(),
             target_exl3,
             hot_vocab_spec,
             nslots,
@@ -1027,7 +1027,7 @@ impl Df2 {
         tp: u32,
         t8_head: (u64, u64),
         t8_head_sg: Option<(u64, bool)>,
-        target_fitq: Option<&std::sync::Arc<saber_mem::fitq::FitqFile>>,
+        target_fitq: Option<&super::trunk8i::FitqHead>,
         target_exl3: Option<&std::sync::Arc<saber_mem::exl3::Exl3Ckpt>>,
         hot_vocab_spec: &str,
         nslots: u64,
@@ -1692,14 +1692,13 @@ impl Df2 {
             }
             if let (Some(ids), Some((_, b128))) = (ids_all, t8_head_sg) {
                 let hk: u32 = if b128 { 128 } else { 2048 };
+                let exl_head;
                 let (qi, sc) = if let Some(tfq) = target_fitq {
-                    let (qi, sc, _sg, _z) =
-                        tfq.read_trunk_i8_aligned("lm_head.weight", None, hk)?;
+                    let (qi, sc, _, _) = tfq.get(hk)?;
                     (qi, sc)
                 } else if let Some(texl) = target_exl3 {
-                    let (qi, sc, _sg) =
-                        texl.read_trunk_i8_aligned("lm_head.weight", None, hk)?;
-                    (qi, sc)
+                    exl_head = texl.read_trunk_i8_aligned("lm_head.weight", None, hk)?;
+                    (&exl_head.0, &exl_head.1)
                 } else {
                     unreachable!()
                 };
@@ -4186,7 +4185,7 @@ impl<'h> Df2Rank<'h> {
             2,
             t8_head,
             t8_head_sg,
-            target_fitq,
+            target_fitq.map(super::trunk8i::FitqHead::new).as_ref(),
             hot_vocab_spec,
             rows,
             slots,
@@ -4205,7 +4204,7 @@ impl<'h> Df2Rank<'h> {
         tp: u32,
         t8_head: (u64, u64),
         t8_head_sg: Option<(u64, bool)>,
-        target_fitq: Option<&std::sync::Arc<saber_mem::fitq::FitqFile>>,
+        target_fitq: Option<&super::trunk8i::FitqHead>,
         hot_vocab_spec: &str,
         rows: u64,
         slots: usize,

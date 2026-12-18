@@ -17,6 +17,42 @@ use saber_kernels::manifest::sha256_hex;
 use saber_mem::exl3::Exl3Ckpt;
 use saber_mem::fitq::FitqFile;
 
+type AlignedHead = (Vec<u8>, Vec<f32>, Vec<f32>, bool);
+
+/// One open checkpoint per boot. Both target ranks take contiguous vocabulary
+/// shards and DFlash takes interleaved rows from the same unshuffled matrix.
+/// Keep this separate from PackRecs so the full matrix can drop before serving.
+pub struct FitqHead {
+    file: Arc<FitqFile>,
+    aligned: std::sync::OnceLock<Result<(u32, AlignedHead), saber_mem::fitq::FitqError>>,
+}
+
+impl FitqHead {
+    pub fn new(file: &Arc<FitqFile>) -> Self {
+        Self {
+            file: Arc::clone(file),
+            aligned: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn get(&self, hk: u32) -> anyhow::Result<&AlignedHead> {
+        let (rotation, head) = self
+            .aligned
+            .get_or_init(|| {
+                self.file
+                    .read_trunk_i8_aligned("lm_head.weight", None, hk)
+                    .map(|data| (hk, data))
+            })
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("FITQ lm_head: {err}"))?;
+        ensure!(
+            *rotation == hk,
+            "FITQ head rotation mismatch: {rotation} vs {hk}"
+        );
+        Ok(head)
+    }
+}
+
 /// The overlay index format the pack tool writes.
 pub const FORMAT: &str = "i8tb-trunk8i/1";
 
@@ -78,16 +114,17 @@ impl Overlay {
         rank: u32,
         rot: &str,
     ) -> anyhow::Result<(Self, usize, usize)> {
-        Self::from_fitq_tp(fitq, rank, 2, rot)
+        Self::from_fitq_tp(&FitqHead::new(fitq), rank, 2, rot)
     }
 
     /// Native FITQ `trunk8i` overlay builder parameterized on `tp ∈ {1, 2}`.
     pub fn from_fitq_tp(
-        fitq: &Arc<FitqFile>,
+        head: &FitqHead,
         rank: u32,
         tp: u32,
         rot: &str,
     ) -> anyhow::Result<(Self, usize, usize)> {
+        let fitq = &head.file;
         let g = super::boot_geom();
         let nl = g.layers;
         let hk: u32 = match rot {
@@ -139,9 +176,8 @@ impl Overlay {
                         for &job in chunk {
                             if job < 0 {
                                 // lm_head.weight (col-parallel vocab shard)
-                                let (qi, sc, sg, z) =
-                                    fq.read_trunk_i8_aligned("lm_head.weight", None, hk)?;
-                                zr += usize::from(z);
+                                let (qi, sc, sg, z) = head.get(hk)?;
+                                zr += usize::from(*z);
                                 tot += 1;
                                 let half_v = sc.len() / tp_u;
                                 let w_half = &qi[r * half_v * h..(r + 1) * half_v * h];
@@ -153,7 +189,7 @@ impl Overlay {
                                     "lm_head.weight.i8r.ws".into(),
                                     f32_bytes(&sc[r * half_v..(r + 1) * half_v]),
                                 ));
-                                out.push(("signs.head.in".into(), f32_bytes(&sg)));
+                                out.push(("signs.head.in".into(), f32_bytes(sg)));
                                 continue;
                             }
                             let l = job as u32;
@@ -727,6 +763,34 @@ pub fn group_out(l: u32, qsa: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires SABER_QW4_FITQ_TEST pointing to a Qwen4 model.fitq file"]
+    fn fitq_head_shared_across_ranks_and_drafter() {
+        let path = std::env::var_os("SABER_QW4_FITQ_TEST").unwrap();
+        let file = Arc::new(FitqFile::open(Path::new(&path)).unwrap());
+        let head = FitqHead::new(&file);
+        let (left, right) = std::thread::scope(|scope| {
+            let rank1 = scope.spawn(|| head.get(128).unwrap());
+            (head.get(128).unwrap(), rank1.join().unwrap())
+        });
+        assert!(std::ptr::eq(left, right));
+        assert!(std::ptr::eq(left, head.get(128).unwrap()));
+        assert!(head.get(2048).is_err());
+        let expected = file
+            .read_trunk_i8_aligned("lm_head.weight", None, 128)
+            .unwrap();
+        assert!(left.0 == expected.0);
+        for (got, want) in [(&left.1, &expected.1), (&left.2, &expected.2)] {
+            assert!(got
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(want.iter().map(|v| v.to_bits())));
+        }
+        assert_eq!(left.3, expected.3);
+        drop(head);
+        assert_eq!(Arc::strong_count(&file), 1);
+    }
 
     #[test]
     fn i8tb2_groups_name_the_pack_tools_inputs() {
