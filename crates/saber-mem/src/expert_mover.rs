@@ -28,6 +28,30 @@ pub fn parallel_reads(
     reads: &[(u64, u32)],
     qd: usize,
 ) -> Result<(), TierError> {
+    read_batch(xt, slab, stride, reads, qd, false).map(|_| ())
+}
+
+/// Verify each record on its reader thread while other reads are in flight.
+/// Return the mismatch count separately from I/O and slot errors.
+pub fn parallel_reads_verified(
+    xt: &XtierFile,
+    slab: &mut [u8],
+    stride: usize,
+    reads: &[(u64, u32)],
+    qd: usize,
+) -> Result<u64, TierError> {
+    read_batch(xt, slab, stride, reads, qd, true)
+}
+
+fn read_batch(
+    xt: &XtierFile,
+    slab: &mut [u8],
+    stride: usize,
+    reads: &[(u64, u32)],
+    qd: usize,
+    verify: bool,
+) -> Result<u64, TierError> {
+    let bad = AtomicUsize::new(0);
     let mut slots: Vec<Option<&mut [u8]>> = slab.chunks_mut(stride).map(Some).collect();
     let mut jobs: Vec<(u64, &mut [u8])> = Vec::with_capacity(reads.len());
     for &(rec, s) in reads {
@@ -58,13 +82,16 @@ pub fn parallel_reads(
                         *err.lock().expect("err lock") = Some(e.into());
                         break;
                     }
+                    if verify && !xt.verify(rec, dst) {
+                        bad.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             });
         }
     });
     match err.into_inner().expect("err lock") {
         Some(e) => Err(e),
-        None => Ok(()),
+        None => Ok(bad.into_inner() as u64),
     }
 }
 

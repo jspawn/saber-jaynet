@@ -1341,6 +1341,65 @@ impl FitqFile {
             }
         }
 
+        // The large Plain8 vocabulary head has no cross-row rotation.
+        // Reuse its input bytes for the output instead of materializing a
+        // multi-GiB f32 matrix. Keep small, already layer-parallel jobs serial.
+        if let Some(si) = t.sign_in.as_deref().filter(|_| {
+            t.kind == FitqKind::Plain8
+                && t.rot_out == 1
+                && t.rot_in > 1
+                && t.role == "head"
+                && n >= 4096
+                && k > 0
+        }) {
+            let src = self.read_signs_f32(si)?;
+            let sg = target_sg.unwrap_or(&src);
+            let mut q = self.read_part(name, "u8")?;
+            let sb = self.read_part(name, "s_row")?;
+            if src.len() != k
+                || sg.len() != k
+                || n.checked_mul(k) != Some(q.len())
+                || n.checked_mul(2) != Some(sb.len())
+            {
+                return Err(FitqError::Format {
+                    path: self.path.display().to_string(),
+                    what: format!("{name}: inconsistent head dimensions"),
+                });
+            }
+            let mut scales = vec![0.0; n];
+            let workers = std::thread::available_parallelism().map_or(1, |v| v.get().min(8));
+            let rows = n.div_ceil(workers);
+            let signs = src.as_slice();
+            std::thread::scope(|scope| {
+                for ((bytes, input), output) in q
+                    .chunks_mut(rows * k)
+                    .zip(sb.chunks(rows * 2))
+                    .zip(scales.chunks_mut(rows))
+                {
+                    scope.spawn(move || {
+                        let mut row = vec![0.0; k];
+                        for ((dst, scale), out) in bytes
+                            .chunks_exact_mut(k)
+                            .zip(input.chunks_exact(2))
+                            .zip(output)
+                        {
+                            let s = f16_to_f32(u16::from_le_bytes([scale[0], scale[1]]));
+                            for c in 0..k {
+                                row[c] = (f32::from(dst[c]) - 128.0) * s;
+                            }
+                            fwht_rows_f32(&mut row, 1, k, t.rot_in as usize);
+                            for c in 0..k {
+                                row[c] = (row[c] * signs[c]) * sg[c];
+                            }
+                            fwht_rows_f32(&mut row, 1, k, hk as usize);
+                            *out = quantize_trunk_row(&row, dst);
+                        }
+                    });
+                }
+            });
+            return Ok((q, scales, sg.to_vec(), false));
+        }
+
         // Universal fallback: reconstruct original basis, align to `(sg, hk, rot_out=1)`,
         // and row-quantize to int8 (`s = f16(amax / 127)`).
         let (mut w, _, _) = self.decode_matrix_f32(name)?;
@@ -1365,20 +1424,7 @@ impl FitqFile {
         let mut s_out = vec![0f32; n];
         for r in 0..n {
             let row = &w[r * k..(r + 1) * k];
-            let mut amax = 0f32;
-            for &v in row {
-                amax = amax.max(v.abs());
-            }
-            let s = f16_to_f32(f32_to_f16(amax / 127.0));
-            s_out[r] = s;
-            let qrow = &mut qi[r * k..(r + 1) * k];
-            if s > 0.0 {
-                let inv = 1.0 / s;
-                for c in 0..k {
-                    let q = (row[c] * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
-                    qrow[c] = q as u8;
-                }
-            }
+            s_out[r] = quantize_trunk_row(row, &mut qi[r * k..(r + 1) * k]);
         }
         Ok((qi, s_out, sg, false))
     }
@@ -1846,6 +1892,23 @@ pub fn unpack_signs_f32(bits: &[u8], n: usize) -> Vec<f32> {
         }
     }
     out
+}
+
+fn quantize_trunk_row(row: &[f32], dst: &mut [u8]) -> f32 {
+    let mut amax = 0f32;
+    for &v in row {
+        amax = amax.max(v.abs());
+    }
+    let s = f16_to_f32(f32_to_f16(amax / 127.0));
+    if s > 0.0 {
+        let inv = 1.0 / s;
+        for (q, &v) in dst.iter_mut().zip(row) {
+            *q = (v * inv).round_ties_even().clamp(-127.0, 127.0) as i8 as u8;
+        }
+    } else {
+        dst.fill(0);
+    }
+    s
 }
 
 /// In-place orthonormal Sylvester FWHT on consecutive blocks of `block` along each row (`K` axis).
@@ -2394,6 +2457,46 @@ pub(crate) mod tests {
                 let dec = if v > 7 { v as i8 - 16 } else { v as i8 };
                 assert_eq!(dec, q[r * k + c], "mismatch at ({r},{c})");
             }
+        }
+    }
+
+    #[test]
+    fn parallel_head_matches_matrix_path() {
+        let dir = saber_test_scratch::ScratchDir::new("fitq_head");
+        let fp = dir.path().join("head.fitq");
+        let (n, k) = (4099usize, 128usize);
+        let u: Vec<u8> = (0..n * k).map(|i| (i % 251) as u8).collect();
+        let scales: Vec<u8> = (0..n)
+            .flat_map(|i| f32_to_f16((i % 17) as f32 * 0.01).to_le_bytes())
+            .collect();
+        let matrix = |role| {
+            serde_json::json!({
+                "kind": "plain8", "layer": 0, "role": role, "shape": [n, k],
+                "rot_in": 128, "rot_out": 1, "sign_in": "S.in"
+            })
+        };
+        write_synthetic_fitq(
+            &fp,
+            vec![
+                (
+                    "S.in",
+                    serde_json::json!({"kind": "signs", "layer": 0, "role": "signs", "shape": [k], "n": k, "block": 128}),
+                    vec![("bits", vec![0xA5; k / 8])],
+                ),
+                (
+                    "head",
+                    matrix("head"),
+                    vec![("s_row", scales.clone()), ("u8", u.clone())],
+                ),
+                ("ref", matrix("attn"), vec![("s_row", scales), ("u8", u)]),
+            ],
+            serde_json::Map::new(),
+        );
+        let rd = FitqFile::open(&fp).unwrap();
+        for signs in [None, Some(&[1.0; 128][..])] {
+            let head = rd.read_trunk_i8_aligned("head", signs, 32).unwrap();
+            let reference = rd.read_trunk_i8_aligned("ref", signs, 32).unwrap();
+            assert!(head == reference);
         }
     }
 

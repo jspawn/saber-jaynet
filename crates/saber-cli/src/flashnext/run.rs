@@ -14,7 +14,7 @@ use saber_kernels::flashnext::FlashNextRules;
 use saber_kernels::manifest::sha256_hex;
 use saber_mem::device_mover::{DeviceMover, HipCopyQueue};
 use saber_mem::dio::OpenMode;
-use saber_mem::expert_mover::parallel_reads;
+use saber_mem::expert_mover::parallel_reads_verified;
 use saber_mem::expert_tier::{ExpertTier, PathCounts, Placement, RouteProfile};
 use saber_mem::flashnext_budget::{
     geometry, weights_from_plan, Ep2Budget, HostBudget, RuntimeParams,
@@ -5984,10 +5984,8 @@ pub(super) fn warm(
                 .filter(|r| r.1 >= first && r.1 - first < n)
                 .map(|&(i, s)| (i, s - first))
                 .collect();
-            for ch in sub.chunks(256) {
-                parallel_reads(xt, buf, st, ch, 32).map_err(|e| anyhow::anyhow!("{e}"))?;
-            }
-            bad += verify(buf, &sub);
+            bad += parallel_reads_verified(xt, buf, st, &sub, 32)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
     }
     let t_ram = t0.elapsed().as_secs_f64();
@@ -6091,9 +6089,8 @@ pub(super) fn warm(
             .enumerate()
             .map(|(k, &(i, _))| (i, k as u32))
             .collect();
-        parallel_reads(xt, stage.as_mut_slice(), st, &reads, 32)
+        bad += parallel_reads_verified(xt, stage.as_mut_slice(), st, &reads, 32)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        bad += verify(stage.as_slice(), &reads);
         let q = tr.mover.queue();
         let jobs: Vec<Job<'_>> = ch
             .iter()

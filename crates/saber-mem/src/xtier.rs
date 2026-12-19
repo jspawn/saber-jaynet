@@ -1391,6 +1391,23 @@ mod tests {
             f.read_record(h.records(), &mut buf),
             Err(XtierError::Range { .. })
         ));
+        // The boot reader checks the actual destination slot, even out of order.
+        use crate::expert_mover::parallel_reads_verified;
+        let st = h.stride as usize;
+        let mut slab = dio::AlignedBuf::zeroed(2 * st);
+        let read =
+            |slab: &mut [u8], jobs: &[(u64, u32)]| parallel_reads_verified(&f, slab, st, jobs, 2);
+        let jobs = [(7, 1), (0, 0)];
+        assert_eq!(read(&mut slab, &jobs).unwrap(), 0);
+        assert!(read(&mut slab, &[(0, 0), (7, 0)]).is_err());
+        assert!(read(&mut slab, &[(h.records(), 0)]).is_err());
+        use std::os::unix::fs::FileExt;
+        let writer = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        writer
+            .write_all_at(&[slab[st] ^ 1], h.record_offset(7))
+            .unwrap();
+        assert_eq!(read(&mut slab, &jobs).unwrap(), 1);
+
         // A corrupted table byte: refused at open.
         let mut raw = std::fs::read(&p).unwrap();
         raw[XTIER_HEADER as usize + 5] ^= 1;
