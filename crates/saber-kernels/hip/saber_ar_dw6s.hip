@@ -17,6 +17,16 @@ extern "C" __global__ void __launch_bounds__(1024)
       __builtin_amdgcn_s_sleep(2);
   }
   __syncthreads();
+  // A zero scale offset selects raw BF16. Save the local input too:
+  // the wavefront may reuse its producer arena before the consumer runs.
+  if (scale_off_bytes == 0) {
+    for (unsigned j = blockIdx.x * blockDim.x + threadIdx.x; j < 8u * n_groups; j += blockDim.x * gridDim.x) {
+      const int4 v = ((const int4*)in)[j];
+      ((int4*)send)[j] = v;
+      ((int4*)loc_pack)[j] = v;
+    }
+    return;
+  }
   const int wave = (int)threadIdx.x >> 5, nwaves = (int)blockDim.x >> 5;
   const sar::ChunkRun cr = sar::block_chunks(n_chunks, (int)gridDim.x, (int)blockIdx.x);
   const sar::RotRegions R{send, nullptr, loc_pack, scale_off_bytes};
@@ -46,13 +56,18 @@ extern "C" __global__ void __launch_bounds__(1024)
   }
   __syncthreads();
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-  const int wave = (int)threadIdx.x >> 5, nwaves = (int)blockDim.x >> 5;
-  const sar::ChunkRun cr = sar::block_chunks(n_chunks, (int)gridDim.x, (int)blockIdx.x);
-  const sar::RotRegions R{nullptr, win, loc_pack, scale_off_bytes};
-  const float nrm = sar::rsq(64.0f);
-  unsigned h = 0u;
-  for (int c = cr.c0 + wave; c < cr.c1; c += nwaves)
-    sar::reduce_chunk<6, sar::kBf16, sar::kNoCheck>(out, R, c, n_groups, nrm, h);
+  if (scale_off_bytes == 0) {
+    for (unsigned j = blockIdx.x * blockDim.x + threadIdx.x; j < 8u * n_groups; j += blockDim.x * gridDim.x)
+      ((int4*)out)[j] = sar::add_word<sar::kBf16>(((const int4*)loc_pack)[j], ((const int4*)win)[j]);
+  } else {
+    const int wave = (int)threadIdx.x >> 5, nwaves = (int)blockDim.x >> 5;
+    const sar::ChunkRun cr = sar::block_chunks(n_chunks, (int)gridDim.x, (int)blockIdx.x);
+    const sar::RotRegions R{nullptr, win, loc_pack, scale_off_bytes};
+    const float nrm = sar::rsq(64.0f);
+    unsigned h = 0u;
+    for (int c = cr.c0 + wave; c < cr.c1; c += nwaves)
+      sar::reduce_chunk<6, sar::kBf16, sar::kNoCheck>(out, R, c, n_groups, nrm, h);
+  }
   // DMA-WIRE2: the last workgroup out acks the receive slot (system scope: the copy stream's CP reads it)
   __syncthreads();
   if (threadIdx.x == 0) {

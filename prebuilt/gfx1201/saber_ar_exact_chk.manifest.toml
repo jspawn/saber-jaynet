@@ -4,9 +4,9 @@ arch = "gfx1201"
 source = "crates/saber-kernels/hip/saber_ar_exact_chk.hip"
 source_sha256 = "558cdc420bb195a1ecb875a7b33a9935b35aa64eda968c0663290362ba319bfe"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "30c972f79da3b85a9a6a751e08bf4a996c0fea2cd77b3349a7a6308295e86ae0"
+build_hash = "72c5bf4759d237b618f04a4e1be7c9985d0a8c92d0415e7a61e6bb0859db9e79"
 hsaco = "saber_ar_exact_chk.hsaco"
-hsaco_sha256 = "ff5cd10689f23027b2dd3914796458f5353d43322171170db55b2b3897afe454"
+hsaco_sha256 = "bb4b21b012f0a6a749abc2db0658acc9f0637560e066d86360b2b52e3f274060"
 
 [[kernel]]
 name = "saber_ar_oneshot_2rank_exact_bf16_chk"
@@ -16,7 +16,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 136
 private_segment_fixed_size = 0
 vgpr_count = 52
-sgpr_count = 46
+sgpr_count = 48
 wavefront_size = 32
 max_flat_workgroup_size = 1024
 
@@ -94,7 +94,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 168
 private_segment_fixed_size = 0
 vgpr_count = 89
-sgpr_count = 58
+sgpr_count = 52
 wavefront_size = 32
 max_flat_workgroup_size = 256
 

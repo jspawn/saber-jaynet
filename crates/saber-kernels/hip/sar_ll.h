@@ -88,7 +88,7 @@ __device__ __forceinline__ int4 ll_recv(int4* mw, u32* mm, int k, int4 a, int4* 
       used_mask = true;
       break;
     }
-    if (++z > SABER_AR_SPIN_MAX) break;
+    if (++z > SABER_AR_SPIN_MAX) __builtin_trap();
   }
   const int4 p = make_int4((int)~(u32)lo, (int)~(u32)(lo >> 32), (int)~(u32)hi, (int)~(u32)(hi >> 32));
   out[k] = ll_add_word(a, p);
@@ -179,7 +179,7 @@ __device__ __forceinline__ void ll_exact(const int4* in, int4* peer_scratch, int
     if (tid == 0) {
       u64 z = 0;
       while ((int)(flag_acquire(my_tail + b) - s) < 0) {
-        if (++z > SABER_AR_SPIN_MAX) break;
+        if (++z > SABER_AR_SPIN_MAX) __builtin_trap();
       }
       if (b == 0) diag[CHK_D_LAST_S] = s;
       atomicAdd(&diag[CHK_D_BLOCKS], 1u);

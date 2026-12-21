@@ -4237,6 +4237,31 @@ fn serve_position(argv: &[String]) -> Option<usize> {
     None
 }
 
+/// Deployment policy for live TP2 service. Harnesses retain explicit controls.
+fn p2p_mode() -> anyhow::Result<&'static str> {
+    let mode = std::env::var("SABER_P2P_MODE");
+    resolve_p2p_mode(mode.as_deref())
+}
+
+fn resolve_p2p_mode(mode: Result<&str, &std::env::VarError>) -> anyhow::Result<&'static str> {
+    match mode {
+        Ok("sdma" | "") | Err(std::env::VarError::NotPresent) => Ok("sdma"),
+        Ok("exact") => Ok("exact"),
+        Ok("band") => Ok("band"),
+        _ => anyhow::bail!("SABER_P2P_MODE must be exact, sdma or band"),
+    }
+}
+
+#[test]
+fn p2p_defaults_and_overrides() {
+    use std::env::VarError;
+    assert_eq!(resolve_p2p_mode(Err(&VarError::NotPresent)).unwrap(), "sdma");
+    for mode in ["sdma", "exact", "band"] {
+        assert_eq!(resolve_p2p_mode(Ok(mode)).unwrap(), mode);
+    }
+    assert!(resolve_p2p_mode(Ok("invalid")).is_err());
+}
+
 fn main() -> anyhow::Result<()> {
     // The model front door (`saber serve --model <name>`, or a bare `saber serve`): it composes
     // an explicit engine command line, checked by this CLI's own parser, and runs that.
@@ -6127,12 +6152,7 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                             draft_chain_dump: None,
                             draft_seq: None,
                             draft_seq_out: None,
-                            // THE SAME BAND AS `saber engine`. It was hardcoded `false` here while
-                            // `saber engine` took the flag, so the two planes could not be made to
-                            // resolve the same all-reduce family for the same shape by configuration
-                            // (ws-q1 open item 3). `Worker::spawn` forwards it to rank 1, where one
-                            // number in a rules table decides the SYMBOL each rank dispatches.
-                            ar_exact,
+                            ar_exact: ar_exact || (engine_tp == 2 && p2p_mode()? != "band"),
                             draft_batch_check: false,
                             draft_store_narrow: engine_draft_store_narrow,
                             draft_store_natural_off: engine_draft_store_natural_off,
@@ -6151,10 +6171,16 @@ fn dispatch(cmd: Cmd) -> anyhow::Result<()> {
                             spec_tree_sampled: engine_spec_tree_sampled != "off",
                             spec_tree_sampled_control: engine_spec_tree_sampled == "control",
                             gdn_replay: engine_gdn_replay == "on",
-                            host_levers: saber_engine::host_levers::HostLevers::parse(
-                                &engine_host_levers,
-                            )
-                            .unwrap_or_default(),
+                            host_levers: {
+                                let mut levers = saber_engine::host_levers::HostLevers::parse(
+                                    &engine_host_levers,
+                                ).map_err(anyhow::Error::msg)?;
+                                anyhow::ensure!(levers.q27probe == 0, "DMA timing probes cannot serve results");
+                                if engine_tp == 2 && p2p_mode()? == "sdma" {
+                                    levers.q27dw = true;
+                                }
+                                levers
+                            },
                             device_step: saber_engine::device_step::DeviceStep::parse(
                                 &engine_device_step,
                             )

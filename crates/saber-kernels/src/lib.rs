@@ -364,6 +364,8 @@ pub fn rule_table_for_plugin(plugin: &str) -> Option<&'static str> {
         // QW4-DFP-A2: the Qwen4 DFlash2 drafter glue (`flashnext::df2`), never a plan row.
         "qw4_df2" => "noop_gfx1201.toml",
         "qw4_df2_tp2" => "noop_gfx1201.toml",
+        "fn_df2" => "noop_gfx1201.toml",
+        "fn_df2_tp2" => "noop_gfx1201.toml",
         // INK18: ink_xsd / ink_xsdc with the pushed-window loads after one acquire.
         "ink_xl" => "noop_gfx1201.toml",
         // INK12: the block drafter's bodies + the verify's conv-state rollback (hist / commit).
@@ -381,6 +383,8 @@ pub fn rule_table_for_plugin(plugin: &str) -> Option<&'static str> {
         // FITQ-I2: the generic-by-code twins (tools/gen_tqdmix.py); named by a tag-5 boot only
         "tqdmix"
         | "tqdmix_back"
+        | "fn_tqdmix"
+        | "fn_tqdmix_back"
         | "tqd46"
         | "tqd46_back"
         | "exl3_moe"
@@ -1097,6 +1101,9 @@ pub mod prebuilt {
         // QW4-DFP-A2 (tools/gen_qw4_df2.py): the Qwen4 twin of ink_df2 + `qw4_df2_mv_bf16`; own object.
         ("qw4_df2.hsaco", "qw4_df2_attn"),
         ("qw4_df2_tp2.hsaco", "qw4_df2_attn_wmma_reduce_rot128_q8"),
+        // Flash-Next (D=2560, GQA=4) D-Flash 2 twin of qw4_df2 / qw4_df2_tp2 (tools/gen_fn_df2.py).
+        ("fn_df2.hsaco", "qw4_df2_attn"),
+        ("fn_df2_tp2.hsaco", "qw4_df2_attn_wmma_reduce_rot128_q8"),
         ("ink_xl.hsaco", "ink_xsd_l"),
         ("ink_draft.hsaco", "ink_dr_attn"),
         // MACFN9: the MACaQ prefill tiles (tools/gen_macfn9_pf.py; tools/capture/macfn9/m9probe.py).
@@ -1109,6 +1116,8 @@ pub mod prebuilt {
         // FITQ-I2: the generic-by-code twins (tools/gen_tqdmix.py; tools/capture/fitqi2/tqdmixprobe.py).
         ("tqdmix.hsaco", "tqd4_gu_m16_nw8"),
         ("tqdmix_back.hsaco", "tqd4_back_h2_tk"),
+        ("fn_tqdmix.hsaco", "tqd4_gu_m16_nw8"),
+        ("fn_tqdmix_back.hsaco", "tqd4_back_h2_tk"),
         ("tqd46.hsaco", "tqd4_gu_m16_nw8"),
         ("tqd46_back.hsaco", "tqd4_back_h2_tk"),
         ("exl3_moe.hsaco", "tqd4_gu_m16_nw8"),

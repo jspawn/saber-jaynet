@@ -396,7 +396,7 @@ ARNQ_TAIL = r"""
     const unsigned long long tgt = s_target;
     unsigned long long z = 0;
     while (__hip_atomic_load(tiles, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < tgt) {
-      if (++z > SABER_AR_SPIN_MAX) break;
+      if (++z > SABER_AR_SPIN_MAX) __builtin_trap();
     }
   }
   __syncthreads();
@@ -589,7 +589,7 @@ def decode_arnq_chk(src):
                      '#include "ar_race_check.h"\n\n'
                      "__device__ __forceinline__ void arnq_epilogue_impl(", "the epilogue")
     spin = ("    while (arnq_load_sys_acq(&my_flags[b]) < sq) "
-            "{ if (++z > SABER_AR_SPIN_MAX) break; }\n")
+            "{ if (++z > SABER_AR_SPIN_MAX) __builtin_trap(); }\n")
     text = _sub_once(text, spin,
                      spin + "    chk_after_spin(&my_flags[b], sq, z, seq_ctrs + CHK_DIAG);\n",
                      "the epilogue's spin")

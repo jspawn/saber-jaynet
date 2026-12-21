@@ -9684,6 +9684,7 @@ fn rank_main(
             "nowire" => 2,
             v => bail!("--ink-wave-probe {v:?}: none | nowait | nowire"),
         };
+        anyhow::ensure!(wire.probe == 0 || f.ink_serve.is_none(), "DMA timing probes cannot serve results");
         if wire.probe > 0 {
             println!(
                 "INKWAVE PROBE rank{rank}: --ink-wave-probe {} (a pricing arm: the consumers never wait; numerics garbage)",

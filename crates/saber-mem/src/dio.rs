@@ -656,6 +656,61 @@ impl RoMap {
         }
         Ok(end - start)
     }
+
+    /// Advise the kernel that future accesses to this mapping are random (`MADV_RANDOM`),
+    /// disabling multi-megabyte sequential readahead on random PLE row lookups.
+    pub fn advise_random(&self) {
+        // SAFETY: `ptr`/`len` are the live read-only mapping owned by `self`.
+        unsafe {
+            libc::madvise(self.ptr.cast_mut().cast(), self.len, libc::MADV_RANDOM);
+        }
+    }
+
+    /// Restore default kernel readahead (`MADV_NORMAL`) prior to sequential population.
+    pub fn advise_normal(&self) {
+        // SAFETY: `ptr`/`len` are the live read-only mapping owned by `self`.
+        unsafe {
+            libc::madvise(self.ptr.cast_mut().cast(), self.len, libc::MADV_NORMAL);
+        }
+    }
+
+    /// Drop this process's PTE references to the mapping (`MADV_DONTNEED`) without unmapping it.
+    /// Pair with [`fadvise_dontneed`] to release clean file-backed boot pages from the OS page cache.
+    pub fn advise_dontneed(&self) {
+        // SAFETY: `ptr`/`len` are the live read-only mapping owned by `self`.
+        unsafe {
+            libc::madvise(self.ptr.cast_mut().cast(), self.len, libc::MADV_DONTNEED);
+        }
+    }
+}
+
+/// Hint to the OS page cache that clean pages of `path` are no longer needed (`POSIX_FADV_DONTNEED`).
+/// Best-effort: ignores errors so a read-only or special filesystem never fails boot.
+pub fn fadvise_dontneed(path: &Path) {
+    if let Ok(file) = File::open(path) {
+        // SAFETY: `file.as_raw_fd()` is a live open read-only file descriptor; len=0 means EOF.
+        unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+}
+
+/// Hint to the OS page cache that clean pages in `[offset, offset + len)` of `file` are no longer
+/// needed (`POSIX_FADV_DONTNEED`). Best-effort: ignores errors and empty ranges.
+pub fn fadvise_dontneed_range(file: &File, offset: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let Ok(off) = libc::off_t::try_from(offset) else {
+        return;
+    };
+    let Ok(n) = libc::off_t::try_from(len) else {
+        return;
+    };
+    // SAFETY: `file.as_raw_fd()` is a live open read-only file descriptor and `off`/`n` are non-negative.
+    unsafe {
+        libc::posix_fadvise(file.as_raw_fd(), off, n, libc::POSIX_FADV_DONTNEED);
+    }
 }
 
 impl Drop for RoMap {

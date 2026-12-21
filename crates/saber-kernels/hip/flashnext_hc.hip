@@ -682,7 +682,7 @@ __device__ __forceinline__ void fn_hc_down2_body(
       unsigned long long zz = 0;
       while (__hip_atomic_load(&rp_my_flags[tid], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) <
              sq) {
-        if (++zz > 4000000000ULL) break;
+        if (++zz > 4000000000ULL) __builtin_trap();
       }
     }
     __syncthreads();
@@ -1358,7 +1358,7 @@ __device__ __forceinline__ void fn_ar_hcrr_body(
     if (drain == 2) __threadfence_system();
     fn_store_sys_rel(&peer_flags[b], sq);
     unsigned long long z = 0;
-    while (fn_load_sys_acq(&my_flags[b]) < sq) { if (++z > 4000000000ULL) break; }
+    while (fn_load_sys_acq(&my_flags[b]) < sq) { if (++z > 4000000000ULL) __builtin_trap(); }
   }
   __syncthreads();
   if (acq) __threadfence_system();

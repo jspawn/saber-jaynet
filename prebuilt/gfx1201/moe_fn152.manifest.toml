@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "moe_fn152"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/moe_fn152.hip"
-source_sha256 = "adaf9e24bbe9812568ca47f61d22f08d1828a4d8cf2b992ebb98ae4bfd1a6a08"
+source_sha256 = "1062b3237980b38396fad376b222db3410317f838d78d820b26892860dee92f8"
 flags = "--genco --offload-arch=gfx1201 -O3"
-build_hash = "1a3c359efc64fbeed6101a0aa74cfcb0bb48c3db854a229626b9d32ab8aa5cbb"
+build_hash = "e3c29509966636123e6a3769f8a947a99834fb23df975389d0deae5c20e15ba2"
 hsaco = "moe_fn152.hsaco"
-hsaco_sha256 = "c8be7fcbc1c2ccbd861580e3b7c37ef689cbc20c9fd5451bb6d85a7c2193809e"
+hsaco_sha256 = "a34416ebae47f1b7516a45cd4dca10034cf4d49788bd9d272622d24cebabeac3"
 
 [[kernel]]
 name = "fn152_delay"

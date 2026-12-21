@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "qw4_df2_tp2"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/qw4_df2_tp2.hip"
-source_sha256 = "1333373940d0bfc4140f5fd61b474a28b5311c04a4cc4aec7c88d014c4c5e803"
+source_sha256 = "b202a6dc3a410c80889a0f49bd05cb7bf0c040e8e6df34bf1a396844793d1af6"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "7a0036ed11ef968ea62013173dea4b1d7a97495bb1c39b04c15f145a077a39b1"
+build_hash = "8ca67138b1ba1a59f7b110df83dcc785a808fb52a2213bf85b7da2d816ba8a10"
 hsaco = "qw4_df2_tp2.hsaco"
-hsaco_sha256 = "58ca84a873e7e5f75cf0e0e17f147705f4c45dfefe0004579f4fe234a3d3a72c"
+hsaco_sha256 = "9c7b7e07a2cee170246eec1dc0f17b19c458af568cb80d9524f893c21b151ddb"
 
 [[kernel]]
 name = "qw4_df2_anch_emb_i8"
@@ -57,7 +57,7 @@ kernarg_segment_size = 72
 kernarg_segment_align = 8
 group_segment_fixed_size = 4
 private_segment_fixed_size = 0
-vgpr_count = 40
+vgpr_count = 39
 sgpr_count = 26
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -129,7 +129,7 @@ kernarg_segment_size = 108
 kernarg_segment_align = 8
 group_segment_fixed_size = 36
 private_segment_fixed_size = 0
-vgpr_count = 42
+vgpr_count = 40
 sgpr_count = 26
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -1690,7 +1690,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 4
 private_segment_fixed_size = 0
 vgpr_count = 4
-sgpr_count = 18
+sgpr_count = 16
 wavefront_size = 32
 max_flat_workgroup_size = 128
 

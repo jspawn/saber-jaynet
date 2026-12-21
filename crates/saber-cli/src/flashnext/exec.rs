@@ -105,8 +105,8 @@ pub fn ple_hist() -> u64 {
 /// `Width1` (the default): every M-keyed cell of a width-`w` verify step of `b` sequences (M = b x w
 /// rows) is the cell a SPEC-0 step of the same `b` runs (M = b) -- the bf16 GEMM band + split-K,
 /// the HC mix band (`sps`), the MXFP4 expert cell (split-K), the GDN decode form (fused / pair) --
-/// and the GDN recurrent state carried across the window is rounded to f16 after every row (the
-/// `fn_gdn_*_fc_*` bodies, `flashnext_gdn_fc`): exactly SPEC 0's store + reload between tokens. So a
+/// and the GDN carry matches the stored precision after every row. FP16 rounds the carry,
+/// while FP32 keeps the full register value as in a single-token store and reload. So a
 /// verify row's bytes are SPEC 0's bytes for the same token (every cell is row-independent at a
 /// fixed class: a WMMA row, a split-K partial order, a per-row mix / norm), and MTP-k's greedy ids
 /// ARE SPEC 0's. The one M-keyed law it does not move is the all-reduce's exact / wht6 band (a
@@ -144,6 +144,17 @@ impl std::fmt::Display for VerifyClass {
 /// sequence they compute the shipped bodies' bytes.
 pub const GDN_FUSED_FC: &str = "fn_gdn_fused_update_fc_f16s_w4k128v128_ab1";
 pub const GDN_RECURRENT_FC: &str = "fn_gdn_recurrent_update_fc_f16s_k128_v128_ab1_norm0_vs1";
+
+/// With FP32 storage, a snapshot and a register carry have identical precision.
+/// Reuse the same FP32 kernels for single-token and multi-token verification.
+fn gdn_f32_symbol(sym: &str) -> String {
+    let base = match sym {
+        "saber_gdn_fused_update_f16s_w4k128v128_ab1" => GDN_FUSED_FC,
+        "saber_gdn_recurrent_update_f16s_k128_v128_ab1_norm0_vs1" => GDN_RECURRENT_FC,
+        _ => sym,
+    };
+    base.replace("_f16s_", "_f32s_")
+}
 
 /// FN134 / FN138: the dims the slab4 MTP layer's MoE runs at -- [`Dims::mtp_form`] (EP split,
 /// whole shape) for the EP slab, the target's own tp2 dims for the half slab (refused unless the
@@ -315,10 +326,13 @@ impl Dims {
     pub fn experts_nvfp4(self) -> Dims {
         Dims { xnv: true, ..self }
     }
-    /// MACFN3b: the dims of the MACaQ int4 expert records (`--fn-experts-fmt macaq`, tp2 only).
+    /// MACFN3b: the dims of the MACaQ int4 expert records (`--fn-experts-fmt macaq`, tp2 or EP FITQ).
     #[must_use]
     pub fn experts_macaq(self) -> Dims {
-        assert!(self.xtp2 || self.tp == 1, "--fn-experts-fmt macaq is a tp2 form");
+        assert!(
+            self.xtp2 || self.tp == 1 || self.h == 2560,
+            "--fn-experts-fmt macaq is a tp2 form"
+        );
         Dims { xmq: true, ..self }
     }
     /// MACFN5: [`Self::experts_macaq`] with the shared expert on its MACaQ int4 record.
@@ -443,10 +457,13 @@ impl Dims {
 /// One HC mix's weights.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HcW {
+    /// Per-rank compute-stream workspace for native FITQ pairs, zero otherwise.
+    pub workspace: u64,
     /// FN108: `wdown` / `wup` are the e4m3 records (codes + f32 row-group scales) and the mix
     /// launches the `_h8` twins (`flashnext_hc8`).
     pub w8: bool,
     pub w: u64,
+    pub tiled: Option<(u64, u64)>,
     pub wdown: u64,
     pub wup: u64,
     /// 0 for the final mixer (no injection rows).
@@ -1360,10 +1377,10 @@ pub struct Tqd4Region {
 }
 
 impl Tqd4Region {
-    /// The signs side record's bytes (layers x 2,048 bits).
+    /// The signs side record's bytes (layers x hidden / 8).
     #[must_use]
     pub fn tqs_bytes() -> u64 {
-        u64::from(super::plan::geo_layers()) * 256
+        u64::from(super::plan::geo_layers()) * (u64::from(super::boot_geom().hidden) / 8)
     }
     fn a(b: u64) -> u64 {
         b.div_ceil(256) * 256
@@ -1380,9 +1397,10 @@ impl Tqd4Region {
     /// The region's bytes for `rows` tokens (the signs first).
     #[must_use]
     pub fn bytes(rows: u64) -> u64 {
+        let h = u64::from(super::boot_geom().hidden);
         let (tc, pc) = Self::caps(rows);
         Self::a(Self::tqs_bytes())
-            + Self::a(rows * 2048)
+            + Self::a(rows * h)
             + 2 * Self::a(rows * 4)
             + Self::a(tc * 12)
             + 2 * Self::a(pc * 4)
@@ -1390,10 +1408,11 @@ impl Tqd4Region {
     /// The region laid out at `base` (the signs at `base`).
     #[must_use]
     pub fn at(base: u64, rows: u64) -> Tqd4Region {
+        let h = u64::from(super::boot_geom().hidden);
         let (tc_cap, pcap_cap) = Self::caps(rows);
         let tqs = base;
         let xq = tqs + Self::a(Self::tqs_bytes());
-        let xs = xq + Self::a(rows * 2048);
+        let xs = xq + Self::a(rows * h);
         let xa = xs + Self::a(rows * 4);
         let tab = xa + Self::a(rows * 4);
         let dnrows = tab + Self::a(tc_cap * 12);
@@ -1505,10 +1524,51 @@ impl MtpX {
     }
 }
 
+/// Qwen4 2048-wide rows. The existing compressed path is an explicit opt-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireFormat {
+    Bf16,
+    Wht6,
+}
+
+impl WireFormat {
+    pub fn for_reduce(lossy: bool) -> Self {
+        if lossy { Self::Wht6 } else { Self::Bf16 }
+    }
+
+    pub fn enabled(self) -> bool {
+        self == Self::Wht6
+            || (super::dev::sdma_pull_enabled()
+                && matches!(crate::p2p_mode(), Ok("sdma")))
+    }
+
+    pub fn row_bytes(self) -> u64 {
+        match self {
+            Self::Bf16 => 4096,
+            Self::Wht6 => 1600,
+        }
+    }
+
+    pub fn pack(self) -> &'static str {
+        match self {
+            Self::Bf16 => "qw4_ar_sdma_bf16_pack",
+            Self::Wht6 => "qw4_ar_sdma_wht6_pack",
+        }
+    }
+
+    pub fn fold(self) -> &'static str {
+        match self {
+            Self::Bf16 => "qw4_ar_sdma_bf16_unpack_add",
+            Self::Wht6 => "qw4_ar_sdma_wht6_unpack_add",
+        }
+    }
+}
+
 /// QW4-W10c: in-flight zero-CU hardware SDMA WHT6 prefill AllReduce (or Track 1B SP Reduce-Scatter
 /// + AllGather) state handed from `Reduce::sdma_wht6_pack_push` to `Emitter::mix_sdma`.
 #[derive(Debug, Clone, Copy)]
 pub struct SdmaPend {
+    pub format: WireFormat,
     pub seq: u32,
     pub slices: u32,
     pub sm: u64,
@@ -1675,6 +1735,28 @@ pub struct H512Chan {
     pub stride16: u64,
     pub drain: i32,
     pub acq: i32,
+}
+
+impl H512Chan {
+    /// Pack into `H512Args` (56 bytes, 8-byte aligned) for `tqd4_back_h2_{far_,}tk_r512`.
+    #[must_use]
+    pub fn blob(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(56);
+        for x in [
+            self.peer_scr,
+            self.my_scr,
+            self.peer_flags,
+            self.my_flags,
+            self.seq,
+        ] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b.extend_from_slice(&(self.stride16 as i32).to_le_bytes());
+        b.extend_from_slice(&self.drain.to_le_bytes());
+        b.extend_from_slice(&self.acq.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b
+    }
 }
 
 /// FN37 (the producer-rr law): what the block output's producer wrote for the NEXT mix -- the
@@ -1860,6 +1942,12 @@ pub trait Reduce {
         None
     }
 
+    /// Single-word P2P channel (`H512_FUSED_FLAG0`) for the fused TP=2 `rot_in = 512` decode back half.
+    fn h512_fused_channel(&mut self, ems: &[Emitter<'_>]) -> Option<Vec<H512Chan>> {
+        let _ = ems;
+        None
+    }
+
     /// QW4-W10c / Track 1B: pack `ins[r]` into local WHT6 slices and launch zero-CU hardware SDMA
     /// P2P pushes on `RankDev::ar_stream`, returning per-rank `SdmaPend` handles for `Emitter::mix_sdma`.
     /// When `sp` is true, performs WHT6 Reduce-Scatter (each rank pushes only peer's `m/2` rows).
@@ -1979,6 +2067,7 @@ pub struct Emitter<'d> {
     /// rows = `df2_tap_rows`); one `fn119b_copy` a tap layer, counted in `df2_added`.
     pub df2_tap: Option<u64>,
     pub df2_tap_rows: u64,
+    pub df2_tap_layers: Vec<u32>,
     pub df2_added: u32,
     /// FN150: also tap the seven-launch train's expert-half buffers (`moe.gu` / `moe.q` /
     /// `moe.sc` / `moe.y`) at `tap_layer` (the engine-path byte test `saber fn150-moe-check`).
@@ -2062,6 +2151,8 @@ pub struct Emitter<'d> {
     pub moe_blocks: [u64; 2],
     /// FN31 which-path counter: fused blocks whose router GEMM + route ran as the front half.
     pub moe_front_blocks: u64,
+    /// Extra router GEMMs folded at width ten, beyond the normal eight-row band.
+    pub front10_saved: u32,
     /// FN47b (`--fn-pregate-capture`, a DIAGNOSTIC; every forward byte unchanged): while set,
     /// `(log, next_router)` -- a target decode layer `l` also runs (a) its own router on its
     /// attention-side mix output (the stream the previous layer handed it) into slot (0, l) and
@@ -2098,7 +2189,10 @@ pub struct Emitter<'d> {
     /// Multi-rot_in (`tqd_rot`): routed expert `down` input rotation block size (`256` default,
     /// `128` local wave-H128, `512` TP=2 cross-rank H512 butterfly).
     pub tqd_down_rot_in: u32,
-    /// Multi-rot_in (`tqd_rot`): P2P channel for the NEXT `moe_experts_tqd4` with `rot_in == 512`.
+    /// Whether the loaded `tqd4_back` plugin exports the fused TP=2 `rot_in = 512` back-half
+    /// (`tqdmix_back::tqd4_back_h2_{far_,}tk_r512`).
+    pub tqd_has_r512_back: bool,
+    /// Multi-rot_in (`tqd_rot`): P2P channel for the NEXT `moe_experts_tqd4` or `moe_back_tqd4` with `rot_in == 512`.
     pub h512_next: Option<H512Chan>,
     /// FN137 which-path counter (`fnar137`): back halves that carried the MoE-out reduce.
     pub ar_far: u64,
@@ -2136,6 +2230,8 @@ pub struct Emitter<'d> {
     pub fuse86_saved: u32,
     /// QW4-W9b: launches saved by single-launch 64-WG fused decode HC Down+Up (`qw4_hc_du_*_h8`).
     pub hc_du_saved: u32,
+    /// Cumulative resident BF16 launches for captured-graph trace accounting.
+    pub hc_bf16_emitted: u64,
     /// QW4-W10b: static zeroed-once 8-byte barrier region (bytes 128..136 of `rk.bar`, self-resetting
     /// to 0 after each launch) for `qw4_hc_du_*_h8`. Avoids allocating 81 `self.z(8)` seeds and
     /// prevents FN120b `glue` spills.
@@ -2713,6 +2809,7 @@ impl<'d> Emitter<'d> {
             tap_layer: -1,
             df2_tap: None,
             df2_tap_rows: 0,
+            df2_tap_layers: Vec::new(),
             df2_added: 0,
             tap_moe: false,
             kv_table: 0,
@@ -2743,6 +2840,7 @@ impl<'d> Emitter<'d> {
             df_saved: 0,
             moe_blocks: [0; 2],
             moe_front_blocks: 0,
+            front10_saved: 0,
             pregate: None,
             pregate_launches: 0,
             route_form: moe::RouteForm::default(),
@@ -2753,6 +2851,7 @@ impl<'d> Emitter<'d> {
             rp_next: None,
             far_next: None,
             tqd_down_rot_in: 256,
+            tqd_has_r512_back: false,
             h512_next: None,
             ar_far: 0,
             ar_far_saved: 0,
@@ -2768,6 +2867,7 @@ impl<'d> Emitter<'d> {
             fuse86_n: [[0; 2]; 10],
             fuse86_saved: 0,
             hc_du_saved: 0,
+            hc_bf16_emitted: 0,
             hc_bar: 0,
             pf_ar_pipe: false,
             sdma_added: 0,
@@ -2826,6 +2926,28 @@ impl<'d> Emitter<'d> {
             cc.m / cc.w
         } else {
             cc.m
+        }
+    }
+
+    /// Max decode/verify rows served by the single-window fused TP=2 `rot_in = 512` back-half
+    /// (`16 * 8 = 128` routes <= `2,048` padded rows = `1 MiB` `H512_CHUNK_BYTES`).
+    pub const R512_FUSED_MAX_ROWS: u32 = 16;
+
+    /// Effective MoE train for a target step of `m` rows -- the single predicate shared by
+    /// `emit_layer` and `declared_form_qsa` so launch accounting always matches emitted ops.
+    #[must_use]
+    pub fn effective_moe_train(&self, m: u32) -> MoeTrain {
+        if self.dims.xtq
+            && self.tqd_down_rot_in != 256
+            && self.dims.x_inter() != 512
+            && !(self.dims.h == 2560 && self.dims.x_inter() == 640)
+            && !(self.tqd_down_rot_in == 512
+                && self.tqd_has_r512_back
+                && m <= Self::R512_FUSED_MAX_ROWS)
+        {
+            MoeTrain::Legacy
+        } else {
+            self.moe_train
         }
     }
 
@@ -2980,6 +3102,15 @@ impl<'d> Emitter<'d> {
         args: Vec<Arg>,
         group: Group,
     ) -> anyhow::Result<()> {
+        // Resolve state width before geometry and ABI lookup. This also covers the
+        // worker's multi-layer tree commit, which bypasses gdn_decode.
+        let state_sym;
+        let sym = if self.state_f32 && sym.contains("_gdn_") && sym.contains("_f16s_") {
+            state_sym = gdn_f32_symbol(sym);
+            state_sym.as_str()
+        } else {
+            sym
+        };
         // QW4-WP1c: a shape-specialised symbol at the boot geometry (`QwGeom::resolve_symbol`):
         // the parent itself on Flash-Next; elsewhere its twin, refused BY NAME when the prebuilt
         // set lacks it -- never the parent's body
@@ -3423,11 +3554,11 @@ impl<'d> Emitter<'d> {
                     Group::Proj,
                 )?;
                 let sym_bytes_k = sm_k * 1536;
-                let byte_off_k = row0 * 1600;
+                let byte_off_k = row0 * plan.pend.format.row_bytes();
                 let send_k = plan.s_scr_slot + byte_off_k;
                 let nb = sm_k.min(64);
                 self.run_pub(
-                    "qw4_ar_sdma_wht6_pack",
+                    plan.pend.format.pack(),
                     [nb, 1, 1],
                     256,
                     vec![
@@ -3451,7 +3582,7 @@ impl<'d> Emitter<'d> {
                 } else {
                     plan.sm_my
                 };
-                let my_off_k = my_row0_k * 1600;
+                let my_off_k = my_row0_k * plan.pend.format.row_bytes();
                 self.push_aux(RecAux::WaitValGte {
                     on_ar: true,
                     word: plan.s_flags + (super::dev::SDMA_FLAG0 + slice_k) * 4,
@@ -3460,7 +3591,7 @@ impl<'d> Emitter<'d> {
                 self.push_aux(RecAux::SdmaCopy {
                     dst: plan.s_loc + my_off_k,
                     src: plan.p_scr_slot + my_off_k,
-                    bytes: my_sm_k * 1600,
+                    bytes: my_sm_k * plan.pend.format.row_bytes(),
                 });
                 self.push_aux(RecAux::WriteVal32 {
                     on_ar: true,
@@ -3512,13 +3643,13 @@ impl<'d> Emitter<'d> {
                     Group::Proj,
                 )?;
                 let sym_bytes_k = sm_k * 1536;
-                let slice_bytes_k = sm_k * 1600;
-                let byte_off_k = row0 * 1600;
+                let slice_bytes_k = sm_k * plan.pend.format.row_bytes();
+                let byte_off_k = row0 * plan.pend.format.row_bytes();
                 let loc_k = plan.s_loc + byte_off_k;
                 let dst_k = plan.p_scr_slot + byte_off_k;
                 let nb = sm_k.min(64);
                 self.run_pub(
-                    "qw4_ar_sdma_wht6_pack",
+                    plan.pend.format.pack(),
                     [nb, 1, 1],
                     256,
                     vec![
@@ -3602,11 +3733,11 @@ impl<'d> Emitter<'d> {
                 plan.sm_my
             };
             let sym_bytes_k = sm_k * 1536;
-            let byte_off_k = row0 * 1600;
+            let byte_off_k = row0 * plan.pend.format.row_bytes();
             let in_k = out + (plan.my_row0 + row0) * geo_h * 2;
             let nb = sm_k.min(64);
             self.run_pub(
-                "qw4_ar_sdma_wht6_pack",
+                plan.pend.format.pack(),
                 [nb, 1, 1],
                 256,
                 vec![
@@ -4333,6 +4464,22 @@ impl<'d> Emitter<'d> {
         Ok(out)
     }
 
+    /// Decode both matrices before their consumer. The workspace belongs to
+    /// this rank and is reused in compute-stream order, including graph replay.
+    fn hc_weights(&mut self, hc: &HcW) -> anyhow::Result<(u64, u64)> {
+        use saber_mem::fitq::HC_ELEMENTS;
+        if hc.workspace == 0 {
+            return Ok((hc.wdown, hc.wup));
+        }
+        let out = hc.workspace + HC_ELEMENTS * 8;
+        let mut args = vec![Arg::P(hc.wdown), Arg::P(hc.wup), Arg::P(hc.workspace)];
+        self.run("qw4_hc_fitq_cols", [512, 2, 1], 256, args.clone(), Group::Hc)?;
+        args.push(Arg::P(out));
+        self.run("qw4_hc_fitq_rows", [8192 + 256, 1, 1], 256, args, Group::Hc)?;
+        self.pf122_added += 2;
+        Ok((out, out + HC_ELEMENTS * 2))
+    }
+
     // ------------------------------------------------------------------------ HC mix (v2 routes)
     /// One mix of `m` rows. `hid_out` / `injo_out`: where the down writes the stream and the next
     /// injection logits (the carry region for the MoE side, scratch otherwise).
@@ -4414,13 +4561,20 @@ impl<'d> Emitter<'d> {
             }
             (None, false) => (self.s(m * geo_w * 2)?, self.s(m * 4 * 2)?),
         };
-        // QW4-W9b + W10b: Single-launch 64-WG fused decode HC Down+Up (`qw4_hc_du_*_h8` for
-        // m in 1..=16 and `qw4_hc_du_m32_*_h8` MF=2 for m in 17..=32) for Qwen4 FP8 HC weights,
-        // `MixOut::Bf16`, no RP/RR prologue. Eliminates 81 launches/step at b=1, b=2, b=4, b=8!
+        // Both fused paths share a 64-workgroup launch and grid barriers.
+        // Resident BF16 must match the reference K partition exactly. Native
+        // weights require reconstruction and must never enter this path.
+        // Single-request speculative verification can have many physical
+        // rows but must retain the one-row reference's 16 K slices.
+        let width1_du = !hc.w8 && p.sps == 4 && (2..=16).contains(&m);
         let use_hc_du = geo_h == 2048
             && geo_w == 8192
             && self.dims.hc_r == 256
-            && hc.w8
+            && (hc.w8
+                || (hc.workspace == 0
+                    && self.rules.hc.i8r
+                    && (width1_du || p.sps == if m == 1 { 4 } else { 2 })
+                    && std::env::var("SABER_QW4_BF16_DU").as_deref() != Ok("0")))
             && !dq_down
             && !dq_up
             && out == MixOut::Bf16
@@ -4432,29 +4586,34 @@ impl<'d> Emitter<'d> {
             && (self.rules.hc.k141 & saber_kernels::flashnext::k141::UP != 0)
             && std::env::var("SABER_QW4_HC_DU").as_deref() != Ok("0");
         if use_hc_du {
-            let fus_sym = if m <= 16 {
-                match mode {
-                    MixMode::Mix => "qw4_hc_du_mix_h8",
-                    MixMode::Expand => "qw4_hc_du_expand_h8",
-                    MixMode::Combine => "qw4_hc_du_combine_h8",
-                    MixMode::Final => "qw4_hc_du_final_h8",
-                }
-            } else if m <= 32 {
-                match mode {
-                    MixMode::Mix => "qw4_hc_du_m32_mix_h8",
-                    MixMode::Expand => "qw4_hc_du_m32_expand_h8",
-                    MixMode::Combine => "qw4_hc_du_m32_combine_h8",
-                    MixMode::Final => "qw4_hc_du_m32_final_h8",
-                }
-            } else {
-                match mode {
-                    MixMode::Mix => "qw4_hc_du_m64_mix_h8",
-                    MixMode::Expand => "qw4_hc_du_m64_expand_h8",
-                    MixMode::Combine => "qw4_hc_du_m64_combine_h8",
-                    MixMode::Final => "qw4_hc_du_m64_final_h8",
-                }
+            let band = match m {
+                _ if width1_du => "k16_",
+                1..=16 => "",
+                17..=32 => "m32_",
+                _ => "m64_",
             };
-            if self.d.get(fus_sym).is_ok() {
+            let op = match mode {
+                MixMode::Mix => "mix",
+                MixMode::Expand => "expand",
+                MixMode::Combine => "combine",
+                MixMode::Final => "final",
+            };
+            let dtype = if hc.w8 { "h8" } else { "bf16" };
+            let mut symbol = format!("qw4_hc_du_{band}{op}_{dtype}");
+            let mut weights = (hc.wdown, hc.wup);
+            if let Some(pair) = hc.tiled.filter(|_| m <= 16) {
+                let tile = format!("qw4_hc_du_tile_{band}{op}_bf16");
+                if self.d.get(&tile).is_ok() {
+                    weights = pair;
+                    symbol = tile;
+                }
+            }
+            let fus_sym = symbol.as_str();
+            // Older BF16 objects publish FP32 K slices through argument 8.
+            // Only the compact variant can safely use the smaller allocation.
+            if self.d.get(fus_sym).is_ok_and(|(_, decl)| {
+                hc.w8 || decl.arg_offset("activated") == Some(64)
+            }) {
                 let xnorm_rows = if m <= 16 {
                     16u64
                 } else if m <= 32 {
@@ -4462,7 +4621,24 @@ impl<'d> Emitter<'d> {
                 } else {
                     64u64
                 };
-                let part_f = self.s(4 * m * 272 * 4)?;
+                let part_f = if hc.w8 {
+                    self.s(4 * m * 272 * 4)?
+                } else {
+                    self.s(m * self.dims.hc_r * 2)?
+                };
+                if !hc.w8 && self.hc_du_saved == 0 {
+                    static SEEN: [std::sync::atomic::AtomicU64; 2] = [
+                        std::sync::atomic::AtomicU64::new(0),
+                        std::sync::atomic::AtomicU64::new(0),
+                    ];
+                    // Dry planning uses row-major fake weights. Log the real tiled
+                    // dispatch separately even when planning already saw this width.
+                    let slot = usize::from(weights.0 != hc.wdown);
+                    let bit = 1u64 << (m - 1);
+                    if SEEN[slot].fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+                        eprintln!("fnmix fused BF16 rows={m} symbol={fus_sym}");
+                    }
+                }
                 let bar_f = if self.hc_bar != 0 {
                     self.hc_bar
                 } else {
@@ -4473,6 +4649,7 @@ impl<'d> Emitter<'d> {
                 self.down131_n[0] += 1;
                 let _ = self.k141_site(saber_kernels::flashnext::k141::UP);
                 self.hc_du_saved += 1;
+                self.hc_bf16_emitted += u64::from(!hc.w8);
                 let fin = mode == MixMode::Final;
                 self.run(
                     fus_sym,
@@ -4484,9 +4661,9 @@ impl<'d> Emitter<'d> {
                         Arg::P(inj.unwrap_or(injo)),
                         Arg::P(hid),
                         Arg::P(hc.w),
-                        Arg::P(hc.wdown),
+                        Arg::P(weights.0),
                         Arg::P(if fin { 0 } else { hc.winj }),
-                        Arg::P(hc.wup),
+                        Arg::P(weights.1),
                         Arg::P(part_f),
                         Arg::P(bar_f),
                         Arg::P(xnorm_f),
@@ -4531,22 +4708,23 @@ impl<'d> Emitter<'d> {
         };
         let fin = mode == MixMode::Final;
         // FN122c: the mix's fp8 matrices as bf16, once (each launch = bf16(code x scale))
+        let (wdown, wup) = self.hc_weights(hc)?;
         let wdown = if dq_down {
             let r = self.dims.hc_r as usize;
             self.hc8_dequant(
-                hc.wdown,
+                wdown,
                 r as u32,
                 geo_w as u32,
                 super::hc8::group(geo_w as usize) as u32,
             )?
         } else {
-            hc.wdown
+            wdown
         };
         let wup = if dq_up {
             let r = self.dims.hc_r as usize;
-            self.hc8_dequant(hc.wup, geo_w as u32, r as u32, super::hc8::group(r) as u32)?
+            self.hc8_dequant(wup, geo_w as u32, r as u32, super::hc8::group(r) as u32)?
         } else {
-            hc.wup
+            wup
         };
         let d = &p.down;
         let mut dargs = vec![
@@ -4660,7 +4838,7 @@ impl<'d> Emitter<'d> {
     #[must_use]
     pub fn can_sp_mix(&self, hc: &HcW, out: MixOut, m: u64, k_slices: u64) -> bool {
         use saber_kernels::flashnext::prefill122 as p122;
-        if !hc.w8
+        if !(hc.w8 || (self.rules.hc.i8r && self.dims.h == 2048))
             || out != MixOut::Bf16
             || m < 512
             || self.rules.hc.prefill122 & p122::DQ == 0
@@ -4734,7 +4912,6 @@ impl<'d> Emitter<'d> {
             ensure!(
                 mode == MixMode::Combine
                     && out == MixOut::Bf16
-                    && hc.w8
                     && dq_down
                     && dq_up
                     && sm % 64 == 0
@@ -4778,25 +4955,30 @@ impl<'d> Emitter<'d> {
             let rr = self.s(sm_max * 4 * 4)?;
             let cnta = self.z(u64::from(p.down_counters) * 4)?;
             let lora = self.s(sm_max * self.dims.hc_r * 2)?;
-            let r_dim = self.dims.hc_r as usize;
-            let wdown = self.hc8_dequant(
-                hc.wdown,
-                r_dim as u32,
-                geo_w as u32,
-                super::hc8::group(geo_w as usize) as u32,
-            )?;
-            let wup = self.hc8_dequant(
-                hc.wup,
-                geo_w as u32,
-                r_dim as u32,
-                super::hc8::group(r_dim) as u32,
-            )?;
+            let (wdown, wup) = if hc.w8 {
+                let r_dim = self.dims.hc_r as usize;
+                let wdown = self.hc8_dequant(
+                    hc.wdown,
+                    r_dim as u32,
+                    geo_w as u32,
+                    super::hc8::group(geo_w as usize) as u32,
+                )?;
+                let wup = self.hc8_dequant(
+                    hc.wup,
+                    geo_w as u32,
+                    r_dim as u32,
+                    super::hc8::group(r_dim) as u32,
+                )?;
+                (wdown, wup)
+            } else {
+                self.hc_weights(hc)?
+            };
             let dsym = p.down.symbol.clone();
             let usym = p.up.symbol.clone();
             for k in 0..k_slices {
                 let row0 = k * sm;
                 let sm_k = if k + 1 == k_slices { mh - row0 } else { sm };
-                let byte_off_k = row0 * 1600;
+                let byte_off_k = row0 * sdma.format.row_bytes();
                 let blk_k = sdma.out_base + row0 * geo_h * 2;
                 // CP-wait for peer's SDMA slice before launching unpack_add (zero CU spin power).
                 self.push_aux(RecAux::WaitValGte {
@@ -4805,7 +4987,7 @@ impl<'d> Emitter<'d> {
                     value: sdma.seq,
                 });
                 self.run(
-                    "qw4_ar_sdma_wht6_unpack_add",
+                    sdma.format.fold(),
                     [sm_k.min(64), 1, 1],
                     256,
                     vec![
@@ -4997,9 +5179,9 @@ impl<'d> Emitter<'d> {
             for k in 0..k_slices {
                 let row0 = k * sm;
                 let sm_k = if k + 1 == k_slices { m - row0 } else { sm };
-                let byte_off_k = row0 * 1600;
+                let byte_off_k = row0 * sdma.format.row_bytes();
                 self.run(
-                    "qw4_ar_sdma_wht6_unpack_add",
+                    sdma.format.fold(),
                     [sm_k.min(64), 1, 1],
                     256,
                     vec![
@@ -5081,7 +5263,7 @@ impl<'d> Emitter<'d> {
         for k in 0..k_slices {
             let row0 = k * sm;
             let sm_k = if k + 1 == k_slices { m - row0 } else { sm };
-            let byte_off_k = row0 * 1600;
+            let byte_off_k = row0 * sdma.format.row_bytes();
             let blk_k = sdma.out_base + row0 * geo_h * 2;
             // CP-wait for peer's SDMA slice before launching unpack_add (zero CU spin power).
             self.push_aux(RecAux::WaitValGte {
@@ -5090,7 +5272,7 @@ impl<'d> Emitter<'d> {
                 value: sdma.seq,
             });
             self.run(
-                "qw4_ar_sdma_wht6_unpack_add",
+                sdma.format.fold(),
                 [sm_k.min(64), 1, 1],
                 256,
                 vec![
@@ -5933,10 +6115,6 @@ impl<'d> Emitter<'d> {
         else {
             unreachable!()
         };
-        ensure!(
-            !self.state_f32,
-            "the decode form runs the f16 stored state (the default)"
-        );
         let dm = self.dims;
         let (gn, hv, hk) = (dm.gn, dm.hv, dm.hk);
         let (b_off, a_off) = (dm.conv + dm.zn, dm.conv + dm.zn + hv);
@@ -6335,19 +6513,43 @@ impl<'d> Emitter<'d> {
         let ko = self.s(m * nkv * HD * 2)?;
         let i = |x: u64| Arg::I(x as i32);
         let l = |x: u64| Arg::L(x as i64);
+        let (ring_dst, ringp_dst, rslot_dst) = if let Some(tr) = cc.tree {
+            let qsa_l = (0..self.layer as u32)
+                .filter(|&x| super::plan::kind(x) == saber_model::qwen4_exp::LayerKind::Qsa)
+                .count() as u64;
+            (
+                tr.qsa_ikey_base + qsa_l * tr.qsa_ikey_stride,
+                tr.qsa_ikey_pos_base + qsa_l * tr.qsa_ikey_pos_stride,
+                tr.rslot_seq,
+            )
+        } else {
+            (st.ring, st.ringp, cc.rslot)
+        };
         // ATTN-OPT-3 family 6: at a TARGET decode / verify step the norm + rope, the indexer and the
         // KV / ring append as ONE launch (byte-equal to the three below); prefill chunks, the drafter
         // and verify widths past `f6_max_w()` (`ring() - 3`: Flash-Next 5, Qwen4 9) keep the chain
         {
             use saber_kernels::flashnext::fuse86 as f86;
+            // Dense tree verification has no indexer jobs. Issue only the
+            // norm/RoPE/append grid prefix, targeting sequential tree scratch.
+            // No live ring reads occur, so the chain's wrap bound is irrelevant.
+            let tree_front = cc.tree.is_some()
+                && m == 10
+                && self.kv_i8_here()
+                && !self.qsa_sparse(cc)
+                && std::env::var("SABER_QW4_TREE_FRONT").as_deref() != Ok("0");
             if cc.decode
-                && cc.tree.is_none()
+                && (tree_front || (cc.tree.is_none() && cc.w.max(1) <= f6_max_w()))
                 && self.t8_cur.is_some()
                 && !self.glue_v1
-                && cc.w.max(1) <= f6_max_w()
-                && self.fuse86_site_n(f86::F6, f86::F6_SAVED)
+                && self.fuse86_site_n(f86::F6, if tree_front { 1 } else { f86::F6_SAVED })
             {
-                let q_out = self.s(m * 4 * 128 * 2)?;
+                let q_out = if tree_front { 0 } else { self.s(m * 4 * 128 * 2)? };
+                let idx_groups = if tree_front {
+                    0
+                } else {
+                    cdiv(m, u64::from(saber_kernels::fn6::IDX_Q_COMPRESS_V2_ROWS))
+                };
                 let (kv_bt, kv_slot, _, _) = self.kv_binds(cc, m)?;
                 let (sym, ks, vs) = if self.kv_i8_here() {
                     (f86::F6_FRONT_I8, 1.0, 1.0)
@@ -6361,8 +6563,7 @@ impl<'d> Emitter<'d> {
                 self.run(
                     sym,
                     [
-                        cdiv(m * (nq + nkv), 8)
-                            + cdiv(m, u64::from(saber_kernels::fn6::IDX_Q_COMPRESS_V2_ROWS)),
+                        cdiv(m * (nq + nkv), 8) + idx_groups,
                         1,
                         1,
                     ],
@@ -6391,8 +6592,8 @@ impl<'d> Emitter<'d> {
                         Arg::P(cc.seq_row0),
                         Arg::P(cc.p0v),
                         Arg::P(cc.ring_row0),
-                        Arg::P(st.ring),
-                        Arg::P(st.ringp),
+                        Arg::P(ring_dst),
+                        Arg::P(ringp_dst),
                         i(ring()),
                         Arg::P(cc.bt),
                         i(u64::from(cc.bt_nb)),
@@ -6407,7 +6608,7 @@ impl<'d> Emitter<'d> {
                         l(kv_hs),
                         Arg::P(qk + 2 * (dm.idx_off + 512)),
                         l(qn),
-                        Arg::P(cc.rslot),
+                        Arg::P(rslot_dst),
                         Arg::F(ks),
                         Arg::F(vs),
                     ],
@@ -6519,18 +6720,6 @@ impl<'d> Emitter<'d> {
         };
         let (kv_bt, kv_slot, _, _) = self.kv_binds(cc, m)?;
         let kv_hs = self.kv_head_stride_elems();
-        let (ring_dst, ringp_dst, rslot_dst) = if let Some(tr) = cc.tree {
-            let qsa_l = (0..self.layer as u32)
-                .filter(|&x| super::plan::kind(x) == saber_model::qwen4_exp::LayerKind::Qsa)
-                .count() as u64;
-            (
-                tr.qsa_ikey_base + qsa_l * tr.qsa_ikey_stride,
-                tr.qsa_ikey_pos_base + qsa_l * tr.qsa_ikey_pos_stride,
-                tr.rslot_seq,
-            )
-        } else {
-            (st.ring, st.ringp, cc.rslot)
-        };
         let mut app = vec![
             Arg::P(ko),
             l(nkv * HD),
@@ -7445,9 +7634,21 @@ impl<'d> Emitter<'d> {
         let logits = self.s(m * ex * 2)?;
         // the one predicate the declared counts share (`fused` already means a decode step)
         let router_lora = self.lora.and_then(|l| l.router);
-        let front = fused
+        // Only the single-sequence Qwen4 tree uses this experimental front.
+        // Keep the width-one router split and DPP tie ordering.
+        let wide_front = fused
             && router_lora.is_none()
-            && moe_block_front(self.moe_train, true, m as u32);
+            && m == 10
+            && self.rm(m) == 1
+            && ex == 256
+            && geo_h == 2048
+            && self.route_form == moe::RouteForm::Dpp
+            && std::env::var("SABER_QW4_FRONT10").as_deref() != Ok("0")
+            && self.d.get(saber_kernels::qw4::FRONT10).is_ok();
+        let front = wide_front
+            || (fused
+                && router_lora.is_none()
+                && moe_block_front(self.effective_moe_train(m as u32), true, m as u32));
         if !front {
             self.gemm(
                 "moe.router",
@@ -7557,9 +7758,10 @@ impl<'d> Emitter<'d> {
                 [1, 2, 4].contains(&sp),
                 "the rules' router split {sp} at {rm} rows has no fused front body (s1 / s2 / s4)"
             );
+            ensure!(!wide_front || sp == 4, "Qwen4 wide front requires four K slices");
             let ft = moe::FrontTrain {
                 split: sp,
-                waves: moe::FrontTrain::WAVES,
+                waves: if wide_front { 16 } else { moe::FrontTrain::WAVES },
                 unrolled: true,
                 route: self.route_form,
             };
@@ -7575,7 +7777,11 @@ impl<'d> Emitter<'d> {
                 ft.split,
             ];
             // FN163 (`--fn-route163 b1`): the split-4 front's register-rank twin (same args, grid)
-            let mut fsym = ft.symbol();
+            let mut fsym = if wide_front {
+                saber_kernels::qw4::FRONT10.to_owned()
+            } else {
+                ft.symbol()
+            };
             if let Some(t) = saber_kernels::flashnext::route163::front_route(&fsym) {
                 if self.route163_site(saber_kernels::flashnext::route163::B1) {
                     fsym = t.to_string();
@@ -7611,6 +7817,7 @@ impl<'d> Emitter<'d> {
                 Group::Moe,
             )?;
             self.moe_front_blocks += 1;
+            self.front10_saved += u32::from(wide_front);
             return Ok(MoeRoute {
                 logits,
                 sg,
@@ -7963,10 +8170,12 @@ impl<'d> Emitter<'d> {
         let mq = self
             .mq3
             .context("--fn-experts-fmt macaq: the MACaQ route's boot region is not set")?;
+        let fn_ep_tqd = self.dims.xtq && self.dims.h == 2560 && self.dims.x_inter() == 640;
         ensure!(
-            (self.dims.xtp2 || self.dims.tp == 1)
-                && self.dims.shared
-                && self.dims.eloc == self.dims.experts,
+            fn_ep_tqd
+                || ((self.dims.xtp2 || self.dims.tp == 1)
+                    && self.dims.shared
+                    && self.dims.eloc == self.dims.experts),
             "--fn-experts-fmt macaq: the tp2 form with the shared expert's half on both ranks"
         );
         ensure!(
@@ -8223,10 +8432,10 @@ impl<'d> Emitter<'d> {
             .tqd
             .context("--fn-experts-fmt tqd4: the tqd4 route's boot region is not set")?;
         let inter = self.dims.x_inter();
+        let fn_i640 = geo_h == 2560 && inter == 640;
         ensure!(
-            geo_h == 2048 && (inter == 256 || inter == 512),
-            "--fn-experts-fmt tqd4: the bodies serve Qwen4's tp2 half (H 2048, I 256) or tp1 whole (I 512), not H {geo_h} \
-             I {inter}"
+            (geo_h == 2048 && (inter == 256 || inter == 512)) || fn_i640,
+            "--fn-experts-fmt tqd4: the bodies serve Qwen4's tp2 half (H 2048, I 256/512) or Flash-Next EP (H 2560, I 640), not H {geo_h} I {inter}"
         );
         let i512 = inter == 512;
         ensure!(
@@ -8239,36 +8448,38 @@ impl<'d> Emitter<'d> {
         let shape = self.dims.xshape();
         let e_sh = u64::from(self.dims.eloc);
         let i = |x: u64| Arg::I(x as i32);
-        self.run(
-            moe::MACFN3_TOK_SH_SYMBOL,
-            [m, 1, 1],
-            256,
-            vec![
-                Arg::P(mx.bi),
-                Arg::P(mq.tsh + l * geo_h * 4),
-                Arg::P(tq),
-                Arg::P(tsc),
-                i(geo_h),
-                Arg::P(meta),
-                Arg::P(te),
-                Arg::P(t0),
-                Arg::P(tr),
-                Arg::P(msh),
-                Arg::P(te_sh),
-                Arg::P(t0_sh),
-                Arg::P(tr_sh),
-                i(sh_tiles),
-                i(e_sh),
-            ],
-            Group::Moe,
-        )?;
+        if self.dims.shared {
+            self.run(
+                moe::MACFN3_TOK_SH_SYMBOL,
+                [m, 1, 1],
+                256,
+                vec![
+                    Arg::P(mx.bi),
+                    Arg::P(mq.tsh + l * geo_h * 4),
+                    Arg::P(tq),
+                    Arg::P(tsc),
+                    i(geo_h),
+                    Arg::P(meta),
+                    Arg::P(te),
+                    Arg::P(t0),
+                    Arg::P(tr),
+                    Arg::P(msh),
+                    Arg::P(te_sh),
+                    Arg::P(t0_sh),
+                    Arg::P(tr_sh),
+                    i(sh_tiles),
+                    i(e_sh),
+                ],
+                Group::Moe,
+            )?;
+        }
         self.run(
             moe::TQD4_TOK_SYMBOL,
             [m, 1, 1],
             256,
             vec![
                 Arg::P(mx.bi),
-                Arg::P(tq4.tqs + l * 256),
+                Arg::P(tq4.tqs + l * (geo_h / 8)),
                 Arg::P(tq4.xq),
                 Arg::P(tq4.xs),
                 Arg::P(tq4.xa),
@@ -8285,9 +8496,13 @@ impl<'d> Emitter<'d> {
             Group::Moe,
         )?;
         // the shared expert: MACFN5's int4 cell over the shared-only tables (capped at tm=4 = 64 rows/tile).
-        // All macfn5 / mqflat / macfn9 cells take runtime (N, K) and serve both IH=256 and IH=512.
+        // All macfn5 / mqflat / macfn9 cells take runtime (N, K) and serve IH=256, IH=512, and I=640.
         let sh_tm = tm.min(4);
-        let sh_shape = if i512 { moe::ExpertShape::TpHalf } else { shape };
+        let sh_shape = if i512 || fn_i640 {
+            moe::ExpertShape::TpHalf
+        } else {
+            shape
+        };
         let shared = |em: &mut Self,
                       g: MoeGemm,
                       a: u64,
@@ -8344,8 +8559,16 @@ impl<'d> Emitter<'d> {
                 if g == MoeGemm::GateUp && em.tqd4_pf_i && tm >= 4 {
                     (
                         moe::TQD4I_GU_N4_I512_SYMBOL.to_string(),
-                        moe::TQD4H_THREADS,
-                        moe::TQD4I_GU_N4_COLS,
+                        if em.dims.xexl3 {
+                            512
+                        } else {
+                            moe::TQD4H_THREADS
+                        },
+                        if em.dims.xexl3 {
+                            256
+                        } else {
+                            moe::TQD4I_GU_N4_COLS
+                        },
                     )
                 } else {
                     (
@@ -8358,7 +8581,7 @@ impl<'d> Emitter<'d> {
                 match moe::tqd4h_pf_symbol(g) {
                     Some(_) if em.tqd4_pf_i && tm >= 4 => {
                         if em.dims.xexl3 {
-                            (moe::TQD4I_GU_SYMBOL.to_string(), moe::TQD4H_THREADS, 256)
+                            (moe::TQD4I_GU_SYMBOL.to_string(), 512, 256)
                         } else if em.d.get(moe::TQD4I_GU_N4_SYMBOL).is_ok() {
                             (
                                 moe::TQD4I_GU_N4_SYMBOL.to_string(),
@@ -8394,7 +8617,9 @@ impl<'d> Emitter<'d> {
             )
         };
         let gu = self.s(pcap * 2 * inter * 2)?;
-        shared(self, MoeGemm::GateUp, tq, tsc, xgu, gu, 2 * inter, geo_h)?;
+        if self.dims.shared {
+            shared(self, MoeGemm::GateUp, tq, tsc, xgu, gu, 2 * inter, geo_h)?;
+        }
         routed(
             self,
             MoeGemm::GateUp,
@@ -8409,25 +8634,56 @@ impl<'d> Emitter<'d> {
         let sc = self.s(pcap * 4)?;
         let fold = self.tqd4_pf_i && tm >= 4;
         let y = self.s(pcap * geo_h * 2)?;
-        self.run(
-            moe::MACFN3_SILU_SYMBOL,
-            [sh_tiles, 1, 1],
-            64,
-            vec![
-                Arg::P(gu),
-                Arg::P(xdn),
-                Arg::P(te_sh),
-                Arg::P(t0_sh),
-                Arg::P(tr_sh),
-                Arg::P(msh),
-                Arg::P(q),
-                Arg::P(sc),
-                Arg::P(0),
-                i(inter),
-            ],
-            Group::Moe,
-        )?;
-        if i512 {
+        if self.dims.shared {
+            let (sh_silu_sym, sh_silu_thr) = if fn_i640 {
+                (moe::FN_SH_SILU_SYMBOL, 256)
+            } else {
+                (moe::MACFN3_SILU_SYMBOL, 64)
+            };
+            self.run(
+                sh_silu_sym,
+                [sh_tiles, 1, 1],
+                sh_silu_thr,
+                vec![
+                    Arg::P(gu),
+                    Arg::P(xdn),
+                    Arg::P(te_sh),
+                    Arg::P(t0_sh),
+                    Arg::P(tr_sh),
+                    Arg::P(msh),
+                    Arg::P(q),
+                    Arg::P(sc),
+                    Arg::P(0),
+                    i(inter),
+                ],
+                Group::Moe,
+            )?;
+        }
+        if fn_i640 {
+            self.run(
+                if self.tqd4_pf_w8 {
+                    moe::TQD4_SILU_W8_SYMBOL
+                } else {
+                    moe::TQD4_SILU_SYMBOL
+                },
+                [tc, 1, 1],
+                256,
+                vec![
+                    Arg::P(gu),
+                    Arg::P(xdn),
+                    Arg::P(te),
+                    Arg::P(t0),
+                    Arg::P(tr),
+                    Arg::P(meta),
+                    Arg::P(q),
+                    Arg::P(sc),
+                    Arg::P(tq4.sad),
+                    i(u64::from(self.dims.rank)),
+                    i(e_sh),
+                ],
+                Group::Moe,
+            )?;
+        } else if i512 {
             let rot_code: u64 = match self.tqd_down_rot_in {
                 256 => 0,
                 128 => 1,
@@ -8561,14 +8817,20 @@ impl<'d> Emitter<'d> {
                 }
             }
         }
-        shared(self, MoeGemm::Down, q, sc, xdn, y, geo_h, inter)?;
+        if self.dims.shared {
+            shared(self, MoeGemm::Down, q, sc, xdn, y, geo_h, inter)?;
+        }
         // TQD-I / QW4-W2: the tm >= 4 prefill band's down with the epi pass folded (byte-equal)
         if fold {
             let (dn_sym, dn_thr) = if i512 {
-                (
-                    moe::TQD4I_DN_EPI_W4N2_I512_SYMBOL,
-                    u64::from(moe::TQD4I_DN_EPI_W4N2_THREADS),
-                )
+                if self.d.get(moe::TQD4I_DN_EPI_W4N2_I512_SYMBOL).is_ok() {
+                    (
+                        moe::TQD4I_DN_EPI_W4N2_I512_SYMBOL,
+                        u64::from(moe::TQD4I_DN_EPI_W4N2_THREADS),
+                    )
+                } else {
+                    (moe::TQD4I_DN_EPI_I512_SYMBOL, u64::from(moe::TQD4H_THREADS))
+                }
             } else if self.d.get(moe::TQD4I_DN_EPI_W4N2_SYMBOL).is_ok() {
                 (
                     moe::TQD4I_DN_EPI_W4N2_SYMBOL,
@@ -8646,7 +8908,9 @@ impl<'d> Emitter<'d> {
             ],
             Group::Moe,
         )?;
-        self.mq3_added += (if fold { 5 } else { 6 }) + u32::from(!i512 && self.tqd_down_rot_in == 512);
+        let base_add = if fold { 5 } else { 6 };
+        let sh_sub = if self.dims.shared { 0 } else { 4 };
+        self.mq3_added += (base_add - sh_sub) + u32::from(!i512 && self.tqd_down_rot_in == 512);
         Ok(out)
     }
 
@@ -9270,9 +9534,9 @@ impl<'d> Emitter<'d> {
         );
         let inter = self.dims.x_inter();
         ensure!(
-            geo_h == 2048 && (inter == 256 || inter == 512),
-            "--fn-experts-fmt tqd4: the fused back half serves Qwen4 (H 2048, I in {{256, 512}}), not \
-             H {geo_h} I {inter}"
+            (geo_h == 2048 && (inter == 256 || inter == 512)) || (geo_h == 2560 && inter == 640),
+            "--fn-experts-fmt tqd4: the fused back half serves Qwen4 (H 2048, I in {{256, 512}}) \
+             or Flash-Next EP (H 2560, I 640), not H {geo_h} I {inter}"
         );
         let i512 = inter == 512;
         ensure!(
@@ -9371,7 +9635,7 @@ impl<'d> Emitter<'d> {
             i(pcap),
             i(tc),
             Arg::P(tsh),
-            Arg::P(tq4.tqs + l * 256),
+            Arg::P(tq4.tqs + l * (geo_h / 8)),
             Arg::P(tq4.xq),
             Arg::P(tq4.xs),
             Arg::P(tq4.xa),
@@ -9381,6 +9645,14 @@ impl<'d> Emitter<'d> {
         ];
         if let Some(ch) = &far {
             args.push(Arg::Blob(ch.blob(red)));
+        }
+        let r512_fused = !i512 && self.tqd_down_rot_in == 512 && self.tqd_has_r512_back;
+        if r512_fused {
+            let h512 = self
+                .h512_next
+                .take()
+                .context("moe_back_tqd4 (rot_in=512): missing H512 P2P channel")?;
+            args.push(Arg::Blob(h512.blob()));
         }
         if self.tap_moe && self.layer == self.tap_layer {
             for (n, a_, b_) in [
@@ -9392,7 +9664,13 @@ impl<'d> Emitter<'d> {
                 self.taps.push((n.to_string(), a_, b_));
             }
         }
-        let back_grid = if i512 {
+        let fn_i640 = geo_h == 2560 && inter == 640;
+        let back_grid = if fn_i640 {
+            moe::tqd4_back_grid_fn(m as u32, tc as u32)
+        } else if i512 && self.dims.xexl3 {
+            ensure!(far.is_none(), "TP=1 i512 fused back half does not use far");
+            moe::exl3_back_grid_i512(m as u32, tc as u32)
+        } else if i512 {
             ensure!(far.is_none(), "TP=1 i512 fused back half does not use far");
             moe::tqd4_back_grid_i512(m as u32, tc as u32)
         } else if self.dims.xexl3 {
@@ -9402,6 +9680,8 @@ impl<'d> Emitter<'d> {
         };
         let back_sym = if i512 {
             moe::TQD4_BACK_I512_SYMBOL
+        } else if r512_fused {
+            moe::tqd4_back_r512_symbol(far.is_some())
         } else {
             moe::tqd4_back_symbol(far.is_some())
         };
@@ -9925,6 +10205,7 @@ pub fn emit_layer(
         em.mix_red = None;
         em.fuse86_saved = 0;
         em.hc_du_saved = 0;
+        em.front10_saved = 0;
         em.i8r_saved = 0;
         em.df_saved = 0;
         em.pf122_added = 0;
@@ -10068,7 +10349,12 @@ pub fn emit_layer(
         };
         // QW4-DFP-A3: the DFlash2 drafter's tap (the attention-side mixer output = the block input)
         if let (Some(tb), false) = (em.df2_tap, lw.mtp) {
-            if let Some(q) = super::df2spec::TAP_LAYERS.iter().position(|&t| t == l) {
+            let taps: &[u32] = if em.df2_tap_layers.is_empty() {
+                &super::df2spec::TAP_LAYERS
+            } else {
+                &em.df2_tap_layers
+            };
+            if let Some(q) = taps.iter().position(|&t| t == l) {
                 ensure!(
                     m <= em.df2_tap_rows,
                     "QW4-DFP: a {m}-row pass past the tap buffer's {} rows",
@@ -10263,11 +10549,12 @@ pub fn emit_layer(
             em.pregate_gemm(mm.bi, next, log + pregate_slot(1, u64::from(l) + 1), m)?;
         }
         // FN30: the target's MoE block at a decode / verify step of <= 64 rows runs FN26's
-        // fused train (the drafter's bf16 experts and prefill chunks keep the seven)
+        // fused train (the drafter's bf16 experts and prefill chunks keep the seven); TP=2
+        // `rot_in = 512` caps the single-window fused path at `R512_FUSED_MAX_ROWS` (16) and
+        // falls back cleanly to the chunked `Legacy` train above that via `effective_moe_train`.
         let fused = !lws[r].mtp
             && !em.lora.is_some_and(|l| l.has_moe_lora())
-            && (em.tqd_down_rot_in == 256 || em.dims.x_inter() == 512)
-            && moe_block_fused(em.moe_train, cc[r].decode, m as u32);
+            && moe_block_fused(em.effective_moe_train(m as u32), cc[r].decode, m as u32);
         if !lws[r].mtp {
             em.moe_blocks[usize::from(!fused)] += 1;
         }
@@ -10349,9 +10636,13 @@ pub fn emit_layer(
     }
     if tp2 && !lws[0].mtp && ems.iter().all(|e| e.dims.xtq && e.tqd_down_rot_in == 512) {
         let red = ar.as_mut().context("TP=2 rot_in=512 needs the reduce")?;
-        let ch = red
-            .h512_channel(ems)
-            .context("TP=2 rot_in=512: H512 P2P channel unavailable")?;
+        let ch = if fuseds.iter().all(|f| *f) {
+            red.h512_fused_channel(ems)
+                .context("TP=2 rot_in=512: fused H512 P2P channel unavailable")?
+        } else {
+            red.h512_channel(ems)
+                .context("TP=2 rot_in=512: H512 P2P channel unavailable")?
+        };
         for (r, em) in ems.iter_mut().enumerate() {
             em.h512_next = Some(ch[r]);
         }
@@ -10768,6 +11059,43 @@ mod fn51e_tests {
 #[cfg(test)]
 mod qw4_dims_tests {
     use super::*;
+
+    #[test]
+    fn gdn_fp32_kernels_preserve_all_decode_and_tree_argument_layouts() {
+        use saber_kernels::manifest::Manifest;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../prebuilt/gfx1201");
+        let mut checked = 0;
+        for stem in [
+            "flashnext_gdn_fc",
+            "flashnext_gdn_fc_r8b",
+            "qw4_tree_commit",
+            "p27_tree_gdn16",
+        ] {
+            let module = Manifest::load(root.join(format!("{stem}.manifest.toml"))).unwrap();
+            for kernel in &module.kernel {
+                let sym = &kernel.name;
+                if !sym.contains("_f16s_")
+                    || (stem == "p27_tree_gdn16" && !sym.ends_with("_adv0"))
+                {
+                    continue;
+                }
+                let name = gdn_f32_symbol(sym);
+                let twin = module.kernel.iter().find(|k| k.name == name).unwrap();
+                assert_eq!(kernel.arg, twin.arg, "{name}");
+                assert_eq!(kernel.max_flat_workgroup_size, twin.max_flat_workgroup_size);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 16);
+        assert_eq!(
+            gdn_f32_symbol("saber_gdn_fused_update_f16s_w4k128v128_ab1"),
+            gdn_f32_symbol(GDN_FUSED_FC)
+        );
+        assert_eq!(
+            gdn_f32_symbol("saber_gdn_recurrent_update_f16s_k128_v128_ab1_norm0_vs1"),
+            gdn_f32_symbol(GDN_RECURRENT_FC)
+        );
+    }
 
     /// QW4-WP1: `Dims::new` (now `Dims::of` at Flash-Next's geometry) gives the pre-QW4 constants
     /// field for field; Qwen4-35B-A3B's shard is the plan's (docs/QWEN4-35B.md §3 #2).

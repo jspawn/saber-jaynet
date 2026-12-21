@@ -75,9 +75,19 @@ else
 fi
 FMT_ARG=; [ "$FN_EXPERTS_FMT" != auto ] && FMT_ARG="--fn-experts-fmt $FN_EXPERTS_FMT"
 FN_TRUNK=${FN_TRUNK:-w8-hc8-head}
+IS_FITQ=0
+if { [ -f "$PACK" ] && [[ "$PACK" == *.fitq ]]; } || { [ -d "$PACK" ] && [ ! -f "$PACK/manifest.json" ] && compgen -G "$PACK/*.fitq" >/dev/null; }; then
+  IS_FITQ=1
+fi
 # FN68b: the QSA K/V page dtype (`--fn-kv-dtype`; fp8 reads the pack's calibrated kv_scales.json).
 # fp8 = THE DEFAULT since 2026-10-08 (the user's word; KL 25/25 vs bf16's 23, conc-8 +3.5 %, single -3.8 %, 4.3 GiB pinned RAM back, vision at 262k); FN_KV=bf16 = the control.
-FN_KV=${FN_KV:-fp8}
+# Native FITQ Flash-Next defaults to exact bf16 KV unless FN_KV is set explicitly (no kv_scales.json).
+if [ "$IS_FITQ" = 1 ]; then
+  FN_KV=${FN_KV:-bf16}
+  FN_EXPERTS=${FN_EXPERTS:-ep}
+else
+  FN_KV=${FN_KV:-fp8}
+fi
 # FN76: the elastic KV borrow at the served boot. 0.5 GiB keeps the tier COMPLETE: the static
 # slots (6,133 a rank at fp8 KV, 262k) leave 6,155 records for the RAM L2, which is the pinned law's
 # ceiling (34.90 of 36.40 GiB); 1.5 carves ~410 static slots and the L2 no longer covers the rest
@@ -90,6 +100,10 @@ FN_ELASTIC_KV_MAX=${FN_ELASTIC_KV_MAX:-0.5}
 # single 162.1 -> 166.9, conc-8 413.9 -> 420.2, update p99 21.95 -> 20.38 ms, TTFT p50 65 -> 63 ms;
 # envelope PASS; the MoE-out imbalance b8 2.42 -> 0.06 ms. FN_EXPERTS=ep = the control.
 FN_EXPERTS=${FN_EXPERTS:-tp2}
+SPEC_ARGS=""
+if [ "${FN_SPEC:-}" = dflash2 ] && [ -n "${FN_DRAFT_PACK:-}" ]; then
+  SPEC_ARGS="--fn-spec dflash2 --fn-draft-pack $FN_DRAFT_PACK"
+fi
 CNAME=${CNAME:-saber-flashnext-serve}
 SABER=/work/.cache/target-container/release/saber
 # QW4-ISSUE: `SABER_BIN=/path/to/frozen/saber` serves THAT binary (mounted read-only; implies --no-build), as
@@ -169,6 +183,12 @@ if [ "${FN_AGENT_DEFAULTS:-1}" = 1 ]; then
   # temp-0 bytes and seeded outputs identical on/off (every committed token is still the target's draw). `--spec-couple off` = the control.
   for d in "--fn-kv-lazy 1024" "--fn-prefill-yield 1" "--fn-ring-idle" "--fn-kv-admit-slab-tokens 338592" "--spec-couple on"; do
     set -- $d
+    if [ "$IS_FITQ" = 1 ]; then
+      case "$1" in
+        --fn-kv-admit-slab-tokens) continue ;;
+        --spec-couple) [ "${FN_SPEC:-}" = off ] && continue ;;
+      esac
+    fi
     case " ${ARGS[*]:-} " in *" --fn-kv-ram-gib "*) case "$1" in --fn-kv-lazy|--fn-kv-admit-slab-tokens) continue ;; esac ;; esac
     case " ${ARGS[*]:-} " in *" $1 "*|*" $1="*) ;; *) ARGS+=("$@") ;; esac
   done
@@ -182,7 +202,7 @@ fi
 # the engine's --fn-kv-dir default is /mnt/nvme/saber-kv; under another storage root that path is NOT mounted
 # (the KV / prompt-cache files would land in the container's own layer and vanish), so name the mounted one
 case " ${ARGS[*]:-} " in *" --fn-kv-dir "*) ;; *) [ "$NVME" != /mnt/nvme ] && ARGS+=(--fn-kv-dir "$NVME/saber-kv") ;; esac
-ENGINE_CMD="$SABER engine --pack $PACK --fn-trunk $FN_TRUNK --fn-kv-dtype $FN_KV --fn-vram-elastic-kv-max-gib $FN_ELASTIC_KV_MAX --fn-experts $FN_EXPERTS $FMT_ARG ${PROMPT_IDS_ARG} --tp 2 \
+ENGINE_CMD="$SABER engine --pack $PACK --fn-trunk $FN_TRUNK --fn-kv-dtype $FN_KV --fn-vram-elastic-kv-max-gib $FN_ELASTIC_KV_MAX --fn-experts $FN_EXPERTS $FMT_ARG $SPEC_ARGS ${PROMPT_IDS_ARG} --tp 2 \
   --hip-lib /opt/rocm/lib/libamdhip64.so.7 --prebuilt /work/prebuilt/gfx1201 --fn-out $OUT/run \
   --fn-serve $PORT --fn-thinking on $REC_ARGS ${ARGS[*]}"
 # SABER_PRINT_CMD=1: print the engine's argv (one word a line) and exit before any guard, build or
@@ -229,14 +249,23 @@ fi
 # a downloaded pack's manifest records the maintainers' /mnt/nvme/models/... checkpoint path; the engine
 # rebases it under $SABER_NVME (passed in) when that path is absent (`fnpaths:` boot line; flashnext::paths)
 mkdir -p "$NVME/saber-kv" || { echo "cannot create $NVME/saber-kv" >&2; exit 1; }
-[ -f "$PACK/manifest.json" ] || { echo "no pack at $PACK (tools/fetch_packs.sh flashnext; SABER_NVME=$NVME)" >&2; exit 1; }
+if [ "$IS_FITQ" = 0 ]; then
+  [ -f "$PACK/manifest.json" ] || { echo "no pack at $PACK (tools/fetch_packs.sh flashnext; SABER_NVME=$NVME)" >&2; exit 1; }
+fi
+EXTRA_MOUNTS=()
+for _p in "$PACK" "${FN_DRAFT_PACK:-}"; do
+  [ -n "$_p" ] || continue
+  _d=$([ -f "$_p" ] && dirname "$_p" || echo "$_p")
+  case "$_d" in "$NVME/models"*|"$NVME/saber-packs"*|"$SHARED"*) ;; *) EXTRA_MOUNTS+=(-v "$_d":"$_d":ro) ;; esac
+done
 # GPU_MAX_HW_QUEUES=3: the user's rule 10-26 (other devs report a slowdown at 4 or more); the env var overrides for a probe
 $CTR rm -f "$CNAME" >/dev/null 2>&1 || true
 $CTR run -d --name "$CNAME" --security-opt label=disable --security-opt seccomp=unconfined \
   "${CTR_GPU[@]}" "${CTR_USER[@]}" --ipc=host --network=host \
-  -e HIP_VISIBLE_DEVICES="${HIP_DEVICES:-0,1}" -e GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" -e LD_LIBRARY_PATH=/opt/rocm/lib -e PYTHONDONTWRITEBYTECODE=1 -e SABER_NVME="$NVME" "${P2P[@]}" \
+  -e SABER_P2P_MODE="${SABER_P2P_MODE:-sdma}" \
+  -e SABER_ONE_PROC="${SABER_ONE_PROC:-1}" -e HIP_VISIBLE_DEVICES="${HIP_DEVICES:-0,1}" -e GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" -e LD_LIBRARY_PATH=/opt/rocm/lib -e PYTHONDONTWRITEBYTECODE=1 -e SABER_NVME="$NVME" "${P2P[@]}" \
   -v "$SHARED":"$SHARED" -v "$NVME"/models:"$NVME"/models:ro -v "$NVME"/saber-packs:"$NVME"/saber-packs:ro \
-  -v "$NVME"/saber-kv:"$NVME"/saber-kv -v "$REPO":/work:ro ${BINMOUNT[@]+"${BINMOUNT[@]}"} -w /work --entrypoint /bin/bash "$IMG" \
+  -v "$NVME"/saber-kv:"$NVME"/saber-kv -v "$REPO":/work:ro ${BINMOUNT[@]+"${BINMOUNT[@]}"} ${EXTRA_MOUNTS[@]+"${EXTRA_MOUNTS[@]}"} -w /work --entrypoint /bin/bash "$IMG" \
   -c "ulimit -c 0; exec ${SERVE_PREFIX:-} $ENGINE_CMD" >/dev/null || { echo "$CTR run failed" >&2; exit 1; }
 echo "== $(date '+%T') booting $CNAME on :$PORT (the pack loads from NVMe; usually 1-3 min)"
 for i in $(seq 1 900); do

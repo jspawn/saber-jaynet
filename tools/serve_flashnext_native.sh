@@ -44,8 +44,18 @@ else
   PACK_DEFAULT=$NVME/saber-packs/qwen38-flashnext-quark-trunk8
 fi
 PACK=${PACK:-$PACK_DEFAULT}
+IS_FITQ=0
+if { [ -f "$PACK" ] && [[ "$PACK" == *.fitq ]]; } || { [ -d "$PACK" ] && [ ! -f "$PACK/manifest.json" ] && compgen -G "$PACK/*.fitq" >/dev/null; }; then
+  IS_FITQ=1
+fi
 FN_TRUNK=${FN_TRUNK:-w8-hc8-head}
-FN_KV=${FN_KV:-fp8}
+if [ -n "${FN_KV:-}" ]; then
+  FN_KV=$FN_KV
+elif [ "$IS_FITQ" = 1 ]; then
+  FN_KV=bf16
+else
+  FN_KV=fp8
+fi
 FN_ELASTIC_KV_MAX=${FN_ELASTIC_KV_MAX:-0.5}
 FN_EXPERTS=${FN_EXPERTS:-tp2}
 HIP_DEVICES=${HIP_DEVICES:-0,1}
@@ -129,9 +139,14 @@ if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | awk '{print $4}' | gre
   echo "port $PORT is already in use" >&2
   exit 1
 fi
-for f in "$HIP_LIB" "$HSA_LIB" "$PACK/manifest.json" "$PACK/rank0/trunk8.pack" "$PACK/rank1/trunk8.pack"; do
-  [ -f "$f" ] || { echo "missing $f (run tools/fetch_packs.sh flashnext)" >&2; exit 1; }
+for f in "$HIP_LIB" "$HSA_LIB"; do
+  [ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
 done
+if [ "$IS_FITQ" = 0 ]; then
+  for f in "$PACK/manifest.json" "$PACK/rank0/trunk8.pack" "$PACK/rank1/trunk8.pack"; do
+    [ -f "$f" ] || { echo "missing $f (run tools/fetch_packs.sh flashnext)" >&2; exit 1; }
+  done
+fi
 [ -d "$PREBUILT" ] || { echo "missing prebuilt kernel directory $PREBUILT" >&2; exit 1; }
 
 if [ "$BUILD" = 1 ]; then
@@ -167,6 +182,8 @@ echo "== starting native Flash-Next on $HOST:$PORT (TP=2, HIP_VISIBLE_DEVICES=$H
 exec env \
   HIP_VISIBLE_DEVICES="$HIP_DEVICES" \
   GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" \
+  SABER_P2P_MODE="${SABER_P2P_MODE:-sdma}" \
+  SABER_ONE_PROC="${SABER_ONE_PROC:-1}" \
   SABER_NVME="$NVME" \
   CUDA_VISIBLE_DEVICES= \
   TOKENIZERS_PARALLELISM=false \

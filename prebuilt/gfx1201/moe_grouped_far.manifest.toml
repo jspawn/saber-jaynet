@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "moe_grouped_far"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/moe_grouped_far.hip"
-source_sha256 = "c2e844af406c32400ccb7f942075942e20a278e09843a6d24c65dc48c175cc61"
+source_sha256 = "17931847872685693db9e7b9c644366c3032449abfb942fb48516d19c52981f5"
 flags = "--genco --offload-arch=gfx1201 -O3"
-build_hash = "4d46e8023846e8e47ffd8c9144be6e2d8425115473d6e76a314ec2c3b900ca9d"
+build_hash = "b809d9dfe7184caee0f9463049aa710eb22065b764c7ab3b2c990a21d1217c26"
 hsaco = "moe_grouped_far.hsaco"
-hsaco_sha256 = "8ff543495a3897f7fb2e274a996e6704d45e197ef339e0ef2a5713c99173fb8a"
+hsaco_sha256 = "c30b384045d4fd7c9d5192bd142eac5e6a2fa5294a39a84c0de664608c8f74c5"
 
 [[kernel]]
 name = "fn137_delay"

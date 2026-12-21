@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "flashnext_t8far_h2048"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_t8far_h2048.hip"
-source_sha256 = "2cc3f4a0ca586716bedca98c8b886982792bebbe1eebe630632026132244dbd1"
+source_sha256 = "1feadf6374d60c22feb2f8f9cd5a17f1bfbaddd6de3a66254c2c187da4bd6fb9"
 flags = "--genco --offload-arch=gfx1201 -O3"
-build_hash = "a88566cb6be528c09965b050ef2659566a428a2e2c43affab5d137d58ca4ef02"
+build_hash = "3868ec6f927ef28f52e9830bb669960eea2e2297f281999a6751889741999503"
 hsaco = "flashnext_t8far_h2048.hsaco"
-hsaco_sha256 = "8f7ca494f95eb9e0cfcf3b3dbd8e54075477f6a426efc903844d5635bb65fd8d"
+hsaco_sha256 = "54a2ab30b643d3ac596a093ce68075f2da394b6551cb4ff9f9c4c514b92ecc5f"
 
 [[kernel]]
 name = "fn164_delay_h2048"

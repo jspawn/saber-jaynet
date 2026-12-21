@@ -4,7 +4,7 @@ arch = "gfx1201"
 source = "crates/saber-kernels/hip/saber_gdn_chunk_scan.hip"
 source_sha256 = "bd23ed6476ad56c9b30638c0f8f1c17e54dda0c57777421f9fc21afa00f36807"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "c9bfdd10956b1b9ea6554716cf82374b95edce474a5974eb0ae0f02f4adac66f"
+build_hash = "3304a87669b68d7601e4de9e0beee81c6b7f27bf8ee2a7bd9369a863302d7694"
 hsaco = "saber_gdn_chunk_scan.hsaco"
 hsaco_sha256 = "e9fed8db2f9cadc0b3bbfd16dc226b50d8ee556ad7d8baabbe13c45bed0784bd"
 

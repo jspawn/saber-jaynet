@@ -80,6 +80,26 @@ pub fn ar_mb(max_chunk: u32) -> u64 {
     mb
 }
 
+/// Keep exact payloads below the private channels at 3/4 of each slot.
+/// SDMA separately checks the larger half against local staging capacity.
+pub fn boot_mailbox(rows: u32, exact: bool) -> u64 {
+    let mut mb = ar_mb(rows);
+    if exact {
+        let bytes = u64::from(rows) * geo_h() * 2;
+        while bytes > hcrr_scratch_off(mb) {
+            mb *= 2;
+        }
+    }
+    mb
+}
+
+fn advance_wire(seq: &mut u32) -> anyhow::Result<u32> {
+    *seq = seq
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("SDMA sequence exhausted, restart both ranks"))?;
+    Ok(*seq)
+}
+
 /// The wht6 group (`[ar] group`, elements per f32 scale of the local pack).
 pub const AR_WHT_GROUP: u64 = 64;
 
@@ -220,6 +240,9 @@ pub const MIX_PAYLOAD: u64 = HCRR_MAX_ROWS * KERNEL_H * 2;
 /// mix `[400,440)`, ll `[448,480)`, far `[448,468)`/`[480,486)`), and a 1 MiB (2,048 rows x
 /// 256 bf16) chunked window per slot above FN164's mixer channel.
 pub const H512_FLAG0: u64 = 320;
+/// Fused TP=2 `rot_in = 512` decode back-half single-word P2P flag/seq in `ar_flags`/`ar_seq`
+/// (word `392`, inside the unused `[392, 400)` gap between `RP_FLAG0` `[384, 392)` and `MIX_CTR0` `[400, 440)`).
+pub const H512_FUSED_FLAG0: u64 = 392;
 /// Multi-rot_in: fixed block count for `tqd_h512_xchg_q8_t256`.
 pub const H512_BLOCKS: u64 = 32;
 /// Multi-rot_in: chunk window bytes per slot (2,048 rows x 256 bf16 = 1 MiB).
@@ -589,6 +612,8 @@ impl Reduce for ArPair {
             };
             let (s, p) = (self.st[r], self.st[1 - r]);
             if !lossy {
+                anyhow::ensure!(nbytes <= hcrr_scratch_off(mb) && nbytes % 16 == 0,
+                    "exact reduce: {nbytes} bytes overlap private channels or form a partial word");
                 let n16 = nbytes / 16;
                 let nb = a.min_nb.max(a.max_nb_exact.min(n16 / a.words_per_block));
                 let nb = nb.min(n16).max(1).min(a.max_blocks);
@@ -837,6 +862,33 @@ impl Reduce for ArPair {
         Some(ch)
     }
 
+    fn h512_fused_channel(&mut self, ems: &[Emitter<'_>]) -> Option<Vec<H512Chan>> {
+        let a = self.rules;
+        if h512_scratch_off(self.mb) + H512_CHUNK_BYTES > self.mb
+            || H512_FUSED_FLAG0 + 1 > a.max_blocks
+        {
+            return None;
+        }
+        let ch = ems
+            .iter()
+            .map(|em| {
+                let r = em.dims.rank as usize;
+                let (s, p) = (self.st[r], self.st[1 - r]);
+                H512Chan {
+                    peer_scr: p.scratch + h512_scratch_off(self.mb),
+                    my_scr: s.scratch + h512_scratch_off(self.mb),
+                    peer_flags: p.flags + H512_FUSED_FLAG0 * 4,
+                    my_flags: s.flags + H512_FUSED_FLAG0 * 4,
+                    seq: s.seq + H512_FUSED_FLAG0 * 4,
+                    stride16: self.mb / 16,
+                    drain: a.drain,
+                    acq: a.acq,
+                }
+            })
+            .collect();
+        Some(ch)
+    }
+
     fn rp_channel(&mut self, ems: &[Emitter<'_>], n_elem: u64) -> Option<Vec<RpChan>> {
         let a = self.rules;
         if self.lossy(ems, n_elem)
@@ -957,7 +1009,8 @@ impl Reduce for ArPair {
             let k_slices = sdma_sp_slices(m);
             let sm0 = (m0 / k_slices) / 64 * 64;
             let sm1 = (m1 / k_slices) / 64 * 64;
-            let rs_bytes_max = m_max * 1600;
+            let format = super::exec::WireFormat::for_reduce(self.lossy(ems, m * geo_h()));
+            let rs_bytes_max = m_max * format.row_bytes();
             let ag_off = rs_bytes_max.next_multiple_of(4096);
             let ag_bytes_max = m_max * geo_h() * 2;
             if geo_h() != 2048
@@ -968,26 +1021,26 @@ impl Reduce for ArPair {
                 || sm1 < 64
                 || !sdma_sp_enabled()
                 || !ems.iter().all(|e| e.pf_ar_pipe && !e.ar_decode && e.tap_layer < 0)
-                || !self.lossy(ems, m * geo_h())
+                || !format.enabled()
                 || !ems.iter().all(|e| {
-                    e.d.get("qw4_ar_sdma_wht6_pack").is_ok() && e.d.get("fn119b_copy").is_ok()
+                    e.d.get(format.pack()).is_ok() && e.d.get(format.fold()).is_ok() && e.d.get("fn119b_copy").is_ok()
                 })
                 || 2 * rs_bytes_max > ar_loc_bytes(self.mb)
                 || ag_off + ag_bytes_max > hcrr_scratch_off(self.mb)
             {
                 return Ok(None);
             }
-            self.sdma_seq = self.sdma_seq.wrapping_add(1);
-            if self.sdma_seq == 0 {
-                self.sdma_seq = 1;
-            }
-            let seq = self.sdma_seq;
+            let seq = advance_wire(&mut self.sdma_seq)?;
             let slot = (seq & 1) as usize;
             let (prev_seq, prev_slices, prev_sp) = self.sdma_slot_active[slot];
             self.sdma_slot_active[slot] = (seq, k_slices as u32, true);
             self.sdma_dirty = true;
             self.calls_sdma += 1;
-            self.calls_wht6 += 1;
+            if format == super::exec::WireFormat::Bf16 {
+                self.calls_exact += 1;
+            } else {
+                self.calls_wht6 += 1;
+            }
             let pull = sdma_pull_enabled();
             let slot_off = (slot as u64) * self.mb;
             let mut pends = Vec::with_capacity(ems.len());
@@ -1022,12 +1075,12 @@ impl Reduce for ArPair {
                             sm_peer
                         };
                         let sym_bytes_k = sm_k * 1536;
-                        let byte_off_k = row0 * 1600;
+                        let byte_off_k = row0 * format.row_bytes();
                         let in_k = ins[i] + (peer_row0 + row0) * geo_h() * 2;
                         let send_k = s.scratch + slot_off + byte_off_k;
                         let nb = sm_k.min(64);
                         em.run_pub(
-                            "qw4_ar_sdma_wht6_pack",
+                            format.pack(),
                             [nb, 1, 1],
                             256,
                             vec![
@@ -1060,8 +1113,8 @@ impl Reduce for ArPair {
                         } else {
                             sm_my
                         };
-                        let byte_off_k = row0 * 1600;
-                        let slice_bytes_k = sm_k * 1600;
+                        let byte_off_k = row0 * format.row_bytes();
+                        let slice_bytes_k = sm_k * format.row_bytes();
                         em.push_aux(RecAux::WaitValGte {
                             on_ar: true,
                             word: s.flags + (SDMA_FLAG0 + k) * 4,
@@ -1108,14 +1161,14 @@ impl Reduce for ArPair {
                             sm_peer
                         };
                         let sym_bytes_k = sm_k * 1536;
-                        let slice_bytes_k = sm_k * 1600;
-                        let byte_off_k = row0 * 1600;
+                        let slice_bytes_k = sm_k * format.row_bytes();
+                        let byte_off_k = row0 * format.row_bytes();
                         let in_k = ins[i] + (peer_row0 + row0) * geo_h() * 2;
                         let loc_k = s.loc + byte_off_k;
                         let dst_k = p.scratch + slot_off + byte_off_k;
                         let nb = sm_k.min(64);
                         em.run_pub(
-                            "qw4_ar_sdma_wht6_pack",
+                            format.pack(),
                             [nb, 1, 1],
                             256,
                             vec![
@@ -1187,11 +1240,11 @@ impl Reduce for ArPair {
                         sm_my
                     };
                     let sym_bytes_k = sm_k * 1536;
-                    let byte_off_k = row0 * 1600;
+                    let byte_off_k = row0 * format.row_bytes();
                     let in_k = ins[i] + (my_row0 + row0) * geo_h() * 2;
                     let nb = sm_k.min(64);
                     em.run_pub(
-                        "qw4_ar_sdma_wht6_pack",
+                        format.pack(),
                         [nb, 1, 1],
                         256,
                         vec![
@@ -1210,6 +1263,7 @@ impl Reduce for ArPair {
                     3 * k_slices as i32 - 1
                 };
                 pends.push(SdmaPend {
+                    format,
                     seq,
                     slices: k_slices as u32,
                     sm: sm_my,
@@ -1261,11 +1315,7 @@ impl Reduce for ArPair {
         if total_bytes > ar_loc_bytes(self.mb) || total_bytes > hcrr_scratch_off(self.mb) {
             return Ok(None);
         }
-        self.sdma_seq = self.sdma_seq.wrapping_add(1);
-        if self.sdma_seq == 0 {
-            self.sdma_seq = 1;
-        }
-        let seq = self.sdma_seq;
+        let seq = advance_wire(&mut self.sdma_seq)?;
         let slot = (seq & 1) as usize;
         let (prev_seq, prev_slices, prev_sp) = self.sdma_slot_active[slot];
         self.sdma_slot_active[slot] = (seq, k_slices as u32, false);
@@ -1365,6 +1415,7 @@ impl Reduce for ArPair {
             });
             em.sdma_added += 2 * k_slices as i32 - 1;
             pends.push(SdmaPend {
+                format: super::exec::WireFormat::Wht6,
                 seq,
                 slices: k_slices as u32,
                 sm,
@@ -1403,7 +1454,8 @@ impl Reduce for ArPair {
         let k_slices = sdma_sp_slices(m);
         let sm0 = (m0 / k_slices) / 64 * 64;
         let sm1 = (m1 / k_slices) / 64 * 64;
-        let rs_bytes_max = m_max * 1600;
+        let format = super::exec::WireFormat::for_reduce(self.lossy(ems, m * geo_h()));
+        let rs_bytes_max = m_max * format.row_bytes();
         let ag_off = rs_bytes_max.next_multiple_of(4096);
         let ag_bytes_max = m_max * geo_h() * 2;
         if geo_h() != 2048
@@ -1417,26 +1469,26 @@ impl Reduce for ArPair {
             || !ems
                 .iter()
                 .all(|e| e.pf_ar_pipe && !e.ar_decode && e.tap_layer < 0)
-            || !self.lossy(ems, m * geo_h())
+            || !format.enabled()
             || !ems.iter().all(|e| {
-                e.d.get("qw4_ar_sdma_wht6_pack").is_ok() && e.d.get("fn119b_copy").is_ok()
+                e.d.get(format.pack()).is_ok() && e.d.get(format.fold()).is_ok() && e.d.get("fn119b_copy").is_ok()
             })
             || 2 * rs_bytes_max > ar_loc_bytes(self.mb)
             || ag_off + ag_bytes_max > hcrr_scratch_off(self.mb)
         {
             return None;
         }
-        self.sdma_seq = self.sdma_seq.wrapping_add(1);
-        if self.sdma_seq == 0 {
-            self.sdma_seq = 1;
-        }
-        let seq = self.sdma_seq;
+        let seq = advance_wire(&mut self.sdma_seq).ok()?;
         let slot = (seq & 1) as usize;
         let (prev_seq, prev_slices, prev_sp) = self.sdma_slot_active[slot];
         self.sdma_slot_active[slot] = (seq, k_slices as u32, true);
         self.sdma_dirty = true;
         self.calls_sdma += 1;
-        self.calls_wht6 += 1;
+        if format == super::exec::WireFormat::Bf16 {
+            self.calls_exact += 1;
+        } else {
+            self.calls_wht6 += 1;
+        }
         let pull = sdma_pull_enabled();
         let slot_off = (slot as u64) * self.mb;
         let mut plans = Vec::with_capacity(ems.len());
@@ -1448,6 +1500,7 @@ impl Reduce for ArPair {
             let sm_peer = if r == 0 { sm1 } else { sm0 };
             let loc_self = s.loc + rs_bytes_max;
             let pend = SdmaPend {
+                format,
                 seq,
                 slices: k_slices as u32,
                 sm: sm_my,
@@ -1522,11 +1575,7 @@ impl Reduce for ArPair {
         for (buf_idx, max_bytes) in [(0usize, m_max * geo_w() * 2), (1usize, m_max * 4 * 2)] {
             let mut off = 0u64;
             while off < max_bytes {
-                self.sp_unshard_seq = self.sp_unshard_seq.wrapping_add(1);
-                if self.sp_unshard_seq == 0 {
-                    self.sp_unshard_seq = 1;
-                }
-                let u_seq = self.sp_unshard_seq;
+                let u_seq = advance_wire(&mut self.sp_unshard_seq)?;
                 let slot = (u_seq & 1) as usize;
                 plan.push((buf_idx, off, u_seq, slot));
                 off += chunk_cap;
@@ -1698,6 +1747,7 @@ pub struct RankDev<'h> {
     pub timed: Vec<(Group, i32, String, usize)>,
     pool: Vec<(Event, Event)>,
     pub launches: u64,
+    pub capture_symbols: Option<std::collections::BTreeMap<String, u64>>,
     /// Memsets issued by `exec` (seeds + the poison arm): graph nodes beside the launches (FN14).
     pub memsets: u64,
     /// FN14's verify arm: `exec` digests the records and the seeds and launches NOTHING.
@@ -1768,6 +1818,7 @@ impl<'h> RankDev<'h> {
             timed: Vec::new(),
             pool: Vec::new(),
             launches: 0,
+            capture_symbols: None,
             memsets: 0,
             dry: false,
             digest: FNV0,
@@ -1997,6 +2048,9 @@ impl<'h> RankDev<'h> {
                     stream: target_stream,
                     kernargs: &r.args,
                 });
+                if let Some(counts) = &mut self.capture_symbols {
+                    *counts.entry(r.sym.clone()).or_default() += 1;
+                }
                 self.launches += 1;
             }
             self.hip.run_batch(&jobs).context("batched exec")?;
@@ -2121,6 +2175,9 @@ impl<'h> RankDev<'h> {
             if let Some(i) = ev {
                 self.hip.record_event(&self.pool[i].1, target_stream)?;
             }
+            if let Some(counts) = &mut self.capture_symbols {
+                *counts.entry(r.sym.clone()).or_default() += 1;
+            }
             self.launches += 1;
         }
         Ok(())
@@ -2188,6 +2245,19 @@ impl Emitter<'_> {
 mod tests {
     use super::{ar_ledger_bytes, ar_loc_bytes, ar_mb, geo_h, ArRules, AR_MB, AR_WHT_GROUP};
     use crate::flashnext::run::{MAX_ROWS, WIDE_ROWS_MAX};
+
+    #[test]
+    fn exact_mailbox_and_sequence_boundaries() {
+        for rows in [1, 512, 2048, 4096, 8192] {
+            let mb = super::boot_mailbox(rows, true);
+            assert!(u64::from(rows) * geo_h() * 2 <= super::hcrr_scratch_off(mb));
+            assert_eq!(super::boot_mailbox(rows, false), ar_mb(rows));
+        }
+        let mut seq = u32::MAX - 1;
+        assert_eq!(super::advance_wire(&mut seq).unwrap(), u32::MAX);
+        assert!(super::advance_wire(&mut seq).is_err());
+        assert_eq!(seq, u32::MAX);
+    }
 
     /// The bytes one wht6 reduce of `n` elements writes into `loc` (packed symbols, then f32
     /// scales from `mb / 2`): the spec's layout (CR2-4a 2.3.5 / 3.1).

@@ -49,8 +49,8 @@ __device__ __forceinline__ bool tree_advance(float* h, const float* __restrict__
 }
 
 // the standalone advance: load the committed state, apply, store at slot_out if it moved or the slots differ
-template <int TM>
-__device__ __forceinline__ void tree_advance_kernel(u16* __restrict__ state, long st_slot, long st_head,
+template <int TM, int KIND = kStateF16>
+__device__ __forceinline__ void tree_advance_kernel(typename StateElem<KIND>::type* __restrict__ state, long st_slot, long st_head,
                                                     const int* __restrict__ slot, const int* __restrict__ slot_out,
                                                     const float* __restrict__ ts, long ts_seq, long ts_head,
                                                     const int* __restrict__ acc, int n, int hv) {
@@ -59,9 +59,9 @@ __device__ __forceinline__ void tree_advance_kernel(u16* __restrict__ state, lon
   const int tid = threadIdx.x, row = tid >> 1, k0 = (tid & 1) * kHalf;
   const long off = (long)hv * st_head + (long)row * kDim + k0;
   float h[kHalf];
-  state_load<kStateF16, kHalf>(h, state + (long)si * st_slot + off);
+  state_load<KIND, kHalf>(h, state + (long)si * st_slot + off);
   const bool moved = tree_advance<TM>(h, ts + (long)n * ts_seq + (long)hv * ts_head, acc[n], row, k0);
-  if (moved || so != si) state_store<kStateF16, kHalf>(state + (long)so * st_slot + off, h);
+  if (moved || so != si) state_store<KIND, kHalf>(state + (long)so * st_slot + off, h);
 }
 
 struct TreeArgs {
@@ -82,7 +82,7 @@ template <int TM, bool NORM> struct TreeLds : TreeLdsBase<TM> {
 };
 template <int TM> struct TreeLds<TM, false> : TreeLdsBase<TM> {};   // no norm, no per-wave sums
 
-template <int TM, int VS, bool NORM, bool ADV>
+template <int TM, int VS, bool NORM, bool ADV, int KIND = kStateF16>
 __device__ __forceinline__ void tree_update(const TreeArgs& a) {
   constexpr int NR = kDim / VS;
   constexpr int NT = 2 * NR;
@@ -100,14 +100,14 @@ __device__ __forceinline__ void tree_update(const TreeArgs& a) {
   const int hk = hv / (a.H / a.Hg);
 
   // ---- 1. the committed state, the pending advance applied first (ADV)
-  u16* sp = a.state + (long)si * a.st_slot + (long)hv * a.st_head + (long)row * kDim + k0;
+  auto* sp = reinterpret_cast<typename StateElem<KIND>::type*>(a.state) + (long)si * a.st_slot + (long)hv * a.st_head + (long)row * kDim + k0;
   float h[kHalf];
-  state_load<kStateF16, kHalf>(h, sp);
+  state_load<KIND, kHalf>(h, sp);
   if constexpr (ADV) {
     const float* rec = a.ts_in + (long)n * a.ts_seq + (long)hv * a.ts_head;
     if (tree_advance<TM>(h, rec, a.acc[n], row, k0)) {
-      state_store<kStateF16, kHalf>(sp, h);
-      round_through_f16<kHalf>(h);
+      state_store<KIND, kHalf>(sp, h);
+      if constexpr (KIND == kStateF16) round_through_f16<kHalf>(h);
     }
   }
 

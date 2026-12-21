@@ -1038,6 +1038,9 @@ pub const MACFN3_TOK_SYMBOL: &str = "macfn3_tok_hadi8_t256";
 /// MACFN5: the MACaQ down input on EVERY tile (the shared expert's included: its own t_dn from
 /// `xptr[3 * 512 + 2]` of its MACaQ record), MACFN3's stage-2 body.
 pub const MACFN3_SILU_SYMBOL: &str = "macfn3_silu_hadi8_t64";
+/// Flash-Next EP=2 (`I = 640`): whole-shared-expert SiLU + Had32 + int8 quant in `fn_tqdmix_back`
+/// (8 waves/block via `m7_silu_row_wave`, covering all 80 groups of 8; exact `SIG_MACFN3_SILU` ABI).
+pub const FN_SH_SILU_SYMBOL: &str = "fn_sh_silu_hadi8_t256";
 
 /// MACFN5: [`macfn3_symbol`]'s cell WITHOUT the `_sx` exit (MACFN3's stage-2 symbols, oracle-gated
 /// there): every tile of the route, the shared expert's too, runs on the MACaQ int4 records
@@ -1101,6 +1104,8 @@ pub fn tqd4h_pf_symbol(g: MoeGemm) -> Option<&'static str> {
 /// grid (N / 128, items), [`TQD4H_THREADS`]; Y == `tqd4_dn_pf_nw4` + [`TQD4_EPI_W8_SYMBOL`] byte for byte
 /// (the epi launch is gone).
 pub const TQD4I_DN_EPI_SYMBOL: &str = "tqd4i_dn_pf_epi";
+/// TP=1 (`K = 512`) universal fallback twin of [`TQD4I_DN_EPI_SYMBOL`] in `exl3_moe_back`.
+pub const TQD4I_DN_EPI_I512_SYMBOL: &str = "tqd4i_dn_pf_epi_i512";
 /// QW4-W8a: 4-wave (128-thread), 2-N-tile/wave, bf16-LDS twin of [`TQD4I_DN_EPI_SYMBOL`] in
 /// `tqd46_back` (17.4 KiB LDS -> 3 WGs/CU, 100% bit-exact across t4 and t6 experts).
 pub const TQD4I_DN_EPI_W4N2_SYMBOL: &str = "tqd4i_dn_pf_epi_w4n2";
@@ -1131,6 +1136,11 @@ pub const PLUGIN_TQD4_BACK: &str = "tqd4_back";
 pub const PLUGIN_TQDMIX: &str = "tqdmix";
 /// FITQ-I2: see [`PLUGIN_TQDMIX`].
 pub const PLUGIN_TQDMIX_BACK: &str = "tqdmix_back";
+/// Flash-Next (`qwen4_exp`, H=2560, I=640, EP=2 whole experts) mixed-bitrate FITQ expert bodies
+/// (`tools/gen_fn_tqdmix.py`), aliased onto `tqd4` / `tqd4_back` for Flash-Next FITQ boots.
+pub const PLUGIN_FN_TQDMIX: &str = "fn_tqdmix";
+/// See [`PLUGIN_FN_TQDMIX`].
+pub const PLUGIN_FN_TQDMIX_BACK: &str = "fn_tqdmix_back";
 /// Specialized `{t4, t6}`-only expert bodies (`tools/gen_tqd46.py`), loaded in place of `tqdmix`
 /// when a FITQ container uses only `t4`/`t6` routed experts.
 pub const PLUGIN_TQD46: &str = "tqd46";
@@ -1192,6 +1202,16 @@ pub fn tqd4_back_symbol(far: bool) -> &'static str {
         "tqd4_back_h2_tk"
     }
 }
+/// Fused TP=2 `rot_in = 512` back half in `tqdmix_back` (cross-rank Hadamard-512 P2P fused inside
+/// the persistent MoE back half, with or without FN137's fused AllReduce).
+#[must_use]
+pub fn tqd4_back_r512_symbol(far: bool) -> &'static str {
+    if far {
+        "tqd4_back_h2_far_tk_r512"
+    } else {
+        "tqd4_back_h2_tk_r512"
+    }
+}
 /// TQD-D: the 1-D grid of [`tqd4_back_symbol`]: the gate ticket, 2 T token rows (MACaQ + tqd4),
 /// [`tqd4_back_gut`] gate_up workgroups a tile, 16 down workgroups a tile (H 2,048 / 128).
 #[must_use]
@@ -1215,6 +1235,23 @@ pub const fn tqd4_back_gut_i512(tokens: u32) -> u32 {
 pub const fn tqd4_back_grid_i512(tokens: u32, tiles_cap: u32) -> u32 {
     1 + 2 * tokens + tiles_cap * tqd4_back_gut_i512(tokens) + tiles_cap * 16
 }
+/// Flash-Next EP=2 (`H = 2560, I = 640`) routed gate_up workgroups per tile (`N = 1280 = 80`
+/// n-tiles: 20 WGs of 4 n-tiles at T <= 1, 10 WGs of 8 n-tiles from T >= 2; shared expert uses
+/// NBG = 10 <= GUT).
+#[must_use]
+pub const fn tqd4_back_gut_fn(tokens: u32) -> u32 {
+    if tokens <= 1 {
+        20
+    } else {
+        10
+    }
+}
+/// Flash-Next EP=2 (`H = 2560, I = 640`) 1-D grid for `fn_tqdmix_back::tqd4_back_h2_tk`
+/// (`NBD = 2560 / 128 = 20`).
+#[must_use]
+pub const fn tqd4_back_grid_fn(tokens: u32, tiles_cap: u32) -> u32 {
+    1 + 2 * tokens + tiles_cap * tqd4_back_gut_fn(tokens) + tiles_cap * 20
+}
 /// Native EXL3 fused back-half gate_up workgroups per tile:
 /// - `T <= 1`: 8 (4 n-tiles/WG, 2 waves/n-tile split-K -> 80 WGs > 64 CUs)
 /// - `2 <= T <= 16`: 4 (8 n-tiles/WG -> keeps `b=1` DFlash-2 & `c=2` at `10.7 ms/step` with parallel shared expert)
@@ -1233,6 +1270,25 @@ pub const fn exl3_back_gut(tokens: u32) -> u32 {
 #[must_use]
 pub const fn exl3_back_grid(tokens: u32, tiles_cap: u32) -> u32 {
     1 + 2 * tokens + tiles_cap * exl3_back_gut(tokens) + tiles_cap * 16
+}
+/// Native EXL3 TP=1 (`IH = 512`, 64 n-tiles) fused back-half gate_up workgroups per tile:
+/// - `T <= 1`: 16 (4 n-tiles/WG, 2 waves/n-tile split-K)
+/// - `2 <= T <= 24`: 8 (8 n-tiles/WG; matches shared expert `NBG = 8`)
+/// - `T > 24`: 4 (16 n-tiles/WG; 2 n-tiles/wave, shared expert runs 2 slices/WG)
+#[must_use]
+pub const fn exl3_back_gut_i512(tokens: u32) -> u32 {
+    if tokens <= 1 {
+        16
+    } else if tokens <= 24 {
+        8
+    } else {
+        4
+    }
+}
+/// Native EXL3 TP=1 (`IH = 512`) 1-D grid for [`TQD4_BACK_I512_SYMBOL`] using [`exl3_back_gut_i512`].
+#[must_use]
+pub const fn exl3_back_grid_i512(tokens: u32, tiles_cap: u32) -> u32 {
+    1 + 2 * tokens + tiles_cap * exl3_back_gut_i512(tokens) + tiles_cap * 16
 }
 
 /// TQD-B: the threads a block of [`tqd4_symbol`]'s body (32 a wave).

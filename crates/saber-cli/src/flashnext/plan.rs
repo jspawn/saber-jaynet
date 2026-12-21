@@ -53,6 +53,8 @@ pub fn kind(l: u32) -> LayerKind {
 #[must_use]
 pub fn fake_layer(l: u32) -> LayerW {
     let hc = HcW {
+        tiled: None,
+        workspace: 0,
         w8: false,
         w: 1 << 30,
         wdown: 1 << 30,
@@ -4985,6 +4987,162 @@ mod tests {
         let parts = [g.tqs, g.xq, g.xs, g.xa, g.tab, g.dnrows, g.sad];
         assert!(parts.windows(2).all(|w| w[0] < w[1]) && parts.iter().all(|a| a % 256 == 0));
         assert!(g.sad + g.pcap_cap * 4 <= (1 << 20) + Tqd4Region::bytes(64));
+    }
+
+    #[test]
+    fn tqd_r512_effective_moe_train_matches_declared_and_emitted() {
+        use super::super::exec::{H512Chan, MixOutBufs, MoeRoute, Mq3Region, Tqd4Region};
+        use saber_kernels::moe;
+        let d = {
+            let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../prebuilt/gfx1201");
+            let mut objs = super::super::kern::PLUGINS.to_vec();
+            objs.push(moe::PLUGIN_TQDMIX);
+            objs.push(moe::PLUGIN_TQDMIX_BACK);
+            objs.push(moe::PLUGIN_TQD_ROT);
+            Decls::load_objects(&p, &objs).expect("manifests")
+        };
+        let r = FlashNextRules::prod().unwrap();
+        let cfg = saber_model::qwen4_exp::Qwen4ExpConfig::from_config_json(include_str!(
+            "../../../saber-model/tests/data/qwen4_moe.config.json"
+        ))
+        .unwrap();
+        let q4 = saber_model::qwen4_exp::QwGeom::from_config(&cfg);
+        let dm_tp2 = Dims::of(&q4, 2, 0)
+            .unwrap()
+            .experts_tp2()
+            .experts_macaq()
+            .experts_macaq_shared()
+            .experts_tqd4();
+        let dm_tp1 = Dims::of(&q4, 1, 0)
+            .unwrap()
+            .experts_macaq()
+            .experts_macaq_shared()
+            .experts_tqd4();
+        let mx = MixOutBufs {
+            hid: 1 << 31,
+            injo: 1 << 31,
+            bi: 1 << 31,
+            q8: 1 << 31,
+            scale: 1 << 31,
+        };
+        let rows = 8192u64;
+        let reg = Mq3Region {
+            tsh: 1 << 34,
+            base: 1 << 35,
+            rows,
+            tiles: Mq3Region::tiles_for(rows),
+            tqd: Some(Tqd4Region::at(1 << 37, rows)),
+        };
+        let lw = LayerW {
+            l: 0,
+            ahc: HcW::default(),
+            mhc: HcW::default(),
+            mixer: MixerW::Qsa {
+                wproj: 0,
+                wo: 0,
+                qw: 0,
+                kw: 0,
+                iqw: 0,
+                ikw: 0,
+            },
+            router: 0,
+            sg: 1 << 30,
+            xgu: 0,
+            xdn: 0,
+            t8: None,
+            mtp: false,
+            mtp_fp8: false,
+            mtp_x4: false,
+            mtp_xtp2: false,
+            ple: None,
+        };
+        let h512 = H512Chan {
+            peer_scr: 1 << 38,
+            my_scr: 1 << 39,
+            peer_flags: 1 << 40,
+            my_flags: 1 << 41,
+            seq: 1 << 42,
+            stride16: 1 << 20,
+            drain: 1,
+            acq: 1,
+        };
+        let route = |m: u64| {
+            let rr = m * 8;
+            let me = 256u64.min(rr);
+            MoeRoute {
+                logits: 1 << 36,
+                sg: 1 << 36,
+                ids: 1 << 36,
+                wts: 1 << 36,
+                pos: 1 << 36,
+                row_tok: 1 << 36,
+                row_route: 1 << 36,
+                te: 1 << 36,
+                t0: 1 << 36,
+                tr: 1 << 36,
+                meta: 1 << 36,
+                pcap: rr + 15 * me + m.div_ceil(16) * 16,
+                tc: me + rr / 16 + 1 + m.div_ceil(16),
+                tm: 1,
+                gu_ks: 1,
+                dn_ks: 1,
+            }
+        };
+        // 1. `{t4, t6}` (`rot_in=256`) and TP=1 (`x_inter=512`) stay Fused for all m <= 64.
+        for (dm, rot, has_r512) in [(dm_tp2, 256, false), (dm_tp1, 512, false)] {
+            let mut e = Emitter::new(&d, &r, dm, unbounded());
+            e.moe_train = MoeTrain::Fused;
+            e.tqd_down_rot_in = rot;
+            e.tqd_has_r512_back = has_r512;
+            for m in [1u32, 2, 16, 20, 32, 64] {
+                assert_eq!(e.effective_moe_train(m), MoeTrain::Fused, "m {m} rot {rot}");
+            }
+        }
+        // 2. TP=2 `rot_in=512` (`tqd_has_r512_back=true`): fused for m <= 16, Legacy for m > 16;
+        // emitted MoE launches match `moe_block_launches(effective_moe_train(m), ...) + mq3_added`.
+        for (b, m) in [(1u32, 1u32), (2, 2), (1, 8), (1, 12), (1, 16), (2, 20), (2, 32), (4, 64)] {
+            let mut e = Emitter::new(&d, &r, dm_tp2, unbounded());
+            e.layer = 0;
+            e.moe_train = MoeTrain::Fused;
+            e.macaq_back = Some(true);
+            e.tqd_down_rot_in = 512;
+            e.tqd_has_r512_back = true;
+            e.mq3 = Some(reg);
+            e.moe_sync = 1 << 43;
+            e.h512_next = Some(h512);
+            let eff = e.effective_moe_train(m);
+            let fused = layer_graph::moe_block_fused(eff, true, m);
+            assert_eq!(fused, m <= Emitter::R512_FUSED_MAX_ROWS, "m {m}");
+            let form = Form::Decode {
+                batch: b,
+                attn: saber_kernels::fn6::AttnForm::DecodePair,
+            };
+            let rt = route(u64::from(m));
+            // Route-half launches match `moe_route`: front = 1, fused non-front = 2, unfused = 3.
+            let route_launches = if fused && layer_graph::moe_block_front(eff, true, m) {
+                1u32
+            } else if fused {
+                2u32
+            } else {
+                3u32
+            };
+            if fused {
+                e.moe_back(&rt, &lw, &mx, u64::from(m), 1 << 32, 1 << 33, false)
+                    .unwrap();
+                assert_eq!(e.recs.len(), 1, "m {m}: fused r512 emits 1 back-half launch");
+                assert_eq!(e.recs[0].sym, moe::tqd4_back_r512_symbol(false));
+            } else {
+                e.moe_experts(&rt, &mx, u64::from(m), 1 << 32, 1 << 33, false)
+                    .unwrap();
+                assert!(
+                    e.recs.iter().any(|x| x.sym == moe::TQD_H512_XCHG_Q8_SYMBOL),
+                    "m {m}: unfused fallback runs tqd_h512_xchg_q8_t256"
+                );
+            }
+            let got = route_launches + e.recs.len() as u32;
+            let want = layer_graph::moe_block_launches(eff, form, m) + e.mq3_added;
+            assert_eq!(got, want, "m {m} b {b} ({form:?}): launches {got} vs declared {want}");
+        }
     }
 
     #[test]

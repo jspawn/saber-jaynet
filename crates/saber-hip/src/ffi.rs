@@ -1007,9 +1007,17 @@ impl Lib {
         const HIP_LAUNCH_PARAM_BUFFER_SIZE: usize = 2;
         const HIP_LAUNCH_PARAM_END: usize = 3;
         let mut size = kernargs.len();
+        // A zero-argument kernel still needs a valid buffer address for
+        // ROCm's extra-parameter path. Rust's empty Vec can point at 0x1.
+        let mut empty = 0u64;
+        let buffer = if kernargs.is_empty() {
+            std::ptr::addr_of_mut!(empty).cast()
+        } else {
+            kernargs.as_mut_ptr().cast()
+        };
         let mut extra: [*mut c_void; 5] = [
             HIP_LAUNCH_PARAM_BUFFER_POINTER as *mut c_void,
-            kernargs.as_mut_ptr().cast(),
+            buffer,
             HIP_LAUNCH_PARAM_BUFFER_SIZE as *mut c_void,
             (&mut size as *mut usize).cast(),
             HIP_LAUNCH_PARAM_END as *mut c_void,

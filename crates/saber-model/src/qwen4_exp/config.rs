@@ -1028,9 +1028,9 @@ impl Qwen4ExpConfig {
         };
 
         // ---- quantization_config ------------------------------------------------------------
-        // QW4-WP1: Qwen4-35B-A3B ships BF16 (no `quantization_config`); the Flash-Next
-        // checkpoints are all quantized, so the key stays REQUIRED for `qwen4_exp`.
-        if family == ModelFamily::Qwen4Moe && top.optional("quantization_config").is_none() {
+        // QW4-WP1 / Flash-Next FITQ: unquantized BF16 and native FITQ checkpoints omit
+        // `quantization_config` (FITQ carries per-tensor quantization metadata in the `.fitq` header).
+        if top.optional("quantization_config").is_none() {
             cfg.quant = QuantConfig::Bf16;
         } else {
             let mut q = top.object("quantization_config")?;

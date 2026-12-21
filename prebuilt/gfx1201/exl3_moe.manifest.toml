@@ -2,15 +2,69 @@ schema_version = 1
 plugin = "exl3_moe"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/exl3_moe.hip"
-source_sha256 = "f90924539246ac2d267ba536372e4eb1ae01bdb6e62bfb7640b755224538eb0a"
+source_sha256 = "a4ab524f52b0ee39e4e8fd4dc727f7ae1c9b24f4bd0ccfa1060ea2f4e31e7cd4"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "e3bb139ad1d5f1cc8a92a691971706c53060f8fea3a96d556d18e5ef2de6c9f2"
+build_hash = "e1a96081bdd059c7af45365493d8344a00904c478920947ff9cba7273d70d0d1"
 hsaco = "exl3_moe.hsaco"
-hsaco_sha256 = "5fcd9f0b310dd33a0e3e67cc926715c21b47d0c387ffb20e3f3fee6caf360f72"
+hsaco_sha256 = "d138b0c958aac152a4427a35baef932e9bea51f00aaba80a728a9271f377f3d3"
 
 [[kernel]]
 name = "tqd4_dn_m16_nw4"
 symbol = "tqd4_dn_m16_nw4.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 4096
+private_segment_fixed_size = 0
+vgpr_count = 92
+sgpr_count = 62
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "recs"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "tab"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rows"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sx"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "y"
+
+[[kernel]]
+name = "tqd4_dn_m16_nw4_i512"
+symbol = "tqd4_dn_m16_nw4_i512.kd"
 kernarg_segment_size = 56
 kernarg_segment_align = 8
 group_segment_fixed_size = 4096
@@ -117,8 +171,116 @@ value_kind = "global_buffer"
 name = "y"
 
 [[kernel]]
+name = "tqd4_dn_m16_nw8_i512"
+symbol = "tqd4_dn_m16_nw8_i512.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 8192
+private_segment_fixed_size = 0
+vgpr_count = 92
+sgpr_count = 62
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "recs"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "tab"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rows"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sx"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "y"
+
+[[kernel]]
 name = "tqd4_dn_m32_nw4"
 symbol = "tqd4_dn_m32_nw4.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 4096
+private_segment_fixed_size = 0
+vgpr_count = 92
+sgpr_count = 62
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "recs"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "tab"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rows"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sx"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "y"
+
+[[kernel]]
+name = "tqd4_dn_m32_nw4_i512"
+symbol = "tqd4_dn_m32_nw4_i512.kd"
 kernarg_segment_size = 56
 kernarg_segment_align = 8
 group_segment_fixed_size = 4096
@@ -225,6 +387,60 @@ value_kind = "global_buffer"
 name = "y"
 
 [[kernel]]
+name = "tqd4_dn_m32_nw8_i512"
+symbol = "tqd4_dn_m32_nw8_i512.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 8192
+private_segment_fixed_size = 0
+vgpr_count = 92
+sgpr_count = 62
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "recs"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "tab"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rows"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sx"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "y"
+
+[[kernel]]
 name = "tqd4_dn_pf_nw4"
 symbol = "tqd4_dn_pf_nw4.kd"
 kernarg_segment_size = 56
@@ -279,8 +495,116 @@ value_kind = "global_buffer"
 name = "y"
 
 [[kernel]]
+name = "tqd4_dn_pf_nw4_i512"
+symbol = "tqd4_dn_pf_nw4_i512.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 4096
+private_segment_fixed_size = 0
+vgpr_count = 92
+sgpr_count = 62
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "recs"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "tab"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rows"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sx"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "y"
+
+[[kernel]]
 name = "tqd4_dn_pf_nw8"
 symbol = "tqd4_dn_pf_nw8.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 8192
+private_segment_fixed_size = 0
+vgpr_count = 92
+sgpr_count = 62
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "recs"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "tab"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rows"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sx"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "y"
+
+[[kernel]]
+name = "tqd4_dn_pf_nw8_i512"
+symbol = "tqd4_dn_pf_nw8_i512.kd"
 kernarg_segment_size = 56
 kernarg_segment_align = 8
 group_segment_fixed_size = 8192
@@ -441,8 +765,116 @@ value_kind = "global_buffer"
 name = "y"
 
 [[kernel]]
+name = "tqd4_gu_m16_nw4_i512"
+symbol = "tqd4_gu_m16_nw4_i512.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 20992
+private_segment_fixed_size = 0
+vgpr_count = 142
+sgpr_count = 60
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "recs"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "tab"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rows"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sx"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "y"
+
+[[kernel]]
 name = "tqd4_gu_m16_nw8"
 symbol = "tqd4_gu_m16_nw8.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 25088
+private_segment_fixed_size = 0
+vgpr_count = 142
+sgpr_count = 60
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "recs"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "tab"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rows"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sx"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "y"
+
+[[kernel]]
+name = "tqd4_gu_m16_nw8_i512"
+symbol = "tqd4_gu_m16_nw8_i512.kd"
 kernarg_segment_size = 56
 kernarg_segment_align = 8
 group_segment_fixed_size = 25088
@@ -549,8 +981,116 @@ value_kind = "global_buffer"
 name = "y"
 
 [[kernel]]
+name = "tqd4_gu_m32_nw4_i512"
+symbol = "tqd4_gu_m32_nw4_i512.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 20992
+private_segment_fixed_size = 0
+vgpr_count = 142
+sgpr_count = 60
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "recs"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "tab"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rows"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sx"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "y"
+
+[[kernel]]
 name = "tqd4_gu_m32_nw8"
 symbol = "tqd4_gu_m32_nw8.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 25088
+private_segment_fixed_size = 0
+vgpr_count = 142
+sgpr_count = 60
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "recs"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "tab"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rows"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sx"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "y"
+
+[[kernel]]
+name = "tqd4_gu_m32_nw8_i512"
+symbol = "tqd4_gu_m32_nw8_i512.kd"
 kernarg_segment_size = 56
 kernarg_segment_align = 8
 group_segment_fixed_size = 25088
@@ -657,8 +1197,116 @@ value_kind = "global_buffer"
 name = "y"
 
 [[kernel]]
+name = "tqd4_gu_pf_nw4_i512"
+symbol = "tqd4_gu_pf_nw4_i512.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 20992
+private_segment_fixed_size = 0
+vgpr_count = 142
+sgpr_count = 60
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "recs"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "tab"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rows"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sx"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "y"
+
+[[kernel]]
 name = "tqd4_gu_pf_nw8"
 symbol = "tqd4_gu_pf_nw8.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 25088
+private_segment_fixed_size = 0
+vgpr_count = 142
+sgpr_count = 60
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "recs"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "tab"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "rows"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "x"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "sx"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "sa"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "y"
+
+[[kernel]]
+name = "tqd4_gu_pf_nw8_i512"
+symbol = "tqd4_gu_pf_nw8_i512.kd"
 kernarg_segment_size = 56
 kernarg_segment_align = 8
 group_segment_fixed_size = 25088

@@ -168,13 +168,13 @@ impl MtpLaw {
         );
         // QW4-DFP-B2: `--fn-mtp-table` overrides the DFlash2 table (the width sweep); B3: under
         // `auto-df2` it is the MTP side's table, the DF2 side keeps its own
+        let cap = crate::flashnext::exec::wmax();
         let text = f
             .fn_mtp_table
             .clone()
             .filter(|_| !super::super::df2spec::auto(f))
-            .unwrap_or_else(|| super::super::df2spec::DF2_TABLE.to_owned());
+            .unwrap_or_else(|| super::super::df2spec::default_df2_table(cap).to_owned());
         let table = saber_sched::WidthByBatch::parse(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let cap = crate::flashnext::exec::wmax();
         ensure!(
             table.rows().iter().all(|r| r.1 <= cap),
             "QW4-DFP: a DFlash2 width past the verify cap ({cap} rows): {text}"
@@ -323,6 +323,22 @@ pub fn walk_slot(
     s: &saber_sched::SlotSampling,
 ) -> Walk {
     let (params, pen, _) = super::super::serve::row_req(s);
+    if let Some(forced) = s.forced.token() {
+        let lp = if params.logprobs.is_some() {
+            rows.first().and_then(|o| {
+                sampler
+                    .logprobs_at(&super::super::serve::device_row(o, &pen), &params, forced)
+                    .ok()
+            })
+        } else {
+            None
+        };
+        return Walk {
+            tokens: vec![forced],
+            lps: vec![lp],
+            dense: None,
+        };
+    }
     let d = &draft[..draft.len().min(rows.len().saturating_sub(1))];
     let draws = saber_engine::SlotDraws::new(std::sync::Arc::clone(sampler), params, s, d.to_vec());
     let am: Vec<u32> = rows.iter().map(|o| o.top[0].0).collect();
@@ -376,6 +392,25 @@ pub fn walk_tree_slot(
     s: &saber_sched::SlotSampling,
 ) -> (Walk, Vec<usize>) {
     let (params, pen, _) = super::super::serve::row_req(s);
+    if let Some(forced) = s.forced.token() {
+        let lp = if params.logprobs.is_some() {
+            rows.first().and_then(|o| {
+                sampler
+                    .logprobs_at(&super::super::serve::device_row(o, &pen), &params, forced)
+                    .ok()
+            })
+        } else {
+            None
+        };
+        return (
+            Walk {
+                tokens: vec![forced],
+                lps: vec![lp],
+                dense: None,
+            },
+            vec![0],
+        );
+    }
     let mut lps: Vec<Option<saber_serve::engine::SampledLogprobs>> = Vec::new();
     let mut decide = |row: usize, depth: usize, path: &[i64]| -> Option<(i64, bool)> {
         let row_out = rows.get(row)?;
@@ -754,7 +789,7 @@ pub(super) fn decode_df2(
         "QW4-DFP-A3: the DFlash2 loop runs b1 only (--fn-conc 1)"
     );
     let bucket = bucket_for(b);
-    let w = super::super::df2spec::A3_W;
+    let w = super::super::df2spec::A3_W.min(crate::flashnext::exec::wmax());
     let wu = w as usize;
     let want = n.saturating_sub(1) as usize;
     let mut res = Decoded {
@@ -1255,5 +1290,20 @@ mod tests {
         assert_eq!(get("ctx", 2, 4), vec![13, 6]);
         assert_eq!(get("rslot", 6, 8), vec![2, 3, 4, 8 + 3, 8 + 4, 8 + 5]);
         assert_eq!(get("p0v", 2, 8), vec![10, 3]);
+    }
+
+    #[test]
+    fn forced_step_overrides_walk_slot_and_ignores_drafts() {
+        let sm = std::sync::Arc::new(saber_serve::sampler::Sampler::new());
+        let mut s = saber_sched::SlotSampling::greedy();
+        s.forced = saber_serve::sampling::ForcedStep::Force(4242);
+        let rows = [
+            row(&[(5, 3.0), (1, 2.0)]),
+            row(&[(6, 3.0), (1, 2.0)]),
+        ];
+        let w = walk_slot(&sm, &rows, &[5], &s);
+        assert_eq!(w.tokens, vec![4242]);
+        assert_eq!(w.accepted(), 0);
+        assert_eq!(w.dense, None);
     }
 }

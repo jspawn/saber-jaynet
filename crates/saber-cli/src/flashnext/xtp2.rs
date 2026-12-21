@@ -29,7 +29,7 @@ use saber_mem::expert_tier::Placement;
 use saber_mem::flashnext_budget::geometry;
 use saber_mem::xtier::{
     record_layout, record_layout_exl3, record_layout_macaq, record_layout_nvfp4,
-    record_layout_tqd4, record_layout_tqdmix, XtierFormat, XtierHeader,
+    record_layout_tqd4, record_layout_tqdmix, record_layout_tqdmix_bpw, XtierFormat, XtierHeader,
 };
 
 use super::model::Owned;
@@ -283,15 +283,21 @@ impl XGeom {
         Self::of_fitq_tp(2)
     }
 
-    /// Native FITQ `TqdMix` expert geometry for `tp ∈ {1, 2}`.
+    /// Native FITQ `TqdMix` expert geometry for `tp ∈ {1, 2}` (default `max_bpw = 6`).
     #[must_use]
     pub fn of_fitq_tp(tp: u32) -> XGeom {
+        Self::of_fitq_tp_bpw(tp, 6)
+    }
+
+    /// Native FITQ `TqdMix` expert geometry for `tp ∈ {1, 2}` with stream slots sized for `max_bpw`.
+    #[must_use]
+    pub fn of_fitq_tp_bpw(tp: u32, max_bpw: u64) -> XGeom {
         let ih = if tp == 1 {
             u64::from(super::boot_geom().moe_inter)
         } else {
             xsplit::geo_inter_h()
         };
-        let (_, _, stride) = record_layout_tqdmix(xsplit::geo_hidden(), ih);
+        let (_, _, stride) = record_layout_tqdmix_bpw(xsplit::geo_hidden(), ih, max_bpw);
         let records = xsplit::geo_layers() * xsplit::geo_experts();
         XGeom {
             tp2: tp == 2,
@@ -302,14 +308,49 @@ impl XGeom {
         }
     }
 
+    /// Native FITQ `TqdMix` EP=2 whole-expert geometry (`experts / 2` whole experts per rank,
+    /// e.g. Flash-Next H=2560, I=640 where `rot_in=128` and `rot_out=128` stay 100% rank-local).
+    #[must_use]
+    pub fn of_fitq_ep() -> XGeom {
+        Self::of_fitq_ep_bpw(6)
+    }
+
+    /// Native FITQ `TqdMix` EP=2 whole-expert geometry with stream slots sized for `max_bpw`.
+    #[must_use]
+    pub fn of_fitq_ep_bpw(max_bpw: u64) -> XGeom {
+        let g = super::boot_geom();
+        let (_, _, stride) =
+            record_layout_tqdmix_bpw(u64::from(g.hidden), u64::from(g.moe_inter), max_bpw);
+        let local_experts = u64::from(g.experts) / 2;
+        let records = u64::from(g.layers) * local_experts;
+        XGeom {
+            tp2: false,
+            stride,
+            records,
+            entries: local_experts as usize + 1,
+            fmt: XtierFormat::TqdMix,
+        }
+    }
+
     /// Native EXL3 v2: TP=2 `Exl3` (tag-6) expert geometry directly from the boot geometry
     /// (zero `.xtier` file on disk).
     #[must_use]
     pub fn of_exl3() -> XGeom {
-        let (_, _, stride) = record_layout_exl3(xsplit::geo_hidden(), xsplit::geo_inter_h());
+        Self::of_exl3_tp(2)
+    }
+
+    /// Native EXL3 v2 `Exl3` (tag-6) expert geometry for `tp ∈ {1, 2}`.
+    #[must_use]
+    pub fn of_exl3_tp(tp: u32) -> XGeom {
+        let ih = if tp == 1 {
+            u64::from(super::boot_geom().moe_inter)
+        } else {
+            xsplit::geo_inter_h()
+        };
+        let (_, _, stride) = record_layout_exl3(xsplit::geo_hidden(), ih);
         let records = xsplit::geo_layers() * xsplit::geo_experts();
         XGeom {
-            tp2: true,
+            tp2: tp == 2,
             stride,
             records,
             entries: xsplit::geo_experts() as usize + 1,
@@ -326,26 +367,43 @@ impl XGeom {
     pub fn of_tp(f: &FnFlags, pack: &Path, tp: u32) -> anyhow::Result<XGeom> {
         // Option A native FITQ: directly derive TqdMix geometry without on-disk .xtier files.
         if saber_mem::fitq::is_fitq_source(pack) {
+            let max_bpw = saber_mem::fitq::resolve_fitq_target(pack)
+                .and_then(|(fp, _)| saber_mem::fitq::FitqFile::open(&fp).ok())
+                .map_or(6, |fq| if fq.routed_has_plain8() { 8 } else { 6 });
             if tp == 1 {
                 ensure!(
                     f.experts_fmt() == XtierFormat::TqdMix,
                     "native FITQ TP=1 boot requires --fn-experts-fmt tqdmix"
                 );
-                return Ok(XGeom::of_fitq_tp(1));
+                return Ok(XGeom::of_fitq_tp_bpw(1, max_bpw));
+            }
+            if !f.experts_tp2() && super::boot_geom().is_flashnext() {
+                ensure!(
+                    f.experts_fmt() == XtierFormat::TqdMix,
+                    "native FITQ Flash-Next EP=2 boot requires --fn-experts-fmt tqdmix"
+                );
+                return Ok(XGeom::of_fitq_ep_bpw(max_bpw));
             }
             ensure!(
                 f.experts_fmt() == XtierFormat::TqdMix && f.experts_tp2(),
                 "native FITQ boot requires --fn-experts-fmt tqdmix --fn-experts tp2"
             );
-            return Ok(XGeom::of_fitq_tp(2));
+            return Ok(XGeom::of_fitq_tp_bpw(2, max_bpw));
         }
-        // Native EXL3 v2: directly derive TP=2 Exl3 geometry without on-disk .xtier files.
+        // Native EXL3 v2: directly derive Exl3 geometry without on-disk .xtier files (`tp ∈ {1, 2}`).
         if saber_mem::exl3::is_exl3_source(pack) {
+            if tp == 1 {
+                ensure!(
+                    f.experts_fmt() == XtierFormat::Exl3,
+                    "native EXL3 TP=1 boot requires --fn-experts-fmt exl3"
+                );
+                return Ok(XGeom::of_exl3_tp(1));
+            }
             ensure!(
                 f.experts_fmt() == XtierFormat::Exl3 && f.experts_tp2(),
                 "native EXL3 boot requires --fn-experts-fmt exl3 --fn-experts tp2"
             );
-            return Ok(XGeom::of_exl3());
+            return Ok(XGeom::of_exl3_tp(2));
         }
         // FN150: an NVFP4 boot reads both ranks' v2 headers (format, 48 layers, the 676-page
         // stride); the MXFP4 default stays FN2's constants (the worker checks the tag)
@@ -452,8 +510,13 @@ impl XGeom {
                  on the generic-by-code tqdmix bodies (each record's code / unit from its meta), the tqd4 route \
                  otherwise"
             } else if self.fmt == XtierFormat::Exl3 {
-                "; EXL3-v2: native EXL3 trellis tp2 halves (tag 6; mul1/mcg/3inst in-register decode + fused \
-                 had128*suh/svh + fused P2P AR) on exl3_moe / exl3_moe_back bodies"
+                if self.tp2 {
+                    "; EXL3-v2: native EXL3 trellis tp2 halves (tag 6; mul1/mcg/3inst in-register decode + fused \
+                     had128*suh/svh + fused P2P AR) on exl3_moe / exl3_moe_back bodies"
+                } else {
+                    "; EXL3-v2: native EXL3 trellis tp1 full experts (tag 6; mul1/mcg/3inst in-register decode + fused \
+                     had128*suh/svh) on exl3_moe / exl3_moe_back i512 bodies"
+                }
             } else if self.fmt == XtierFormat::TqdT4 {
                 "; TQD-B: tqd t4 tp2 halves on tqd4's bodies (in-register trellis decode, int8 rotated \
                  activations, the inverse rotations in the glue), the shared expert on MACFN5's int4 \
@@ -546,15 +609,20 @@ pub fn macaq_refusals(f: &FnFlags, tp: u32) -> Vec<String> {
     let mut v = Vec::new();
     if f.tqd_family() {
         // TQD-B: the tqd4 route = MACFN5's shared expert + the tqd4 bodies (TQD-D: fused by default).
-        // Native FITQ TqdMix supports both TP=2 and TP=1.
-        let allow_tp1 = tp == 1 && f.experts_fmt() == XtierFormat::TqdMix;
+        // Native FITQ TqdMix and EXL3 v2 support both TP=2 and TP=1; Flash-Next EP=2 (`H=2560, I=640`)
+        // is supported for TqdMix.
+        let allow_tp1 =
+            tp == 1 && matches!(f.experts_fmt(), XtierFormat::TqdMix | XtierFormat::Exl3);
+        let allow_ep_fn = tp == 2
+            && f.experts_fmt() == XtierFormat::TqdMix
+            && super::boot_geom().is_flashnext();
         if tp != 2 && !allow_tp1 {
             v.push("TP=1 (the tqd4 tier is tp2 half records; --tp 2 only)".to_string());
         }
         if f.fn_one_process {
             v.push("the one-process form (--fn-one-process; the worker form only)".to_string());
         }
-        if !allow_tp1 && !f.experts_tp2() {
+        if !allow_tp1 && !allow_ep_fn && !f.experts_tp2() {
             v.push(
                 "--fn-experts ep (the tqd4 tier is tp2 half records: --fn-experts tp2)".to_string(),
             );
@@ -633,7 +701,9 @@ pub fn macaq_refusals(f: &FnFlags, tp: u32) -> Vec<String> {
 
 /// Refuse a tp2 boot where it cannot run (FN80b-2's arm: TP=2, the worker form).
 pub fn check(f: &FnFlags, tp: u32) -> anyhow::Result<()> {
-    if !f.experts_tp2() || (tp == 1 && f.experts_fmt() == XtierFormat::TqdMix) {
+    if !f.experts_tp2()
+        || (tp == 1 && matches!(f.experts_fmt(), XtierFormat::TqdMix | XtierFormat::Exl3))
+    {
         return Ok(());
     }
     ensure!(tp == 2, "--fn-experts tp2 is a TP=2 form (--tp 2)");
@@ -847,6 +917,19 @@ pub fn shared_macaq_halves_from_exl3(
     st: &Stream,
     rank: u32,
 ) -> anyhow::Result<Vec<[u64; 6]>> {
+    shared_macaq_from_exl3_tp(exl3, o, hip, st, rank, 2)
+}
+
+/// Native EXL3 v2: build rank `rank`'s MACaQ int4 shared-expert records (`tp ∈ {1, 2}`) across all
+/// layers in parallel directly from the EXL3 checkpoint and upload to VRAM.
+pub fn shared_macaq_from_exl3_tp(
+    exl3: &std::sync::Arc<saber_mem::exl3::Exl3Ckpt>,
+    o: &mut Owned,
+    hip: &HipThread,
+    st: &Stream,
+    rank: u32,
+    tp: u32,
+) -> anyhow::Result<Vec<[u64; 6]>> {
     let g = super::boot_geom();
     let nl = g.layers;
     let h = g.hidden;
@@ -867,7 +950,7 @@ pub fn shared_macaq_halves_from_exl3(
                 scope.spawn(move || -> anyhow::Result<Vec<LayerShq>> {
                     let mut out = Vec::with_capacity(ch.len());
                     for &l in ch {
-                        let (rec, sub) = ck.build_macaq_shq_half(l, rank, h, inter, experts)?;
+                        let (rec, sub) = ck.build_macaq_shq_shard(l, rank, tp, h, inter, experts)?;
                         out.push((l, rec, sub));
                     }
                     Ok(out)
@@ -1391,8 +1474,56 @@ mod tests {
         assert!(xg.tp2);
         assert!(xg.line().contains("EXL3-v2"));
 
+        // TP=1 native EXL3 v2 resolution
+        let f1 = fnx(&[]).with_experts_fmt_of_tp(dir, 1);
+        assert_eq!(f1.fn_experts, "ep");
+        assert_eq!(f1.fn_experts_fmt, "exl3");
+        assert_eq!(f1.experts_fmt(), XtierFormat::Exl3);
+        assert!(f1.tqd_family());
+        assert!(f1.macaq_shared());
+        assert!(
+            macaq_refusals(&f1, 1).is_empty(),
+            "{:?}",
+            macaq_refusals(&f1, 1)
+        );
+        assert!(check(&f1, 1).is_ok());
+
+        let xg1 = XGeom::of_tp(&f1, dir, 1).unwrap();
+        assert_eq!(xg1.fmt, XtierFormat::Exl3);
+        assert!(!xg1.tp2);
+        assert_eq!(xg1.records, xg.records);
+        assert!(xg1.stride > xg.stride);
+
         assert!(super::super::vision::has_vision(dir));
         let (vw, va) = super::super::vision::demand(dir, 0, 16_384).unwrap();
         assert!(vw > 800_000_000 && va > 0, "vision demand: ({vw}, {va})");
+    }
+
+    #[test]
+    fn exl3_tp1_flags_and_refusals_accepted() {
+        let f1 = fnx(&[
+            "--fn-experts",
+            "ep",
+            "--fn-experts-fmt",
+            "exl3",
+            "--fn-trunk",
+            "w8i-hc8-head",
+            "--fn-i8r-rot",
+            "had128",
+            "--fn-ple-fmt",
+            "exl3",
+        ]);
+        assert_eq!(f1.experts_fmt(), XtierFormat::Exl3);
+        assert!(f1.tqd_family());
+        assert!(f1.macaq_shared());
+        assert!(
+            macaq_refusals(&f1, 1).is_empty(),
+            "exl3 TP=1 refused: {:?}",
+            macaq_refusals(&f1, 1)
+        );
+        assert!(check(&f1, 1).is_ok());
+        assert_eq!(saber_kernels::moe::exl3_back_gut_i512(1), 16);
+        assert_eq!(saber_kernels::moe::exl3_back_gut_i512(8), 8);
+        assert_eq!(saber_kernels::moe::exl3_back_gut_i512(32), 4);
     }
 }

@@ -100,13 +100,12 @@ fn a_mixed_identity_is_refused_by_name() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("vision_config.model_type"), "{e}");
-    // A Flash-Next config still REQUIRES its quantization_config.
+    // A Flash-Next config without quantization_config (BF16 / native FITQ) parses as QuantConfig::Bf16.
     let mut v: Value = serde_json::from_str(QUARK).unwrap();
     v.as_object_mut().unwrap().remove("quantization_config");
-    let e = Qwen4ExpConfig::from_config_json(&v.to_string())
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("quantization_config"), "{e}");
+    let fn_bf16 = Qwen4ExpConfig::from_config_json(&v.to_string()).unwrap();
+    assert_eq!(fn_bf16.family, ModelFamily::Qwen4Exp);
+    assert!(matches!(fn_bf16.quant, QuantConfig::Bf16));
 }
 
 /// Every tensor pattern the geometry predicts, against a `shapes.json` map.

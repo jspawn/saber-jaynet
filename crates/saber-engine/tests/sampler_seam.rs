@@ -58,6 +58,7 @@ fn sampling(params: SamplingParams, step: u64, choice: u32) -> SlotSampling {
         step_index: step,
         position: step,
         penalties: None,
+        ..SlotSampling::default()
     }
 }
 
@@ -278,6 +279,7 @@ fn a_penalty_list_wider_than_the_seam_is_read_densely() {
             step_index: 0,
             position: 0,
             penalties: Some(history),
+            ..SlotSampling::default()
         },
     );
     assert_eq!(out.seqs[0].tokens.len(), 1);
@@ -318,6 +320,7 @@ fn a_penalised_row_inside_the_seam_is_sampled_through_it() {
             step_index: 0,
             position: 0,
             penalties: Some(history),
+            ..SlotSampling::default()
         },
     );
     assert_eq!(out.seqs[0].tokens.len(), 1);
@@ -626,4 +629,39 @@ fn logprobs_come_back_for_every_committed_token_at_width_five() {
         0,
         "not one step declined to report its prefix"
     );
+}
+
+/// `ForcedStep::Force(id)` overrides both greedy (`temperature = 0`) and sampled
+/// (`temperature > 0`) rows without running the drafter.
+#[test]
+fn forced_token_overrides_greedy_and_sampled_rows() {
+    use saber_serve::sampling::ForcedStep;
+
+    let mut oracle = saber_engine::RecordedDrafter::new(5, 5);
+    oracle.record(SeqId(1), vec![10, 11, 12, 13, 14]);
+    let mut exec = RealExecutor::with_drafter(
+        NullForward::with_widths(&[PREFILL], BATCHES, &[1, 5], 8),
+        Box::new(oracle),
+    );
+    admit(&mut exec, 1);
+
+    let mut prefill_sampling = sampling(greedy_params(), 0, 0);
+    prefill_sampling.forced = ForcedStep::Force(777);
+    let out = run_prefill(&mut exec, 1, prefill_sampling);
+    assert_eq!(out.seqs[0].tokens, vec![777]);
+
+    let mut decode_sampling = sampling(prod_params(Some(42)), 1, 0);
+    decode_sampling.forced = ForcedStep::Force(888);
+    let mut slot = decode_slot(1, &[777], PROMPT as u32, decode_sampling);
+    slot.verify_width = 4;
+    let out = exec.execute(&StepBatch {
+        phase: Phase::Decode,
+        bucket: Bucket::decode(1, 5, 8192, true),
+        step_index: 1,
+        slots: std::slice::from_ref(&slot),
+        padded_slots: 0,
+    });
+    assert_eq!(out.seqs[0].tokens, vec![888]);
+    assert_eq!(out.seqs[0].draft_tokens, 0);
+    assert_eq!(out.seqs[0].accepted_tokens, 0);
 }

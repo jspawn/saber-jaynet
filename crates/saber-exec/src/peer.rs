@@ -25,21 +25,22 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use saber_hip::IpcMemHandle;
 
 use crate::error::{Error, Result};
 
-/// Whether single-process dual-GPU TP=2 (`SABER_ONE_PROC=1|true|on|yes`) was requested via env.
+/// Single-process dual-GPU TP=2 is the default. Set `SABER_ONE_PROC=0` for separate ranks.
 ///
 /// Shared across Flash-Next (Qwen4), Dense 27B, and Inkling so every engine honors one uniform
 /// single-process switch over [`one_proc_pair`] + direct UVA P2P pointers.
 #[must_use]
 pub fn one_proc_requested() -> bool {
-    std::env::var("SABER_ONE_PROC").is_ok_and(|v| {
+    std::env::var("SABER_ONE_PROC").map_or(true, |v| {
         let s = v.trim();
         s == "1"
             || s.eq_ignore_ascii_case("true")
@@ -58,7 +59,7 @@ pub fn one_proc_pair() -> (Arc<dyn IpcExchange>, Arc<dyn IpcExchange>) {
 /// How long a rendezvous waits before deciding the peer is not coming.
 ///
 /// A rendezvous that blocks forever is the same bug as a kernel that spins forever, moved to the
-/// host. Every wait in this module is bounded.
+/// host. Serving uses a longer budget and a separate idle wait for engine.step.
 pub const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What one rank publishes to the other, and what it needs back.
@@ -105,6 +106,10 @@ pub trait IpcExchange: Send + Sync {
     /// # Errors
     /// The transport, or a peer answering a frame this call did not ask for.
     fn xchg_bytes(&self, name: &str, mine: &[u8]) -> Result<Vec<u8>>;
+    /// Move an already encoded frame directly to a local peer.
+    fn xchg_owned(&self, name: &'static str, mine: Vec<u8>) -> Result<Vec<u8>> {
+        self.xchg_bytes(name, &mine)
+    }
     /// Both ranks reach `tag` before either returns from it.
     fn rendezvous(&self, tag: &str) -> Result<()>;
     /// Whether both ranks run inside the same OS process (`ThreadPairExchange`), where
@@ -208,11 +213,25 @@ impl std::fmt::Debug for RankPeer {
 
 /// What crosses the channel. Keyed by name so a mis-ordered exchange is caught rather than
 /// silently pairing a scratch handle with a flags handle.
-#[derive(Debug)]
 enum Msg {
     Handle(String, IpcMemHandle),
     Digest(String, u64),
     Bytes(String, Vec<u8>),
+    Frame(std::borrow::Cow<'static, str>, Vec<u8>),
+    Phase(String),
+}
+
+// Never format payloads on the failure path (shards can be many MiB).
+impl std::fmt::Debug for Msg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Handle(n, _) => write!(f, "handle {n}"),
+            Self::Digest(n, _) => write!(f, "digest {n}"),
+            Self::Phase(n) => write!(f, "phase {n}"),
+            Self::Bytes(n, v) => write!(f, "bytes {n} ({} B)", v.len()),
+            Self::Frame(n, v) => write!(f, "frame {n} ({} B)", v.len()),
+        }
+    }
 }
 
 /// Two ranks as two OS threads in one process.
@@ -223,9 +242,9 @@ enum Msg {
 /// assumes and because a same-process pointer would test nothing.
 pub struct ThreadPairExchange {
     rank: u32,
-    tx: Sender<Msg>,
+    tx: SyncSender<Msg>,
+    failed: Arc<AtomicBool>,
     rx: Mutex<Receiver<Msg>>,
-    barrier: Arc<Barrier>,
     timeout: Option<Duration>,
 }
 
@@ -236,8 +255,8 @@ impl ThreadPairExchange {
         Self::pair_with_timeout(RENDEZVOUS_TIMEOUT)
     }
 
-    /// Build both ends with no receive timeout — for long-lived single-process serving where
-    /// rank 1 may idle indefinitely between HTTP requests and wakes immediately on peer exit.
+    /// Serving pair. Only the legacy engine follower can idle indefinitely between
+    /// requests. FlashNext supplies a heartbeat every minute.
     #[must_use]
     pub fn pair_unbounded() -> (ThreadPairExchange, ThreadPairExchange) {
         Self::pair_inner(None)
@@ -251,32 +270,67 @@ impl ThreadPairExchange {
     }
 
     fn pair_inner(timeout: Option<Duration>) -> (ThreadPairExchange, ThreadPairExchange) {
-        let (tx0, rx1) = std::sync::mpsc::channel();
-        let (tx1, rx0) = std::sync::mpsc::channel();
-        let barrier = Arc::new(Barrier::new(2));
+        // A peer can post the next call before we consume the current one.
+        // Two outstanding frames are sufficient even under maximal skew.
+        let failed = Arc::new(AtomicBool::new(false));
+        let (tx0, rx1) = std::sync::mpsc::sync_channel(2);
+        let (tx1, rx0) = std::sync::mpsc::sync_channel(2);
         (
             ThreadPairExchange {
                 rank: 0,
                 tx: tx0,
+                failed: Arc::clone(&failed),
                 rx: Mutex::new(rx0),
-                barrier: Arc::clone(&barrier),
                 timeout,
             },
             ThreadPairExchange {
                 rank: 1,
                 tx: tx1,
+                failed,
                 rx: Mutex::new(rx1),
-                barrier,
                 timeout,
             },
         )
     }
 
-    fn recv(&self, want: &str) -> Result<Msg> {
+    fn send(&self, msg: Msg) -> Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(Error::Refused(
+                "peer session failed, refusing stale messages".into(),
+            ));
+        }
+        self.tx
+            .try_send(msg)
+            .inspect_err(|_| self.failed.store(true, Ordering::Release))
+            .map_err(|e| Error::Refused(format!("rank {}: peer send failed: {e}", self.rank)))
+    }
+
+    fn frame(
+        &self,
+        name: &str,
+        key: std::borrow::Cow<'static, str>,
+        mine: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        self.send(Msg::Frame(key, mine))?;
+        match self.recv(name, name == "engine.step")? {
+            Msg::Frame(got, v) if got == name => Ok(v),
+            other => Err(Error::Refused(format!(
+                "rank {}: expected frame {name}, received {other:?}",
+                self.rank
+            ))),
+        }
+    }
+
+    fn recv(&self, want: &str, idle: bool) -> Result<Msg> {
         let rx = self.rx.lock().map_err(|_| {
             Error::Refused("the peer exchange receiver was poisoned by a panicking rank".to_owned())
         })?;
-        match self.timeout {
+        let timeout = match (self.timeout, self.rank, idle) {
+            (None, 1, true) => None,
+            (None, _, _) => Some(Duration::from_secs(300)),
+            (other, _, _) => other,
+        };
+        match timeout {
             Some(to) => rx.recv_timeout(to).map_err(|e| {
                 Error::Refused(format!(
                     "rank {}: waiting for the peer's `{want}` timed out after {to:?} ({e})",
@@ -290,6 +344,7 @@ impl ThreadPairExchange {
                 ))
             }),
         }
+        .inspect_err(|_| self.failed.store(true, Ordering::Release))
     }
 }
 
@@ -307,10 +362,8 @@ impl IpcExchange for ThreadPairExchange {
     }
 
     fn swap_handle(&self, name: &str, mine: IpcMemHandle) -> Result<IpcMemHandle> {
-        self.tx
-            .send(Msg::Handle(name.to_owned(), mine))
-            .map_err(|_| Error::Refused(format!("rank {}: the peer is gone", self.rank)))?;
-        match self.recv(name)? {
+        self.send(Msg::Handle(name.to_owned(), mine))?;
+        match self.recv(name, false)? {
             Msg::Handle(got, h) if got == name => Ok(h),
             Msg::Handle(got, _) => Err(Error::Refused(format!(
                 "rank {}: asked the peer for `{name}` and got `{got}`; the two ranks are \
@@ -321,6 +374,12 @@ impl IpcExchange for ThreadPairExchange {
                 "rank {}: asked the peer for handle `{name}` and got digest `{got}`",
                 self.rank
             ))),
+            Msg::Frame(got, _) => Err(Error::Refused(format!(
+                "expected {name}, received frame {got}"
+            ))),
+            Msg::Phase(got) => Err(Error::Refused(format!(
+                "expected {name}, received phase {got}"
+            ))),
             Msg::Bytes(got, _) => Err(Error::Refused(format!(
                 "rank {}: asked the peer for handle `{name}` and got bytes `{got}`",
                 self.rank
@@ -329,10 +388,8 @@ impl IpcExchange for ThreadPairExchange {
     }
 
     fn swap_digest(&self, name: &str, mine: u64) -> Result<u64> {
-        self.tx
-            .send(Msg::Digest(name.to_owned(), mine))
-            .map_err(|_| Error::Refused(format!("rank {}: the peer is gone", self.rank)))?;
-        match self.recv(name)? {
+        self.send(Msg::Digest(name.to_owned(), mine))?;
+        match self.recv(name, false)? {
             Msg::Digest(got, v) if got == name => Ok(v),
             Msg::Digest(got, _) => Err(Error::Refused(format!(
                 "rank {}: asked the peer for `{name}` and got `{got}`",
@@ -342,6 +399,12 @@ impl IpcExchange for ThreadPairExchange {
                 "rank {}: asked the peer for digest `{name}` and got handle `{got}`",
                 self.rank
             ))),
+            Msg::Frame(got, _) => Err(Error::Refused(format!(
+                "expected {name}, received frame {got}"
+            ))),
+            Msg::Phase(got) => Err(Error::Refused(format!(
+                "expected {name}, received phase {got}"
+            ))),
             Msg::Bytes(got, _) => Err(Error::Refused(format!(
                 "rank {}: asked the peer for digest `{name}` and got bytes `{got}`",
                 self.rank
@@ -350,10 +413,8 @@ impl IpcExchange for ThreadPairExchange {
     }
 
     fn swap_bytes(&self, name: &str, mine: &[u8]) -> Result<Vec<u8>> {
-        self.tx
-            .send(Msg::Bytes(name.to_owned(), mine.to_vec()))
-            .map_err(|_| Error::Refused(format!("rank {}: the peer is gone", self.rank)))?;
-        match self.recv(name)? {
+        self.send(Msg::Bytes(name.to_owned(), mine.to_vec()))?;
+        match self.recv(name, false)? {
             Msg::Bytes(got, v) if got == name => {
                 if v.len() != mine.len() {
                     return Err(Error::Refused(format!(
@@ -374,26 +435,22 @@ impl IpcExchange for ThreadPairExchange {
     }
 
     fn xchg_bytes(&self, name: &str, mine: &[u8]) -> Result<Vec<u8>> {
-        // A channel carries a `Vec` whatever its length, so the only thing `swap_bytes` adds over
-        // this one is the symmetry CHECK — and that is exactly what an asymmetric frame drops.
-        self.tx
-            .send(Msg::Bytes(name.to_owned(), mine.to_vec()))
-            .map_err(|_| Error::Refused(format!("rank {}: the peer is gone", self.rank)))?;
-        match self.recv(name)? {
-            Msg::Bytes(got, v) if got == name => Ok(v),
+        self.frame(name, name.to_owned().into(), mine.to_vec())
+    }
+
+    fn xchg_owned(&self, name: &'static str, mine: Vec<u8>) -> Result<Vec<u8>> {
+        self.frame(name, name.into(), mine)
+    }
+
+    fn rendezvous(&self, tag: &str) -> Result<()> {
+        self.send(Msg::Phase(tag.to_owned()))?;
+        match self.recv(tag, false)? {
+            Msg::Phase(got) if got == tag => Ok(()),
             other => Err(Error::Refused(format!(
-                "rank {}: asked the peer for bytes `{name}` and got {other:?}",
+                "rank {}: expected phase {tag}, received {other:?}",
                 self.rank
             ))),
         }
-    }
-
-    fn rendezvous(&self, _tag: &str) -> Result<()> {
-        // `Barrier` has no timed form. It is safe here because every other wait in this module is
-        // bounded, so a rank that is going to fail fails at a timed step and drops its channel,
-        // which unblocks the peer's next `recv` with an error rather than leaving it here.
-        self.barrier.wait();
-        Ok(())
     }
 }
 
@@ -420,10 +477,23 @@ pub struct TcpExchange {
 impl TcpExchange {
     /// Rank 0: listen on `127.0.0.1:port` and accept the peer.
     pub fn accept(listener: &TcpListener, timeout: Duration) -> Result<TcpExchange> {
-        let (stream, _) = listener
-            .accept()
-            .map_err(|e| Error::Refused(format!("rank 0: accepting the peer: {e}")))?;
-        Self::wrap(0, stream, timeout)
+        let start = std::time::Instant::now();
+        let err = |e| Error::Refused(format!("rank 0: accepting the peer: {e}"));
+        listener.set_nonblocking(true).map_err(err)?;
+        let result = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break Self::wrap(0, stream, timeout),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if start.elapsed() >= timeout {
+                        break Err(Error::Refused("rank 0: peer accept timed out".into()));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => break Err(err(e)),
+            }
+        };
+        listener.set_nonblocking(false).map_err(err)?;
+        result
     }
 
     /// Rank 1: connect to the port rank 0 is listening on.
@@ -466,39 +536,55 @@ impl TcpExchange {
             .map_err(|e| Error::Refused(format!("rank {}: setting read timeout: {e}", self.rank)))
     }
 
+    fn read_name(s: &mut TcpStream, kind: u8, name: &str) -> Result<()> {
+        let io = |e| Error::Refused(format!("reading header for {name}: {e}"));
+        let mut head = [0; 5];
+        s.read_exact(&mut head).map_err(io)?;
+        let len = u32::from_le_bytes(head[1..].try_into().unwrap()) as usize;
+        if head[0] != kind || len != name.len() {
+            return Err(Error::Refused(format!(
+                "expected {name} kind {kind}, received kind {} name length {len}",
+                head[0]
+            )));
+        }
+        let mut buf = [0; 128];
+        for chunk in name.as_bytes().chunks(buf.len()) {
+            s.read_exact(&mut buf[..chunk.len()]).map_err(io)?;
+            if &buf[..chunk.len()] != chunk {
+                return Err(Error::Refused(format!(
+                    "peer operation differs from {name}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// One frame: a kind byte, a length-prefixed name, then the payload.
     fn exchange(&self, kind: u8, name: &str, payload: &[u8], want: usize) -> Result<Vec<u8>> {
         let mut s = self.stream.lock().map_err(|_| {
             Error::Refused("the peer socket was poisoned by a panicking rank".to_owned())
         })?;
-        let mut frame = Vec::with_capacity(5 + name.len() + payload.len());
-        frame.push(kind);
-        frame.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        frame.extend_from_slice(name.as_bytes());
-        frame.extend_from_slice(payload);
-        let io = |e: std::io::Error, what: &str| {
-            Error::Refused(format!("rank {}: {what} `{name}`: {e}", self.rank))
-        };
-        s.write_all(&frame).map_err(|e| io(e, "sending"))?;
-        s.flush().map_err(|e| io(e, "flushing"))?;
+        let result = (|| {
+            let mut frame = Vec::with_capacity(5 + name.len() + payload.len());
+            frame.push(kind);
+            frame.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            frame.extend_from_slice(name.as_bytes());
+            frame.extend_from_slice(payload);
+            let io = |e: std::io::Error, what: &str| {
+                Error::Refused(format!("rank {}: {what} `{name}`: {e}", self.rank))
+            };
+            s.write_all(&frame).map_err(|e| io(e, "sending"))?;
+            s.flush().map_err(|e| io(e, "flushing"))?;
 
-        let mut head = [0u8; 5];
-        s.read_exact(&mut head).map_err(|e| io(e, "waiting for"))?;
-        let got_len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
-        let mut got_name = vec![0u8; got_len];
-        s.read_exact(&mut got_name).map_err(|e| io(e, "reading"))?;
-        let mut body = vec![0u8; want];
-        s.read_exact(&mut body).map_err(|e| io(e, "reading"))?;
-        if head[0] != kind || got_name != name.as_bytes() {
-            return Err(Error::Refused(format!(
-                "rank {}: asked the peer for `{name}` (kind {kind}) and got `{}` (kind {}); the \
-                 two ranks are exchanging in different orders",
-                self.rank,
-                String::from_utf8_lossy(&got_name),
-                head[0]
-            )));
+            Self::read_name(&mut s, kind, name)?;
+            let mut body = vec![0u8; want];
+            s.read_exact(&mut body).map_err(|e| io(e, "reading"))?;
+            Ok(body)
+        })();
+        if result.is_err() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
         }
-        Ok(body)
+        result
     }
 }
 
@@ -556,17 +642,23 @@ impl IpcExchange for TcpExchange {
         let io = |e: std::io::Error, what: &str| {
             Error::Refused(format!("rank {}: {what} `{name}` bytes: {e}", self.rank))
         };
-        let mut got = vec![0u8; mine.len()];
-        if self.rank == 0 {
-            s.write_all(mine).map_err(|e| io(e, "sending"))?;
-            s.flush().map_err(|e| io(e, "flushing"))?;
-            s.read_exact(&mut got).map_err(|e| io(e, "reading"))?;
-        } else {
-            s.read_exact(&mut got).map_err(|e| io(e, "reading"))?;
-            s.write_all(mine).map_err(|e| io(e, "sending"))?;
-            s.flush().map_err(|e| io(e, "flushing"))?;
+        let result = (|| {
+            let mut got = vec![0u8; mine.len()];
+            if self.rank == 0 {
+                s.write_all(mine).map_err(|e| io(e, "sending"))?;
+                s.flush().map_err(|e| io(e, "flushing"))?;
+                s.read_exact(&mut got).map_err(|e| io(e, "reading"))?;
+            } else {
+                s.read_exact(&mut got).map_err(|e| io(e, "reading"))?;
+                s.write_all(mine).map_err(|e| io(e, "sending"))?;
+                s.flush().map_err(|e| io(e, "flushing"))?;
+            }
+            Ok(got)
+        })();
+        if result.is_err() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
         }
-        Ok(got)
+        result
     }
 
     fn xchg_bytes(&self, name: &str, mine: &[u8]) -> Result<Vec<u8>> {
@@ -581,48 +673,56 @@ impl IpcExchange for TcpExchange {
         let io = |e: std::io::Error, what: &str| {
             Error::Refused(format!("rank {}: {what} `{name}` bytes: {e}", self.rank))
         };
-        let mut frame = Vec::with_capacity(9 + name.len() + mine.len());
-        frame.push(KIND_XCHG);
-        frame.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        frame.extend_from_slice(name.as_bytes());
-        frame.extend_from_slice(&(mine.len() as u32).to_le_bytes());
-        frame.extend_from_slice(mine);
-        let read_theirs = |s: &mut std::net::TcpStream| -> Result<Vec<u8>> {
-            let mut head = [0u8; 5];
-            s.read_exact(&mut head).map_err(|e| io(e, "waiting for"))?;
-            let name_len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
-            let mut got_name = vec![0u8; name_len];
-            s.read_exact(&mut got_name).map_err(|e| io(e, "reading"))?;
-            let mut len = [0u8; 4];
-            s.read_exact(&mut len).map_err(|e| io(e, "reading"))?;
-            if head[0] != KIND_XCHG || got_name != name.as_bytes() {
-                return Err(Error::Refused(format!(
-                    "rank {}: asked the peer for `{name}` (kind {KIND_XCHG}) and got `{}` (kind \
-                     {}); the two ranks are exchanging in different orders",
-                    self.rank,
-                    String::from_utf8_lossy(&got_name),
-                    head[0]
-                )));
+        let result = (|| {
+            let limit = match name {
+                "fn117b.line" | "fn117b.cmdline" => 4096,
+                "fn.cmd" if self.rank == 0 => 8,
+                "fn.pick2" => mine.len(),
+                _ => 256 << 20,
+            };
+            if mine.len() > 256 << 20 {
+                return Err(Error::Refused(format!("{name}: outbound frame too large")));
             }
-            let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
-            s.read_exact(&mut body).map_err(|e| io(e, "reading"))?;
-            Ok(body)
-        };
-        if self.rank == 0 {
-            s.write_all(&frame).map_err(|e| io(e, "sending"))?;
-            s.flush().map_err(|e| io(e, "flushing"))?;
-            read_theirs(&mut s)
-        } else {
-            let got = read_theirs(&mut s)?;
-            s.write_all(&frame).map_err(|e| io(e, "sending"))?;
-            s.flush().map_err(|e| io(e, "flushing"))?;
-            Ok(got)
+            let mut frame = Vec::with_capacity(9 + name.len() + mine.len());
+            frame.push(KIND_XCHG);
+            frame.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            frame.extend_from_slice(name.as_bytes());
+            frame.extend_from_slice(&(mine.len() as u32).to_le_bytes());
+            frame.extend_from_slice(mine);
+            let read_theirs = |s: &mut std::net::TcpStream| -> Result<Vec<u8>> {
+                Self::read_name(s, KIND_XCHG, name)?;
+                let mut len = [0u8; 4];
+                s.read_exact(&mut len).map_err(|e| io(e, "reading"))?;
+                let n = u32::from_le_bytes(len) as usize;
+                if n > limit {
+                    return Err(Error::Refused(format!(
+                        "{name}: peer frame {n} exceeds {limit}"
+                    )));
+                }
+                let mut body = vec![0u8; n];
+                s.read_exact(&mut body).map_err(|e| io(e, "reading"))?;
+                Ok(body)
+            };
+            if self.rank == 0 {
+                s.write_all(&frame).map_err(|e| io(e, "sending"))?;
+                s.flush().map_err(|e| io(e, "flushing"))?;
+                read_theirs(&mut s)
+            } else {
+                let got = read_theirs(&mut s)?;
+                s.write_all(&frame).map_err(|e| io(e, "sending"))?;
+                s.flush().map_err(|e| io(e, "flushing"))?;
+                Ok(got)
+            }
+        })();
+        if result.is_err() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
         }
+        result
     }
 
     fn rendezvous(&self, tag: &str) -> Result<()> {
         // A swap IS a rendezvous: neither side returns until both have sent.
-        self.swap_digest(tag, 0).map(|_| ())
+        self.exchange(4, tag, &[], 0).map(|_| ())
     }
 }
 
@@ -819,5 +919,77 @@ mod tests {
             .expect_err("no peer is answering");
         assert!(err.to_string().contains("timed out"), "{err}");
         assert!(started.elapsed() >= short);
+    }
+
+    #[test]
+    fn phase_mismatch_disconnect_and_timeout_fail() {
+        let (a, b) = ThreadPairExchange::pair();
+        let t = std::thread::spawn(move || b.rendezvous("drop"));
+        let err = a.rendezvous("boot").unwrap_err().to_string();
+        assert!(err.contains("boot") && err.contains("drop"));
+        assert!(t.join().unwrap().is_err());
+        let (a, b) = ThreadPairExchange::pair();
+        let t = std::thread::spawn(move || b.xchg_bytes("boot", &[]));
+        assert!(a.rendezvous("boot").is_err());
+        assert!(t.join().unwrap().is_err());
+        let (a, b) = ThreadPairExchange::pair_with_timeout(Duration::from_millis(20));
+        assert!(a
+            .rendezvous("hung")
+            .unwrap_err()
+            .to_string()
+            .contains("timed out"));
+        assert!(
+            b.rendezvous("hung").is_err(),
+            "must not consume timed-out phase"
+        );
+        let (a, b) = ThreadPairExchange::pair();
+        drop(b);
+        assert!(a.rendezvous("gone").is_err());
+    }
+
+    #[test]
+    fn owned_frames_keep_allocation_and_order_under_skew() {
+        let (a, b) = ThreadPairExchange::pair();
+        let t = std::thread::spawn(move || {
+            for n in 0..4096u64 {
+                let frame = n.to_le_bytes().to_vec();
+                let addr = frame.as_ptr() as usize;
+                assert!(b.xchg_owned("cmd", frame).unwrap().is_empty());
+                b.swap_digest("addr", addr as u64).unwrap();
+            }
+        });
+        for n in 0..4096u64 {
+            if n % 128 == 0 {
+                std::thread::yield_now();
+            }
+            let frame = a.xchg_bytes("cmd", &[]).unwrap();
+            assert_eq!(frame, n.to_le_bytes());
+            assert_eq!(a.swap_digest("addr", 0).unwrap(), frame.as_ptr() as u64);
+        }
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn tcp_accept_deadline_and_invalid_frames() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(TcpExchange::accept(&l, Duration::from_millis(10)).is_err());
+        for (bytes, expected) in [
+            (vec![KIND_XCHG, 255, 255, 255, 255], "name length"),
+            (
+                vec![KIND_XCHG, 1, 0, 0, 0, b'x', 255, 255, 255, 255],
+                "exceeds",
+            ),
+            (vec![KIND_XCHG, 1, 0, 0, 0, b'x', 2, 0, 0, 0, 42], "reading"),
+        ] {
+            let mut s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let p = TcpExchange::accept(&l, Duration::from_secs(1)).unwrap();
+            s.write_all(&bytes).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            let e = p.xchg_bytes("x", &[]).unwrap_err().to_string();
+            assert!(e.contains(expected), "{e}");
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).unwrap();
+            assert_eq!(out.len(), 10);
+        }
     }
 }

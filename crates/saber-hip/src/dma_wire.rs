@@ -182,7 +182,7 @@ impl WireSeq {
             .s
             .checked_add(1)
             .ok_or_else(|| Error::Invalid("dma wire: the call count wrapped (u32)".into()))?;
-        if self.open.len() >= self.max_open.max(1) || self.open.iter().any(|o| o.0.s + 2 <= ns) {
+        if self.open.len() >= self.max_open.max(1) || self.open.iter().any(|o| ns - o.0.s >= 2) {
             let (p, r, w) = &self.open[0];
             return Err(Error::Invalid(format!(
                 "dma wire: call {} still open ({r} of {} slabs readied, {w} waited, not finished)",
@@ -204,6 +204,17 @@ impl WireSeq {
 
     /// Slab `k` readied (in order): `(ready value, ack value to wait first (k == 0 only))`.
     pub fn ready(&mut self, k: usize) -> Result<(u32, Option<u32>)> {
+        // READY[k], FLAG[k] and PULLED are shared across both slots. A
+        // newer call must never advance them past an unpublished older slab.
+        if self
+            .open
+            .iter()
+            .any(|(p, r, _)| p.s < self.cur && *r < p.slabs.len())
+        {
+            return Err(Error::Invalid(
+                "dma wire: earlier call still publishing".into(),
+            ));
+        }
         let (p, r, _) = self.sel("ready")?;
         if k != *r || k >= p.slabs.len() {
             return Err(Error::Invalid(format!(
@@ -231,9 +242,19 @@ impl WireSeq {
         Ok(p.s)
     }
 
+    fn check_ack_order(&self) -> Result<()> {
+        if self.open.iter().any(|o| o.0.s < self.cur) {
+            return Err(Error::Invalid(
+                "dma wire: earlier call still owns ACK".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The selected call's consumer queued its last read of the slot: the ack value. Every slab
     /// must be readied and waited. The newest other open call (if any) becomes the selection.
     pub fn finish(&mut self) -> Result<u32> {
+        self.check_ack_order()?;
         let (p, r, w) = self.sel("finish")?;
         if *r != p.slabs.len() || *w != p.slabs.len() {
             return Err(Error::Invalid(format!(
@@ -258,7 +279,9 @@ pub struct DwStats {
     pub calls: u64,
     /// Slabs sent.
     pub slabs: u64,
-    /// Bytes sent.
+    /// Logical bytes before padding.
+    pub payload_bytes: u64,
+    /// Bytes sent including alignment padding.
     pub bytes: u64,
 }
 
@@ -272,6 +295,7 @@ pub struct DmaWire {
     out: DevicePtr,
     words: DevicePtr,
     slot_bytes: u64,
+    stride: u64,
     peer: Option<(u64, u64)>,
     seq: WireSeq,
     rb: [Option<u64>; 2],
@@ -297,6 +321,32 @@ fn addr(a: u64) -> DeviceAddr {
     DeviceAddr::from_raw(a as usize as *mut std::ffi::c_void)
 }
 
+fn window_layout(cap: u64) -> Result<(u64, u64)> {
+    let stride = cap
+        .checked_next_multiple_of(DW_ALIGN)
+        .ok_or_else(|| Error::Invalid("dma wire: stride overflow".into()))?;
+    // Keep a trailing guard page for diagnostics. It is never part of a slot.
+    let bytes = stride
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(DW_ALIGN))
+        .ok_or_else(|| Error::Invalid("dma wire: window overflow".into()))?;
+    Ok((stride, bytes))
+}
+
+fn check_payload(cap: u64, rows: u64, rb: u64, slab: u64) -> Result<()> {
+    if rb == 0
+        || rows == 0
+        || slab == 0
+        || !slab.checked_mul(rb).is_some_and(|v| v % DW_ALIGN == 0)
+        || !rows.checked_mul(rb).is_some_and(|n| n <= cap)
+    {
+        return Err(Error::Invalid(format!(
+            "dma wire: invalid {rows} x {rb} B in {cap} B slot, slab {slab}"
+        )));
+    }
+    Ok(())
+}
+
 impl DmaWire {
     /// Allocate a wire on `hip`'s device: a two-slot receive window of `slot_bytes` a slot, the
     /// zeroed word block, and a copy stream on a hardware queue of its own (every CU of the device
@@ -312,8 +362,15 @@ impl DmaWire {
             crate::device::DeviceAttribute::MultiprocessorCount.id(),
         )?;
         let copy = hip.create_stream_own_queue(u32::try_from(cus.max(1)).unwrap_or(1))?;
-        let win = hip.malloc(2 * slot_bytes + DW_ALIGN)?;
-        let out = hip.malloc(2 * slot_bytes + DW_ALIGN)?;
+        let (stride, allocation) = window_layout(slot_bytes)?;
+        let win = hip.malloc(allocation)?;
+        let out = hip.malloc(allocation)?;
+        if [win.addr(), out.addr()]
+            .iter()
+            .any(|p| p.as_u64() % DW_ALIGN != 0)
+        {
+            return Err(Error::Invalid("dma wire: misaligned window".into()));
+        }
         let words = hip.malloc(DW_WORD_BYTES)?;
         hip.memset(&words, 0, &copy)?;
         hip.sync_stream(&copy)?;
@@ -325,6 +382,7 @@ impl DmaWire {
             out,
             words,
             slot_bytes,
+            stride,
             peer: None,
             seq: WireSeq::default(),
             rb: [None; 2],
@@ -379,6 +437,12 @@ impl DmaWire {
         self.slot_bytes
     }
 
+    /// Physical slot spacing, including the final slab's padding.
+    #[must_use]
+    pub fn stride(&self) -> u64 {
+        self.stride
+    }
+
     /// Connect to the peer's `(send window base, word block base)` ([`DmaWire::local`] of the other
     /// rank; same slot size on both ranks, checked by the caller's boot exchange).
     pub fn connect(&mut self, peer_win: u64, peer_words: u64) {
@@ -431,16 +495,10 @@ impl DmaWire {
         if self.peer.is_none() {
             return Err(Error::Invalid("dma wire: not connected".into()));
         }
-        if (slab_rows * row_bytes) % DW_ALIGN != 0 {
-            return Err(Error::Invalid(format!(
-                "dma wire: {slab_rows}-row slabs of {row_bytes} bytes off the {DW_ALIGN}-byte grid"
-            )));
-        }
-        if (rows * row_bytes).next_multiple_of(DW_ALIGN) > self.slot_bytes + DW_ALIGN {
-            return Err(Error::Invalid(format!(
-                "dma wire: {rows} rows x {row_bytes} bytes past the {}-byte slot",
-                self.slot_bytes
-            )));
+        check_payload(self.slot_bytes, rows, row_bytes, slab_rows)?;
+        if !matches!(self.peer, Some((a,b)) if a != 0 && a % DW_ALIGN == 0 && b != 0 && b % 4 == 0)
+        {
+            return Err(Error::Invalid("dma wire: invalid peer addresses".into()));
         }
         if hip.stream_is_capturing(compute)? {
             return Err(Error::Invalid(
@@ -478,6 +536,7 @@ impl DmaWire {
     /// value) -- its last workgroup writes `ack = value` after every read of the receive slot; then
     /// [`DmaWire::finish`] is called with `kernel_acked`.
     pub fn ack_ticket(&self) -> Result<(u64, u64, u32)> {
+        self.seq.check_ack_order()?;
         let plan = self
             .seq
             .open()
@@ -492,7 +551,7 @@ impl DmaWire {
             .seq
             .open()
             .ok_or_else(|| Error::Invalid("dma wire: no open call".into()))?;
-        Ok(self.out.addr().as_u64() + plan.slot * self.slot_bytes)
+        Ok(self.out.addr().as_u64() + plan.slot * self.stride)
     }
 
     /// Slab `k`'s producer work is queued on `compute`: `compute` writes the PEER's ready word; our
@@ -514,8 +573,12 @@ impl DmaWire {
             .ok_or_else(|| Error::Invalid("dma wire: not connected".into()))?;
         let last = k + 1 == plan.slabs.len();
         let (r0, r1) = plan.slabs[k];
-        let off = plan.slot * self.slot_bytes + r0 * rb;
-        let bytes = ((r1 - r0) * rb).next_multiple_of(DW_ALIGN);
+        let off = plan.slot * self.stride + r0 * rb;
+        let payload = (r1 - r0) * rb;
+        let bytes = payload.next_multiple_of(DW_ALIGN);
+        if r0 * rb + bytes > self.stride {
+            return Err(Error::Invalid("dma wire: padded slab crosses slot".into()));
+        }
         let w = self.words.addr().as_u64();
         let mut jobs = vec![RawJob::StreamWriteValue32 {
             stream: compute.raw,
@@ -563,7 +626,10 @@ impl DmaWire {
         }
         hip.run_raw(jobs)?;
         self.stats.slabs += 1;
-        self.stats.bytes += bytes;
+        if self.probe < 2 {
+            self.stats.payload_bytes += payload;
+            self.stats.bytes += bytes;
+        }
         Ok(())
     }
 
@@ -586,7 +652,7 @@ impl DmaWire {
                 mask: u32::MAX,
             }])?;
         }
-        Ok(self.win.addr().as_u64() + plan.slot * self.slot_bytes + plan.slabs[k].0 * rb)
+        Ok(self.win.addr().as_u64() + plan.slot * self.stride + plan.slabs[k].0 * rb)
     }
 
     /// DMA-WIRE2: slab `k`'s flag word (local address) and the value the open call's consumer waits
@@ -612,7 +678,7 @@ impl DmaWire {
             .seq
             .open()
             .ok_or_else(|| Error::Invalid("dma wire: no open call".into()))?;
-        Ok(self.win.addr().as_u64() + plan.slot * self.slot_bytes)
+        Ok(self.win.addr().as_u64() + plan.slot * self.stride)
     }
 
     /// The consumer queued its last read of the receive slot: `compute` writes our ack (our copy
@@ -779,5 +845,43 @@ mod tests {
         q.wait(1).unwrap();
         q.wait(2).unwrap();
         q.finish().unwrap();
+    }
+
+    #[test]
+    fn padded_slots_never_overlap() {
+        assert_eq!(window_layout(4352).unwrap(), (8192, 20480));
+        assert!(check_payload(4352, 17, 256, 16).is_ok());
+        assert!(check_payload(4096, 17, 256, 16).is_err());
+        assert!(check_payload(4096, 1, 0, 16).is_err());
+        assert!(check_payload(4096, u64::MAX, 256, 16).is_err());
+        assert!(window_layout(u64::MAX).is_err());
+        assert!(window_layout(1 << 63).is_err());
+    }
+
+    #[test]
+    fn later_call_cannot_publish_or_ack_first() {
+        let mut q = WireSeq {
+            max_open: 2,
+            ..Default::default()
+        };
+        q.begin(256, 128).unwrap();
+        q.begin(256, 128).unwrap();
+        assert!(q.ready(0).is_err());
+        q.select(1).unwrap();
+        for k in 0..2 {
+            q.ready(k).unwrap();
+            q.wait(k).unwrap();
+        }
+        q.select(2).unwrap();
+        for k in 0..2 {
+            q.ready(k).unwrap();
+            q.wait(k).unwrap();
+        }
+        assert!(q.finish().is_err());
+        q.select(1).unwrap();
+        assert_eq!(q.finish().unwrap(), 1);
+        assert_eq!(q.finish().unwrap(), 2);
+        q.s = u32::MAX;
+        assert!(q.begin(1, 1).is_err());
     }
 }

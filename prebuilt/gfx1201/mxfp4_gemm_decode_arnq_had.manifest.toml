@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "mxfp4_gemm_decode_arnq_had"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/mxfp4_gemm_decode_arnq_had.hip"
-source_sha256 = "16f47cdcd9db93438ba73612c021cf3a41ae302137fcd1bbbdef12180daa9aa1"
+source_sha256 = "dc56da266d918f5146486a9af97764fed338c9f202eb9492f44875d86bd03c1f"
 flags = "--genco --offload-arch=gfx1201 -O3"
-build_hash = "e6ef954811e458a2df9011220b64fcefcc7722bd98c463bad0f3e948a764c737"
+build_hash = "bb081c88418d71bd5a710cc9cf6a1e27f6349716f4482dbb27f8f059f5edabee"
 hsaco = "mxfp4_gemm_decode_arnq_had.hsaco"
-hsaco_sha256 = "ce0aa48a4c1c9fca1d357ee2c5d3730c013caeb6e522d881e58006948519719e"
+hsaco_sha256 = "0505355cfbffcd5a4d17356314dab167baae4d420aff9103457994b288acb825"
 
 [[kernel]]
 name = "mxfp4_gemm_decode_arnq_had32_bk128_ks2_tm1_wperm1_nt1"
@@ -423,7 +423,7 @@ kernarg_segment_size = 472
 kernarg_segment_align = 8
 group_segment_fixed_size = 10424
 private_segment_fixed_size = 0
-vgpr_count = 71
+vgpr_count = 74
 sgpr_count = 58
 wavefront_size = 32
 max_flat_workgroup_size = 256

@@ -4,9 +4,9 @@ arch = "gfx1201"
 source = "crates/saber-kernels/hip/saber_ar_wht.hip"
 source_sha256 = "07c45d6b428c0bc0d289887a4325f8cdb82385814ed834a22b76f0f8057286ea"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "aaa0368ab4b259cbd69cb542d1fbb43564723299efe2c19fbe33db5c661c5915"
+build_hash = "9d455f7a1b5fe805781f4e9d97ed2f0416f7848d66ce332dbea05807b2ff8ece"
 hsaco = "saber_ar_wht.hsaco"
-hsaco_sha256 = "3c8ee6c5b49224864e7b82c2f38d49d7d7848e936261663165d7c9417116323d"
+hsaco_sha256 = "830effdf2f3783287ca42a96777b8701d9e1e11128530d6f474627b4e5d93642"
 
 [[kernel]]
 name = "saber_ar_oneshot_2rank_wht4_bf16"
@@ -15,8 +15,8 @@ kernarg_segment_size = 352
 kernarg_segment_align = 8
 group_segment_fixed_size = 4
 private_segment_fixed_size = 0
-vgpr_count = 111
-sgpr_count = 54
+vgpr_count = 105
+sgpr_count = 52
 wavefront_size = 32
 max_flat_workgroup_size = 1024
 
@@ -111,8 +111,8 @@ kernarg_segment_size = 352
 kernarg_segment_align = 8
 group_segment_fixed_size = 4
 private_segment_fixed_size = 0
-vgpr_count = 111
-sgpr_count = 54
+vgpr_count = 105
+sgpr_count = 52
 wavefront_size = 32
 max_flat_workgroup_size = 1024
 
@@ -207,8 +207,8 @@ kernarg_segment_size = 352
 kernarg_segment_align = 8
 group_segment_fixed_size = 4
 private_segment_fixed_size = 0
-vgpr_count = 109
-sgpr_count = 55
+vgpr_count = 103
+sgpr_count = 53
 wavefront_size = 32
 max_flat_workgroup_size = 1024
 
@@ -303,8 +303,8 @@ kernarg_segment_size = 352
 kernarg_segment_align = 8
 group_segment_fixed_size = 4
 private_segment_fixed_size = 0
-vgpr_count = 109
-sgpr_count = 55
+vgpr_count = 103
+sgpr_count = 53
 wavefront_size = 32
 max_flat_workgroup_size = 1024
 

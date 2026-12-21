@@ -1,4 +1,4 @@
-//! Native EXL3 v2 safetensors reader, host trellis decoder, and TP=2 expert record gatherer.
+//! Native EXL3 v2 safetensors reader, host trellis decoder, and TP=1/TP=2 expert record gatherer.
 //!
 //! Reads ExLlamaV3 (MIT) safetensors checkpoints directly with zero offline repacking:
 //! - Trellis projections: `<prefix>.trellis` (`I16 [kt, nt, 16*K]`), `<prefix>.suh` (`F16 [k]`),
@@ -463,6 +463,27 @@ impl Exl3Ckpt {
         Ok((t.dtype, t.shape.clone(), src.to_vec()))
     }
 
+    /// Drop this process's PTE references to all safetensors weight shards (`MADV_DONTNEED`)
+    /// without unmapping them. Safe after boot weight uploads complete; any future read
+    /// (e.g., lazy vision tower) faults transparently from disk.
+    pub fn advise_dontneed_maps(&self) {
+        for (_, map) in &self.files {
+            map.advise_dontneed();
+        }
+    }
+
+    /// Release clean boot-only safetensors weight pages from the OS page cache
+    /// (`POSIX_FADV_DONTNEED`), returning ~18–20 GiB of RAM headroom for the resident PLE table.
+    /// Does not touch `ngram_embedding.safetensors`. Returns total shard bytes advised.
+    pub fn drop_page_cache(&self) -> u64 {
+        let mut total = 0u64;
+        for (path, map) in &self.files {
+            total += map.bytes().len() as u64;
+            crate::dio::fadvise_dontneed(path);
+        }
+        total
+    }
+
     /// Read a tensor's values as `Vec<f32>` (supports `F32`, `F16`, `BF16`, zero-copy from `RoMap`).
     pub fn read_f32(&self, name: &str) -> Result<(Vec<f32>, Vec<u64>), Exl3Error> {
         let t = self.tensor(name)?;
@@ -916,10 +937,26 @@ impl Exl3Ckpt {
         inter: u32,
         experts: u32,
     ) -> Result<(Vec<u8>, [(u64, u64); 6]), Exl3Error> {
-        let ih = (inter / 2) as usize;
+        self.build_macaq_shq_shard(layer, rank, 2, hidden, inter, experts)
+    }
+
+    /// Build rank `rank`'s MACaQ int4 tag-3 shared-expert shard (`tp ∈ {1, 2}`, `ih = inter / tp`)
+    /// directly from EXL3 `shared_expert.{gate,up,down}_proj`
+    /// (mirrors [`crate::fitq::FitqFile::build_macaq_shq_shard`]).
+    #[allow(clippy::type_complexity)]
+    pub fn build_macaq_shq_shard(
+        &self,
+        layer: u32,
+        rank: u32,
+        tp: u32,
+        hidden: u32,
+        inter: u32,
+        experts: u32,
+    ) -> Result<(Vec<u8>, [(u64, u64); 6]), Exl3Error> {
+        let ih = (inter / tp) as usize;
         let h = hidden as usize;
-        let r = rank as usize;
-        let (sub, _payload, stride) = record_layout_macaq(u64::from(hidden), u64::from(inter / 2));
+        let r = if tp == 1 { 0 } else { rank as usize };
+        let (sub, _payload, stride) = record_layout_macaq(u64::from(hidden), u64::from(inter / tp));
 
         let pre = format!("model.language_model.layers.{layer}.mlp.shared_expert");
         let (gate, gn, gk) = self.decode_linear_f32(&format!("{pre}.gate_proj"))?;
@@ -1034,7 +1071,7 @@ impl Exl3Ckpt {
     }
 
     /// Build a compact VRAM packing plan `(vram_offset, sub, rec_bytes)` for every routed expert
-    /// `(layer, expert)` and return `(entries, total_bytes)`.
+    /// `(layer, expert)` and return `(entries, total_bytes)` (TP=2 half records).
     #[allow(clippy::type_complexity)]
     pub fn compact_exl3_plan(
         &self,
@@ -1043,7 +1080,20 @@ impl Exl3Ckpt {
         hidden: u32,
         inter: u32,
     ) -> Result<(Vec<(u64, [(u64, u64); 6], u64)>, u64), Exl3Error> {
-        let ih = u64::from(inter / 2);
+        self.compact_exl3_plan_tp(layers, experts, hidden, inter, 2)
+    }
+
+    /// Build a compact VRAM packing plan for `tp ∈ {1, 2}` (`ih = inter / tp`).
+    #[allow(clippy::type_complexity)]
+    pub fn compact_exl3_plan_tp(
+        &self,
+        layers: u32,
+        experts: u32,
+        hidden: u32,
+        inter: u32,
+        tp: u32,
+    ) -> Result<(Vec<(u64, [(u64, u64); 6], u64)>, u64), Exl3Error> {
+        let ih = u64::from(inter / tp);
         let h = u64::from(hidden);
         let mut entries = Vec::with_capacity((layers * experts) as usize);
         let mut cursor = 0u64;
@@ -1109,7 +1159,23 @@ impl Exl3Ckpt {
         inter: u32,
         dst: &mut [u8],
     ) -> Result<(), Exl3Error> {
-        let (sub, _, stride) = record_layout_exl3(u64::from(hidden), u64::from(inter / 2));
+        self.gather_exl3_shard_into(layer, expert, rank, 2, hidden, inter, dst)
+    }
+
+    /// Gather rank `rank`'s shard (`tp ∈ {1, 2}`, `ih = inter / tp`) for routed expert
+    /// `(layer, expert)` into `dst` (`record_layout_exl3(hidden, inter / tp)` fixed stride layout).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_exl3_shard_into(
+        &self,
+        layer: u32,
+        expert: u32,
+        rank: u32,
+        tp: u32,
+        hidden: u32,
+        inter: u32,
+        dst: &mut [u8],
+    ) -> Result<(), Exl3Error> {
+        let (sub, _, stride) = record_layout_exl3(u64::from(hidden), u64::from(inter / tp));
         if dst.len() < stride as usize {
             return Err(Exl3Error::Format {
                 path: self.dir.display().to_string(),
@@ -1117,7 +1183,7 @@ impl Exl3Ckpt {
             });
         }
         dst[..stride as usize].fill(0);
-        self.gather_exl3_with_layout(layer, expert, rank, hidden, inter, &sub, false, dst)
+        self.gather_exl3_with_layout_tp(layer, expert, rank, tp, hidden, inter, &sub, false, dst)
     }
 
     /// Gather rank `rank`'s TP=2 half routed-expert record into `dst` (compact per-expert layout).
@@ -1132,28 +1198,45 @@ impl Exl3Ckpt {
         sub: &[(u64, u64); 6],
         dst: &mut [u8],
     ) -> Result<(), Exl3Error> {
-        dst.fill(0);
-        self.gather_exl3_with_layout(layer, expert, rank, hidden, inter, sub, true, dst)
+        self.gather_exl3_compact_into_tp(layer, expert, rank, 2, hidden, inter, sub, dst)
     }
 
+    /// Gather rank `rank`'s shard (`tp ∈ {1, 2}`) into `dst` using a compact per-expert `sub` layout.
     #[allow(clippy::too_many_arguments)]
-    fn gather_exl3_with_layout(
+    pub fn gather_exl3_compact_into_tp(
         &self,
         layer: u32,
         expert: u32,
         rank: u32,
+        tp: u32,
+        hidden: u32,
+        inter: u32,
+        sub: &[(u64, u64); 6],
+        dst: &mut [u8],
+    ) -> Result<(), Exl3Error> {
+        dst.fill(0);
+        self.gather_exl3_with_layout_tp(layer, expert, rank, tp, hidden, inter, sub, true, dst)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_exl3_with_layout_tp(
+        &self,
+        layer: u32,
+        expert: u32,
+        rank: u32,
+        tp: u32,
         hidden: u32,
         inter: u32,
         sub: &[(u64, u64); 6],
         compact: bool,
         dst: &mut [u8],
     ) -> Result<(), Exl3Error> {
-        let ih = (inter / 2) as usize;
+        let ih = (inter / tp) as usize;
         let h = hidden as usize;
         let ht = h / 16;
         let iht = ih / 16;
         let it = (inter as usize) / 16;
-        let r = rank as usize;
+        let r = if tp == 1 { 0 } else { rank as usize };
 
         let pre = format!("model.language_model.layers.{layer}.mlp.experts.{expert}");
         let gp = format!("{pre}.gate_proj");
@@ -1224,7 +1307,11 @@ impl Exl3Ckpt {
         let meta_words: [u32; 8] = [
             layer,
             expert,
-            if compact { rank | 0x8000_0000 } else { rank },
+            if compact {
+                (r as u32) | 0x8000_0000
+            } else {
+                r as u32
+            },
             packed_flags,
             up_byte_off as u32,
             kg2 * 4, // u32 words per gate tile (= 8 * K)

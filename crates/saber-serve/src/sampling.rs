@@ -7,6 +7,78 @@
 use crate::engine::TokenId;
 use crate::protocol::ApiError;
 
+/// Forces a deterministic token prefix once generation passes an optional trigger sequence
+/// (used by `tool_choice: "required"` and named function `tool_choice` to guarantee a tool
+/// call after `</think>`, or immediately at position 0 when thinking is disabled).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForcedPrefix {
+    /// Token sequence that must appear in the committed output before forcing starts
+    /// (e.g. `</think>` when thinking is enabled). Empty means force from output position 0.
+    pub after_tokens: Vec<TokenId>,
+    /// Token ids to emit verbatim once armed, one per output position.
+    pub tokens: Vec<TokenId>,
+}
+
+/// The forced-prefix action for one engine step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ForcedStep {
+    /// No constraint active (either none was requested or the forced prefix has finished).
+    #[default]
+    Inactive,
+    /// Waiting for `after_tokens` to be committed: sample normally, but do not speculate so a
+    /// single verify step cannot jump past the trigger.
+    Armed,
+    /// Emit this exact token id unconditionally (and do not speculate).
+    Force(TokenId),
+}
+
+impl ForcedStep {
+    /// Whether this step must stay single-token (no speculative drafting).
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Inactive)
+    }
+
+    /// The token id to force on this step, if any.
+    #[must_use]
+    pub const fn token(self) -> Option<TokenId> {
+        match self {
+            Self::Force(t) => Some(t),
+            Self::Inactive | Self::Armed => None,
+        }
+    }
+}
+
+impl ForcedPrefix {
+    /// Decide the forced-prefix action for the next output token given all tokens committed
+    /// by this sequence so far (`output`, excluding the prompt).
+    #[must_use]
+    pub fn step_for(&self, committed: &[TokenId]) -> ForcedStep {
+        if self.tokens.is_empty() {
+            return ForcedStep::Inactive;
+        }
+        let emitted = if self.after_tokens.is_empty() {
+            committed.len()
+        } else {
+            let n = self.after_tokens.len();
+            if committed.len() < n {
+                return ForcedStep::Armed;
+            }
+            let Some(pos) = committed
+                .windows(n)
+                .position(|w| w == self.after_tokens.as_slice())
+            else {
+                return ForcedStep::Armed;
+            };
+            committed.len() - (pos + n)
+        };
+        match self.tokens.get(emitted) {
+            Some(&t) => ForcedStep::Force(t),
+            None => ForcedStep::Inactive,
+        }
+    }
+}
+
 /// Everything the engine needs to sample, in the shape the request actually sent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SamplingParams {
@@ -29,6 +101,8 @@ pub struct SamplingParams {
     pub repetition_penalty: f32,
     pub ignore_eos: bool,
     pub include_stop_str_in_output: bool,
+    /// Optional forced token prefix (`tool_choice: "required"` / named function).
+    pub forced_prefix: Option<ForcedPrefix>,
 }
 
 impl Default for SamplingParams {
@@ -50,6 +124,7 @@ impl Default for SamplingParams {
             repetition_penalty: 1.0,
             ignore_eos: false,
             include_stop_str_in_output: false,
+            forced_prefix: None,
         }
     }
 }
@@ -553,5 +628,48 @@ mod tests {
             .body
             .message
             .contains("you requested 33 tokens (25 in the messages, 8 in the completion)"));
+    }
+
+    #[test]
+    fn forced_prefix_tracks_immediate_and_after_trigger_steps() {
+        // Immediate forcing (thinking off): force from output position 0.
+        let immediate = ForcedPrefix {
+            after_tokens: Vec::new(),
+            tokens: vec![100, 101, 102],
+        };
+        assert_eq!(immediate.step_for(&[]), ForcedStep::Force(100));
+        assert_eq!(immediate.step_for(&[100]), ForcedStep::Force(101));
+        assert_eq!(immediate.step_for(&[100, 101]), ForcedStep::Force(102));
+        assert_eq!(immediate.step_for(&[100, 101, 102]), ForcedStep::Inactive);
+        assert_eq!(
+            immediate.step_for(&[100, 101, 102, 999]),
+            ForcedStep::Inactive
+        );
+
+        // Single-token trigger (e.g. `</think>` = 50): armed until 50 is committed.
+        let after_think = ForcedPrefix {
+            after_tokens: vec![50],
+            tokens: vec![200, 201],
+        };
+        assert_eq!(after_think.step_for(&[]), ForcedStep::Armed);
+        assert_eq!(after_think.step_for(&[1, 2, 3]), ForcedStep::Armed);
+        assert_eq!(after_think.step_for(&[1, 2, 50]), ForcedStep::Force(200));
+        assert_eq!(
+            after_think.step_for(&[1, 2, 50, 200]),
+            ForcedStep::Force(201)
+        );
+        assert_eq!(
+            after_think.step_for(&[1, 2, 50, 200, 201]),
+            ForcedStep::Inactive
+        );
+
+        // Multi-token trigger (e.g. byte-coded `</think>`).
+        let multi = ForcedPrefix {
+            after_tokens: vec![60, 61],
+            tokens: vec![70],
+        };
+        assert_eq!(multi.step_for(&[60]), ForcedStep::Armed);
+        assert_eq!(multi.step_for(&[1, 60, 61]), ForcedStep::Force(70));
+        assert_eq!(multi.step_for(&[1, 60, 61, 70]), ForcedStep::Inactive);
     }
 }

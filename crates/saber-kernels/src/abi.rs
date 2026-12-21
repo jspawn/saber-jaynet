@@ -478,6 +478,14 @@ const FAR_ARGS: ArgKind = ArgKind::Struct {
     align: 8,
 };
 
+/// Fused TP=2 `rot_in = 512` P2P channel argument blob (`H512Args`: 5 pointers + 3 ints + 4 pad).
+pub const H512_ARGS_BYTES: u32 = 56;
+
+const H512_ARGS: ArgKind = ArgKind::Struct {
+    bytes: H512_ARGS_BYTES,
+    align: 8,
+};
+
 /// FN137 `FarArgs`' fields, in order (laid over the blob by [`pack_fields_at`]).
 pub const STRUCT_FAR_ARGS: &[SigArg] = &[
     a("peer", Buffer),
@@ -838,6 +846,87 @@ pub const SIG_TQD4_BACK_FAR: &[SigArg] = &[
     a("e_shared", I32),
     a("rank", I32),
     a("fa", FAR_ARGS),
+];
+
+/// Fused TP=2 `rot_in = 512` back half (`tqd4_back_h2_tk_r512`): [`SIG_TQD4_BACK`] + [`H512_ARGS`].
+pub const SIG_TQD4_BACK_R512: &[SigArg] = &[
+    a("a", Buffer),
+    a("as", Buffer),
+    a("xgu", Buffer),
+    a("xdn", Buffer),
+    a("tile_expert", Buffer),
+    a("tile_row0", Buffer),
+    a("tile_rows", Buffer),
+    a("row_tok", Buffer),
+    a("meta", Buffer),
+    a("p_gu", Buffer),
+    a("p_dn", Buffer),
+    a("cnt_gu", Buffer),
+    a("cnt_dn", Buffer),
+    a("gu", Buffer),
+    a("q", Buffer),
+    a("q_scale", Buffer),
+    a("y", Buffer),
+    a("topk_w", Buffer),
+    a("route_pos", Buffer),
+    a("w_sg", Buffer),
+    a("bi", Buffer),
+    a("sgate", Buffer),
+    a("out", Buffer),
+    a("sync", Buffer),
+    a("t", I32),
+    a("pmax", I32),
+    a("tc", I32),
+    a("tsh", Buffer),
+    a("tqs", Buffer),
+    a("xt", Buffer),
+    a("xs", Buffer),
+    a("xa", Buffer),
+    a("sad", Buffer),
+    a("e_shared", I32),
+    a("rank", I32),
+    a("h512", H512_ARGS),
+];
+
+/// Fused TP=2 `rot_in = 512` back half + FAR (`tqd4_back_h2_far_tk_r512`): [`SIG_TQD4_BACK_FAR`] + [`H512_ARGS`].
+pub const SIG_TQD4_BACK_FAR_R512: &[SigArg] = &[
+    a("a", Buffer),
+    a("as", Buffer),
+    a("xgu", Buffer),
+    a("xdn", Buffer),
+    a("tile_expert", Buffer),
+    a("tile_row0", Buffer),
+    a("tile_rows", Buffer),
+    a("row_tok", Buffer),
+    a("meta", Buffer),
+    a("p_gu", Buffer),
+    a("p_dn", Buffer),
+    a("cnt_gu", Buffer),
+    a("cnt_dn", Buffer),
+    a("gu", Buffer),
+    a("q", Buffer),
+    a("q_scale", Buffer),
+    a("y", Buffer),
+    a("topk_w", Buffer),
+    a("route_pos", Buffer),
+    a("w_sg", Buffer),
+    a("bi", Buffer),
+    a("sgate", Buffer),
+    a("out", Buffer),
+    a("sync", Buffer),
+    a("t", I32),
+    a("pmax", I32),
+    a("tc", I32),
+    a("tsh", Buffer),
+    a("tqs", Buffer),
+    a("xt", Buffer),
+    a("xs", Buffer),
+    a("xa", Buffer),
+    a("sad", Buffer),
+    a("e_shared", I32),
+    a("rank", I32),
+    a("fa", FAR_ARGS),
+    a("h512", H512_ARGS),
 ];
 
 /// TQD-B: the tqd4 grouped bodies (`tqd4_{gu,dn}_{m16,m32,pf}_nw{4,8}`, tools/gen_tqd4.py): `recs[slot]` = a
@@ -1316,6 +1405,25 @@ pub const SIG_QW4_HC_DU: &[SigArg] = &[
     p("wij", 2),
     p("wup", 1),
     p("part", 4),
+    p("bar", 4),
+    p("xnorm", 2),
+    p("inj_out", 2),
+    p("bi", 2),
+    a("m", I32),
+    a("eps", F32),
+];
+
+/// Resident BF16 `qw4_hc_du_{mix,expand,combine,final}_bf16`: single-launch 64-WG fused decode HC Down+Up.
+pub const SIG_QW4_HC_DU_BF16: &[SigArg] = &[
+    p("src", 2),
+    p("blk", 2),
+    p("inj", 2),
+    p("hid", 2),
+    p("nw", 2),
+    p("wdn", 2),
+    p("wij", 2),
+    p("wup", 2),
+    p("activated", 2),
     p("bar", 4),
     p("xnorm", 2),
     p("inj_out", 2),
@@ -3287,6 +3395,9 @@ pub const SIG_FN120_STAMP: &[SigArg] = &[p("st", 8), a("node", I32)];
 
 /// FN119 `fn119_expf_probe(out, base, per)`: the exhaustive expf gate's per-workgroup hash.
 pub const SIG_FN119_EXPF_PROBE: &[SigArg] = &[p("out", 8), a("base", I32), a("per", I32)];
+
+const SIG_QW4_HC_COLS: &[SigArg] = &[p("down", 1), p("up", 1), p("tmp", 4)];
+const SIG_QW4_HC_ROWS: &[SigArg] = &[p("down", 1), p("up", 1), p("tmp", 4), p("out", 2)];
 
 /// FN122c (`flashnext_hc8p.hip`): `fn122_hc8_dequant(rec, out, rows, cols, g)` -- an hc8 record
 /// (e4m3 codes [rows, cols] + f32 scales [rows, cols / g]) to the bf16 matrix its `_h8` symbols
@@ -7345,12 +7456,18 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
     {
         SIG_FN164I_P8_FAR
     } else if kernel == "fn86i_gdn_fused_update_nr8_fc_f16s_w4k128v128_ab1"
+        || kernel == "fn86i_gdn_fused_update_nr8_fc_f32s_w4k128v128_ab1"
         || kernel == "fn86i_gdn_fused_update_nr8b_fc_f16s_w4k128v128_ab1"
+        || kernel == "fn86i_gdn_fused_update_nr8b_fc_f32s_w4k128v128_ab1"
         || kernel == "fn86i_gdn_fused_update_nr8b_fc_f16s_w4k128v128_ab1_vs2"
+        || kernel == "fn86i_gdn_fused_update_nr8b_fc_f32s_w4k128v128_ab1_vs2"
         || kernel == "fn86i_gdn_fused_update_nr8b_fc_f16s_w4k128v128_ab1_vs4"
+        || kernel == "fn86i_gdn_fused_update_nr8b_fc_f32s_w4k128v128_ab1_vs4"
     {
         SIG_FN86I_GDN_FUSED_NR8
-    } else if kernel == "fn86i_gdn_recurrent_nr8b_fc_f16s_k128_v128_ab1_vs1" {
+    } else if kernel == "fn86i_gdn_recurrent_nr8b_fc_f16s_k128_v128_ab1_vs1"
+        || kernel == "fn86i_gdn_recurrent_nr8b_fc_f32s_k128_v128_ab1_vs1"
+    {
         SIG_FN86I_GDN_REC_NR8
     } else if kernel == "fn_attnfuse_combine_gate_r8_h256"
         || kernel == "fn_attnfuse_combine_gate_r8b_h256"
@@ -7477,6 +7594,10 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         || kernel == "fn120_df_nobody_probe"
     {
         SIG_FN120_DF_GDN
+    } else if kernel == "qw4_hc_fitq_cols" {
+        SIG_QW4_HC_COLS
+    } else if kernel == "qw4_hc_fitq_rows" {
+        SIG_QW4_HC_ROWS
     } else if kernel == "fn122_hc8_dequant" {
         SIG_FN122_HC8_DEQUANT
     } else if kernel == "p27d_cand_seam" {
@@ -7711,6 +7832,10 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         // MACFN3: int8 A, `xptr[3e + {0,1}]` = the tag-3 record's int4 codes (layout 17) + f32 row
         // scales, int32 split-K partials
         SIG_MOE_GROUPED
+    } else if kernel == "tqd4_back_h2_far_tk_r512" {
+        SIG_TQD4_BACK_FAR_R512
+    } else if kernel == "tqd4_back_h2_tk_r512" {
+        SIG_TQD4_BACK_R512
     } else if kernel == "tqd4_back_h2_far_tk" {
         SIG_TQD4_BACK_FAR
     } else if kernel == "tqd4_back_h2_tk" || kernel == "tqd4_back_h2_tk_i512" {
@@ -7744,7 +7869,10 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_MACFN3_TOK
     } else if kernel == "macfn3_tok_hadi8_sh_t256" {
         SIG_MACFN3_TOK_SH
-    } else if kernel == "macfn3_silu_hadi8_t64" || kernel == "macfn3_silu_hadi8_mx_t64" {
+    } else if kernel == "macfn3_silu_hadi8_t64"
+        || kernel == "macfn3_silu_hadi8_mx_t64"
+        || kernel == "fn_sh_silu_hadi8_t256"
+    {
         SIG_MACFN3_SILU
     } else if kernel.starts_with("moe_silu_mul_quant_") {
         SIG_MOE_SILU
@@ -7786,7 +7914,9 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         || kernel.starts_with("qw4_attn_decode_anc")
     {
         SIG_P27_ATTN_DECODE_ANC
-    } else if kernel == "qw4_gdn_tree16_advance_layers_f16s_k128_v128" {
+    } else if kernel == "qw4_gdn_tree16_advance_layers_f16s_k128_v128"
+        || kernel == "qw4_gdn_tree16_advance_layers_f32s_k128_v128"
+    {
         SIG_P27_GDN_TREE_ADVANCE_LAYERS
     } else if kernel == "qw4_tree_kv_compact" {
         SIG_QW4_TREE_KV_COMPACT
@@ -7798,6 +7928,8 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_QW4_TREE_QSA_COMMIT
     } else if kernel.starts_with("qw4_hc_du_") && kernel.ends_with("_h8") {
         SIG_QW4_HC_DU
+    } else if kernel.starts_with("qw4_hc_du_") && kernel.ends_with("_bf16") {
+        SIG_QW4_HC_DU_BF16
     } else if kernel == "qw4_tree_idx_q" {
         SIG_QW4_TREE_IDX_Q
     } else if kernel == "p27_tree_kv_compact" {
@@ -7855,11 +7987,11 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_SAR_DW6_WB
     } else if kernel == "sar_dw6_decode_dw" {
         SIG_SAR_DW6_DECODE
-    } else if kernel == "qw4_ar_sdma_wht6_pack" {
+    } else if kernel == "qw4_ar_sdma_wht6_pack" || kernel == "qw4_ar_sdma_bf16_pack" {
         SIG_QW4_AR_SDMA_WHT6_PACK
     } else if kernel == "qw4_ar_sdma_wait_ack" || kernel == "qw4_ar_sdma_signal" {
         SIG_QW4_AR_SDMA_FLAG_OP
-    } else if kernel == "qw4_ar_sdma_wht6_unpack_add" {
+    } else if kernel == "qw4_ar_sdma_wht6_unpack_add" || kernel == "qw4_ar_sdma_bf16_unpack_add" {
         SIG_QW4_AR_SDMA_WHT6_UNPACK_ADD
     } else if kernel == "qw4_ar_sdma_wait_ack_all" {
         SIG_QW4_AR_SDMA_WAIT_ACK_ALL

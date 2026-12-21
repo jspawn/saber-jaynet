@@ -1163,3 +1163,15 @@ extern "C" __global__ __launch_bounds__(512) void fn111_moe_route_lds_dpp_nt512_
                                  with_shared, topk_ids, topk_w, route_pos, row_tok, row_route,
                                  tile_expert, tile_row0, tile_rows, expert_cnt, meta);
 }
+
+extern "C" __global__ __launch_bounds__(512) void moe_front_e256_nw16_s4_dpp(
+    const __bf16 *__restrict__ bi, const __bf16 *__restrict__ wr, float *__restrict__ part,
+    int *__restrict__ sync, __bf16 *__restrict__ logits, int k, int T, int e_lo, int e_loc,
+    int tile_blocks, int with_shared, int *__restrict__ topk_ids, float *__restrict__ topk_w,
+    int *__restrict__ route_pos, int *__restrict__ row_tok, int *__restrict__ row_route,
+    int *__restrict__ tile_expert, int *__restrict__ tile_row0, int *__restrict__ tile_rows,
+    int *__restrict__ expert_cnt, int *__restrict__ meta) {
+  mf_front<16, true, 4, true>(bi, wr, part, sync, logits, k, T, e_lo, e_loc, tile_blocks, with_shared,
+                  topk_ids, topk_w, route_pos, row_tok, row_route, tile_expert, tile_row0, tile_rows,
+                  expert_cnt, meta);
+}

@@ -104,7 +104,7 @@ __device__ __forceinline__ void arnq_epilogue_impl(
     if (drain == 2) __threadfence_system();
     arnq_store_sys_rel(&peer_flags[b], sq);
     unsigned long long z = 0;
-    while (arnq_load_sys_acq(&my_flags[b]) < sq) { if (++z > SABER_AR_SPIN_MAX) break; }
+    while (arnq_load_sys_acq(&my_flags[b]) < sq) { if (++z > SABER_AR_SPIN_MAX) __builtin_trap(); }
     chk_after_spin(&my_flags[b], sq, z, seq_ctrs + CHK_DIAG);
   }
   __syncthreads();
@@ -508,7 +508,7 @@ __device__ __forceinline__ void saber_mxfp4_fp8_gemm_decode_arnq_chk_impl(
     const unsigned long long tgt = s_target;
     unsigned long long z = 0;
     while (__hip_atomic_load(tiles, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < tgt) {
-      if (++z > SABER_AR_SPIN_MAX) break;
+      if (++z > SABER_AR_SPIN_MAX) __builtin_trap();
     }
   }
   __syncthreads();

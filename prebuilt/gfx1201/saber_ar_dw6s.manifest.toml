@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "saber_ar_dw6s"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/saber_ar_dw6s.hip"
-source_sha256 = "40dc969deeca554b133252fdb7f458552144c477dba14e395b5bb5f6300220f0"
+source_sha256 = "e7b7b975c67c2b7b040d49bd1776b1ebbe40c041cbe77b7e0e50bd1af5102693"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "247ad2b2c292489147e11d54672278e4f0a83b69390824717ce6b05ceddc98a4"
+build_hash = "03484daf6cd4c570b0a83f17449a1f6d521baa98053169d47ced868df5efd9fd"
 hsaco = "saber_ar_dw6s.hsaco"
-hsaco_sha256 = "f262d1582810129d6dd3c72f04d71acf5cad27af6aa6ffa531779c80b066c721"
+hsaco_sha256 = "fefa5f4ab4bfc4f7f2b9cf07bdaa6b27c8e84083aa5e6dfbc6414a8223045465"
 
 [[kernel]]
 name = "sar_dw6_decode_dw"
@@ -16,7 +16,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
 vgpr_count = 59
-sgpr_count = 26
+sgpr_count = 31
 wavefront_size = 32
 max_flat_workgroup_size = 1024
 
@@ -93,8 +93,8 @@ kernarg_segment_size = 312
 kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
-vgpr_count = 96
-sgpr_count = 37
+vgpr_count = 99
+sgpr_count = 48
 wavefront_size = 32
 max_flat_workgroup_size = 1024
 

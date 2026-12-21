@@ -95,12 +95,52 @@ pub const HALF_VOCAB: u64 = VOCAB / 2;
 pub const HQ_TP2: u64 = HQ / 2;
 pub const KVH_TP2: u64 = KVH / 2;
 pub const FF_TP2: u64 = FF / 2;
-const IPC_BYTES: u64 = 2 << 20;
-const IPC_AR_SLOT_FLOATS: u64 = RMAX * D; // 131,072 floats = 512 KiB/slot (2 slots = 1 MiB)
-const IPC_CAND_OFF: u64 = 1 << 20; // 2 * RMAX * 16 * 8 = 16 KiB
+const IPC_BYTES: u64 = 4 << 20;
+#[allow(dead_code)]
+const IPC_AR_SLOT_FLOATS: u64 = RMAX * D; // legacy Qwen4 slot size; TP2 uses `RMAX * self.d`
+const IPC_CAND_OFF: u64 = 2 << 20; // 2 * RMAX * 16 * 8 = 16 KiB (leaves 2 MiB for 2 AR slots up to D=4096)
 const IPC_UNARY_OFF: u64 = IPC_CAND_OFF + 2 * RMAX * TOPK * 8; // 2 * RMAX * 16 * 4 = 8 KiB
 const IPC_FLAGS_OFF: u64 = IPC_UNARY_OFF + 32_768; // 128 u32 flags (0..16 AR, 64 top16, 65 ptoks)
 const IPC_PTOKS_OFF: u64 = IPC_FLAGS_OFF + 4096; // 2 slots * MB * 16 * 4 = 1,024 B (P2P ptoks)
+
+/// Drafter plugin list for a given drafter `hidden_size` (`2048` = Qwen4, `2560` = Flash-Next).
+#[must_use]
+pub fn plugins_for_hidden(hidden: u64) -> [&'static str; 13] {
+    let mut p = PLUGINS;
+    if hidden == 2560 {
+        p[0] = "fn_df2";
+        p[1] = "fn_df2_tp2";
+    }
+    p
+}
+
+/// Peek a drafter pack/FITQ directory's `hidden_size` before loading HIP plugins.
+fn peek_drafter_hidden(pack: &Path) -> u64 {
+    if let Some((fp, mdir)) = saber_mem::fitq::resolve_fitq_target(pack) {
+        if let Ok(fq) = saber_mem::fitq::FitqFile::open(&fp) {
+            if let Some(h) = fq
+                .meta
+                .pointer("/drafter/source/config/hidden_size")
+                .and_then(Value::as_u64)
+            {
+                return h;
+            }
+        }
+        if let Ok(s) = std::fs::read_to_string(mdir.join("config.json")) {
+            if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                if let Some(h) = v["hidden_size"].as_u64() {
+                    return h;
+                }
+            }
+        }
+    }
+    if let Ok(m) = manifest(pack) {
+        if let Some(h) = m["config"]["hidden_size"].as_u64() {
+            return h;
+        }
+    }
+    D
+}
 /// A2b: the int2 screen's candidates a draft row (FN33's K: `dflash_topk_f32_*_k80`).
 pub const SCREEN_K: u64 = 80;
 /// A2c: the W8 screen's candidates a row (`qw4_df2_gather128`; the rerank's cap).
@@ -193,6 +233,10 @@ impl<'h, 'm> Dev<'h, 'm> {
             bytes: 0,
             launches: 0,
         })
+    }
+
+    pub fn plugin_of(&self, sym: &str) -> Option<&str> {
+        self.plugin_of.get(sym).map(String::as_str)
     }
 
     /// A zeroed device allocation (256-byte aligned by the runtime); its address.
@@ -512,7 +556,17 @@ pub struct Df2 {
     i2: Option<I2>,
     /// QW4-DF2 Phase 2 (WS-3 + WS-4): TP=2 shared-head + fused drafter state (`None` on single-card).
     tp2: Option<Tp2State>,
-    /// Local KV heads stored in this rank's rings (`1` under TP=2, `2` on single-card).
+    /// Runtime drafter geometry (Qwen4 `H=2048` or Flash-Next `H=2560`).
+    d: u64,
+    hq: u64,
+    kvh: u64,
+    ff: u64,
+    cp: u64,
+    vocab: u64,
+    mask_id: u32,
+    theta: f32,
+    tap_layers: Vec<u32>,
+    /// Local KV heads stored in this rank's rings (`1`/`2` for Qwen4, `4` for Flash-Next TP=2).
     kvh_loc: u64,
     /// Current single-sequence context index (set by `point`).
     cur_ctx: u64,
@@ -936,6 +990,15 @@ impl Df2 {
             head,
             i2,
             tp2: None,
+            d: D,
+            hq: HQ,
+            kvh: KVH,
+            ff: FF,
+            cp: CP,
+            vocab: VOCAB,
+            mask_id: MASK_ID,
+            theta: THETA,
+            tap_layers: geo.tap_layers(),
             kvh_loc: KVH,
             cur_ctx: 0,
             fast: true,
@@ -1042,10 +1105,6 @@ impl Df2 {
         let body_tp = if rep_body { 1u32 } else { tp };
         let body_tp_u = body_tp as usize;
         let body_r = if body_tp == 1 { 0usize } else { r };
-        let hq_loc = HQ / u64::from(body_tp);
-        let kvh_loc = KVH / u64::from(body_tp);
-        let ff_loc = FF / u64::from(body_tp);
-        let v_loc = VOCAB / u64::from(tp);
         enum Df2Source {
             Pack { pack: PathBuf, man: Value },
             Fitq(saber_mem::fitq::FitqFile),
@@ -1089,34 +1148,39 @@ impl Df2 {
             )
         };
         ensure!(
-            geo.hidden == D
-                && geo.heads == HQ
-                && geo.kv_heads == KVH
+            matches!(geo.hidden, 2048 | 2560)
                 && geo.head_dim == HD
-                && geo.ffn == FF
                 && geo.layers == NL as u64
                 && geo.taps.len() as u64 == NTAP
-                && geo.mask_id == u64::from(MASK_ID)
                 && geo.selector_rank == RANK
                 && geo.selector_top_k == TOPK
                 && geo.window == WINDOW
-                && (geo.rope_theta - f64::from(THETA)).abs() < 1.0,
-            "drafter geometry {geo:?} is not the Qwen4 runtime's"
+                && geo.block == BLOCK
+                && geo.conv_group == 16
+                && geo.heads % u64::from(body_tp) == 0
+                && geo.kv_heads % u64::from(body_tp) == 0
+                && geo.ffn % u64::from(body_tp) == 0
+                && geo.vocab % u64::from(tp) == 0,
+            "drafter geometry {geo:?} is not supported by load_tp (tp={tp}, body_tp={body_tp})"
         );
+        let d_h = geo.hidden;
+        let hq = geo.heads;
+        let kvh = geo.kv_heads;
+        let ff = geo.ffn;
+        let cp = 4 * (d_h / geo.conv_group);
+        let vocab = geo.vocab;
+        let mask_id = u32::try_from(geo.mask_id)?;
+        let theta = geo.rope_theta as f32;
+        let hq_loc = hq / u64::from(body_tp);
+        let kvh_loc = kvh / u64::from(body_tp);
+        let ff_loc = ff / u64::from(body_tp);
+        let v_loc = vocab / u64::from(tp);
         let read_bf16 = |name: &str| -> anyhow::Result<(Vec<u8>, Vec<u64>)> {
             match &src {
                 Df2Source::Pack { pack, man } => rec_bytes(pack, man, name, 2),
                 Df2Source::Fitq(fq) => {
                     let t = fq.tensor(name)?;
-                    if t.kind == saber_mem::fitq::FitqKind::Exact {
-                        Ok((fq.read_part(name, "data")?, t.shape.clone()))
-                    } else {
-                        let (w, n, k) = fq.decode_matrix_f32(name)?;
-                        Ok((
-                            saber_mem::fitq::f32_slice_to_bf16_bytes(&w),
-                            vec![n as u64, k as u64],
-                        ))
-                    }
+                    Ok((fq.decode_tensor_bf16(name)?, t.shape.clone()))
                 }
             }
         };
@@ -1327,24 +1391,31 @@ impl Df2 {
         };
         let mut l = Vec::with_capacity(NL);
         let mut tp2_layers = Vec::with_capacity(NL);
-        let mut kv5_bytes = Vec::with_capacity((NL as u64 * 2 * kvh_loc * HD * D * 2) as usize);
+        let mut kv5_bytes = Vec::with_capacity((NL as u64 * 2 * kvh_loc * HD * d_h * 2) as usize);
         let mut kn5_bytes = Vec::with_capacity((NL as u64 * HD * 2) as usize);
         let mut any_tq = false;
         for li in 0..NL {
             let p = format!("layers.{li}.");
             let g = |s: &str| format!("{p}{s}");
             let layer_native_tq = match &src {
-                Df2Source::Fitq(fq) => [
-                    "self_attn.q_proj.weight",
-                    "self_attn.k_proj.weight",
-                    "self_attn.v_proj.weight",
-                    "self_attn.o_proj.weight",
-                    "mlp.gate_proj.weight",
-                    "mlp.up_proj.weight",
-                    "mlp.down_proj.weight",
-                ]
-                .iter()
-                .all(|s| native_tq_ok(fq, &g(s))),
+                Df2Source::Fitq(fq) => {
+                    let all_ok = [
+                        "self_attn.q_proj.weight",
+                        "self_attn.k_proj.weight",
+                        "self_attn.v_proj.weight",
+                        "self_attn.o_proj.weight",
+                        "mlp.gate_proj.weight",
+                        "mlp.up_proj.weight",
+                        "mlp.down_proj.weight",
+                    ]
+                    .iter()
+                    .all(|s| native_tq_ok(fq, &g(s)));
+                    let code_of = |s: &str| fq.tensor(&g(s)).ok().and_then(|t| t.code);
+                    all_ok
+                        && code_of("self_attn.q_proj.weight") == code_of("self_attn.k_proj.weight")
+                        && code_of("self_attn.q_proj.weight") == code_of("self_attn.v_proj.weight")
+                        && code_of("mlp.gate_proj.weight") == code_of("mlp.up_proj.weight")
+                }
                 Df2Source::Pack { .. } => false,
             };
             let (qkv, o, gu, down, layer_tq) = if layer_native_tq {
@@ -1356,13 +1427,13 @@ impl Df2 {
                 let (ks, kse, ksg, kt6, kn_d, kk_d) = tq_read_raw(fq, &g("self_attn.k_proj.weight"))?;
                 let (vs, vse, vsg, vt6, vn_d, vk_d) = tq_read_raw(fq, &g("self_attn.v_proj.weight"))?;
                 ensure!(
-                    qt6 == kt6 && qt6 == vt6 && qn_d == HQ * HD && kn_d == KVH * HD && vn_d == KVH * HD
-                        && qk_d == D && kk_d == D && vk_d == D,
+                    qt6 == kt6 && qt6 == vt6 && qn_d == hq * HD && kn_d == kvh * HD && vn_d == kvh * HD
+                        && qk_d == d_h && kk_d == d_h && vk_d == d_h,
                     "layer {li} tq qkv shapes/codes"
                 );
-                let (qh, qsh) = slice_col_tq(&qs, &qse, qt6, qn_d, D);
-                let (kh, ksh) = slice_col_tq(&ks, &kse, kt6, kn_d, D);
-                let (vh, vsh) = slice_col_tq(&vs, &vse, vt6, vn_d, D);
+                let (qh, qsh) = slice_col_tq(&qs, &qse, qt6, qn_d, d_h);
+                let (kh, ksh) = slice_col_tq(&ks, &kse, kt6, kn_d, d_h);
+                let (vh, vsh) = slice_col_tq(&vs, &vse, vt6, vn_d, d_h);
                 let mut qkv_st = Vec::with_capacity(qh.len() + kh.len() + vh.len());
                 qkv_st.extend_from_slice(&qh);
                 qkv_st.extend_from_slice(&kh);
@@ -1383,29 +1454,29 @@ impl Df2 {
                     split2: (hq_loc + kvh_loc) * HD,
                     is_t6: qt6,
                     n: (hq_loc + 2 * kvh_loc) * HD,
-                    k: D,
+                    k: d_h,
                 };
                 let (os, ose, osg, ot6, on_d, ok_d) = tq_read_raw(fq, &g("self_attn.o_proj.weight"))?;
-                ensure!(on_d == D && ok_d == HQ * HD, "layer {li} tq o shapes");
+                ensure!(on_d == d_h && ok_d == hq * HD, "layer {li} tq o shapes");
                 let (oh, osgh) = slice_row_tq(&os, &osg, ot6, on_d, ok_d);
                 let o_tq = TqW {
                     streams: c.upload(&oh)?,
                     s_eff: c.upload(&f32_as_bytes(&ose))?,
                     sig: [if osgh.is_empty() { 0 } else { c.upload(&osgh)? }, 0, 0],
-                    split1: D,
-                    split2: D,
+                    split1: d_h,
+                    split2: d_h,
                     is_t6: ot6,
-                    n: D,
+                    n: d_h,
                     k: hq_loc * HD,
                 };
                 let (gs, gse, gsg, gt6, gn_d, gk_d) = tq_read_raw(fq, &g("mlp.gate_proj.weight"))?;
                 let (us, use_, usg, ut6, un_d, uk_d) = tq_read_raw(fq, &g("mlp.up_proj.weight"))?;
                 ensure!(
-                    gt6 == ut6 && gn_d == FF && un_d == FF && gk_d == D && uk_d == D,
+                    gt6 == ut6 && gn_d == ff && un_d == ff && gk_d == d_h && uk_d == d_h,
                     "layer {li} tq gu shapes/codes"
                 );
-                let (gh, gsh) = slice_col_tq(&gs, &gse, gt6, FF, D);
-                let (uh, ush) = slice_col_tq(&us, &use_, ut6, FF, D);
+                let (gh, gsh) = slice_col_tq(&gs, &gse, gt6, ff, d_h);
+                let (uh, ush) = slice_col_tq(&us, &use_, ut6, ff, d_h);
                 let mut gu_st = Vec::with_capacity(gh.len() + uh.len());
                 gu_st.extend_from_slice(&gh);
                 gu_st.extend_from_slice(&uh);
@@ -1424,19 +1495,19 @@ impl Df2 {
                     split2: 2 * ff_loc,
                     is_t6: gt6,
                     n: 2 * ff_loc,
-                    k: D,
+                    k: d_h,
                 };
                 let (ds, dse, dsg, dt6, dn_d, dk_d) = tq_read_raw(fq, &g("mlp.down_proj.weight"))?;
-                ensure!(dn_d == D && dk_d == FF, "layer {li} tq down shapes");
+                ensure!(dn_d == d_h && dk_d == ff, "layer {li} tq down shapes");
                 let (dh, dsgh) = slice_row_tq(&ds, &dsg, dt6, dn_d, dk_d);
                 let down_tq = TqW {
                     streams: c.upload(&dh)?,
                     s_eff: c.upload(&f32_as_bytes(&dse))?,
                     sig: [if dsgh.is_empty() { 0 } else { c.upload(&dsgh)? }, 0, 0],
-                    split1: D,
-                    split2: D,
+                    split1: d_h,
+                    split2: d_h,
                     is_t6: dt6,
-                    n: D,
+                    n: d_h,
                     k: ff_loc,
                 };
                 (
@@ -1456,17 +1527,17 @@ impl Df2 {
                 let (kb, ks, kn_d, kk_d) = w8_raw(&g("self_attn.k_proj.weight"))?;
                 let (vb, vs, vn_d, vk_d) = w8_raw(&g("self_attn.v_proj.weight"))?;
                 ensure!(
-                    qn_d == HQ * HD
-                        && kn_d == KVH * HD
-                        && vn_d == KVH * HD
-                        && qk_d == D
-                        && kk_d == D
-                        && vk_d == D,
+                    qn_d == hq * HD
+                        && kn_d == kvh * HD
+                        && vn_d == kvh * HD
+                        && qk_d == d_h
+                        && kk_d == d_h
+                        && vk_d == d_h,
                     "layer {li} qkv shapes"
                 );
-                let (qh, qsh) = slice_col_w8(&qb, &qs, qn_d, D);
-                let (kh, ksh) = slice_col_w8(&kb, &ks, kn_d, D);
-                let (vh, vsh) = slice_col_w8(&vb, &vs, vn_d, D);
+                let (qh, qsh) = slice_col_w8(&qb, &qs, qn_d, d_h);
+                let (kh, ksh) = slice_col_w8(&kb, &ks, kn_d, d_h);
+                let (vh, vsh) = slice_col_w8(&vb, &vs, vn_d, d_h);
                 let mut qkv_b = Vec::with_capacity(qh.len() + kh.len() + vh.len());
                 qkv_b.extend_from_slice(&qh);
                 qkv_b.extend_from_slice(&kh);
@@ -1479,27 +1550,27 @@ impl Df2 {
                     addr: c.upload(&qkv_b)?,
                     sc: c.upload(&qkv_s)?,
                     n: (hq_loc + 2 * kvh_loc) * HD,
-                    k: D,
-                    waves: iu8_waves(D),
+                    k: d_h,
+                    waves: iu8_waves(d_h),
                 };
                 let (ob, os, on_d, ok_d) = w8_raw(&g("self_attn.o_proj.weight"))?;
-                ensure!(on_d == D && ok_d == HQ * HD, "layer {li} o shapes");
+                ensure!(on_d == d_h && ok_d == hq * HD, "layer {li} o shapes");
                 let (oh, osh) = slice_row_w8(&ob, &os, on_d, ok_d);
                 let o = W {
                     addr: c.upload(&oh)?,
                     sc: c.upload(&osh)?,
-                    n: D,
+                    n: d_h,
                     k: hq_loc * HD,
                     waves: iu8_waves(hq_loc * HD),
                 };
                 let (gb, gs, gn_d, gk_d) = w8_raw(&g("mlp.gate_proj.weight"))?;
                 let (ub, us, un_d, uk_d) = w8_raw(&g("mlp.up_proj.weight"))?;
                 ensure!(
-                    gn_d == FF && un_d == FF && gk_d == D && uk_d == D,
+                    gn_d == ff && un_d == ff && gk_d == d_h && uk_d == d_h,
                     "layer {li} gu shapes"
                 );
-                let (gh, gsh) = slice_col_w8(&gb, &gs, FF, D);
-                let (uh, ush) = slice_col_w8(&ub, &us, FF, D);
+                let (gh, gsh) = slice_col_w8(&gb, &gs, ff, d_h);
+                let (uh, ush) = slice_col_w8(&ub, &us, ff, d_h);
                 let mut gu_b = Vec::with_capacity(gh.len() + uh.len());
                 gu_b.extend_from_slice(&gh);
                 gu_b.extend_from_slice(&uh);
@@ -1510,16 +1581,16 @@ impl Df2 {
                     addr: c.upload(&gu_b)?,
                     sc: c.upload(&gu_s)?,
                     n: 2 * ff_loc,
-                    k: D,
-                    waves: iu8_waves(D),
+                    k: d_h,
+                    waves: iu8_waves(d_h),
                 };
                 let (db, ds, dn_d, dk_d) = w8_raw(&g("mlp.down_proj.weight"))?;
-                ensure!(dn_d == D && dk_d == FF, "layer {li} down shapes");
+                ensure!(dn_d == d_h && dk_d == ff, "layer {li} down shapes");
                 let (dh, dsh) = slice_row_w8(&db, &ds, dn_d, dk_d);
                 let down = W {
                     addr: c.upload(&dh)?,
                     sc: c.upload(&dsh)?,
-                    n: D,
+                    n: d_h,
                     k: ff_loc,
                     waves: iu8_waves(ff_loc),
                 };
@@ -1536,10 +1607,10 @@ impl Df2 {
             let (kbf, ks_bf) = read_bf16(&g("self_attn.k_proj.weight"))?;
             let (vbf, vs_bf) = read_bf16(&g("self_attn.v_proj.weight"))?;
             ensure!(
-                ks_bf == vec![KVH * HD, D] && vs_bf == vec![KVH * HD, D],
+                ks_bf == vec![kvh * HD, d_h] && vs_bf == vec![kvh * HD, d_h],
                 "layer {li} kv bf16 shapes"
             );
-            let shard_kv_b = (kvh_loc * HD * D * 2) as usize;
+            let shard_kv_b = (kvh_loc * HD * d_h * 2) as usize;
             kv5_bytes.extend_from_slice(&kbf[body_r * shard_kv_b..(body_r + 1) * shard_kv_b]);
             kv5_bytes.extend_from_slice(&vbf[body_r * shard_kv_b..(body_r + 1) * shard_kv_b]);
             let (knb, _) = read_bf16(&g("self_attn.k_norm.weight"))?;
@@ -1569,7 +1640,7 @@ impl Df2 {
             addr: c.upload(&kv5_bytes)?,
             sc: 0,
             n: NL as u64 * 2 * kvh_loc * HD,
-            k: D,
+            k: d_h,
             waves: 0,
         };
         let kn5 = c.upload(&kn5_bytes)?;
@@ -1577,31 +1648,31 @@ impl Df2 {
             Df2Source::Fitq(fq) if native_tq_ok(fq, "fc.weight") => {
                 any_tq = true;
                 let (fcs, fcse, fcsg, fct6, fcn, fck) = tq_read_raw(fq, "fc.weight")?;
-                ensure!(fcn == D && fck == NTAP * D, "fc tq {fcn}x{fck}");
+                ensure!(fcn == d_h && fck == NTAP * d_h, "fc tq {fcn}x{fck}");
                 (
                     zero_w,
                     Some(TqW {
                         streams: c.upload(&fcs)?,
                         s_eff: c.upload(&f32_as_bytes(&fcse))?,
                         sig: [if fcsg.is_empty() { 0 } else { c.upload(&fcsg)? }, 0, 0],
-                        split1: D,
-                        split2: D,
+                        split1: d_h,
+                        split2: d_h,
                         is_t6: fct6,
-                        n: D,
-                        k: NTAP * D,
+                        n: d_h,
+                        k: NTAP * d_h,
                     }),
                 )
             }
             _ => {
                 let (fcb, fcs, fcn, fck) = w8_raw("fc.weight")?;
-                ensure!(fcn == D && fck == NTAP * D, "fc {fcn}x{fck}");
+                ensure!(fcn == d_h && fck == NTAP * d_h, "fc {fcn}x{fck}");
                 (
                     W {
                         addr: c.upload(&fcb)?,
                         sc: c.upload(&fcs)?,
-                        n: D,
-                        k: NTAP * D,
-                        waves: iu8_waves(NTAP * D),
+                        n: d_h,
+                        k: NTAP * d_h,
+                        waves: iu8_waves(NTAP * d_h),
                     },
                     None,
                 )
@@ -1625,11 +1696,11 @@ impl Df2 {
         } else {
             None
         };
-        let mask_dev = c.alloc(D * 4)?;
-        let anch_bf16 = c.alloc(MB * D * 2)?;
+        let mask_dev = c.alloc(d_h * 4)?;
+        let anch_bf16 = c.alloc(MB * d_h * 2)?;
         let f = 4u64;
         let nslots = nslots.max(1);
-        let cstride = WINDOW * kvh_loc * HD * 2; // 512 KiB/slot/layer at TP=2, 1 MiB at TP=1
+        let cstride = WINDOW * kvh_loc * HD * 2; // 512 KiB/slot/layer at Qwen4 TP=2, 2 MiB at Flash-Next TP=2
         let lstride_bytes = nslots * cstride;
         let kc_all = c.alloc(NL as u64 * lstride_bytes)?;
         let vc_all = c.alloc(NL as u64 * lstride_bytes)?;
@@ -1641,7 +1712,7 @@ impl Df2 {
         }
         let (tq_qa, tq_sx, tq_sa) = if any_tq {
             (
-                c.alloc((3 * RMAX * D).max(APR * NTAP * D).max(RMAX * ff_loc))?,
+                c.alloc((3 * RMAX * d_h).max(APR * NTAP * d_h).max(RMAX * ff_loc))?,
                 c.alloc(3 * RMAX * f)?,
                 c.alloc(3 * RMAX * f)?,
             )
@@ -1668,7 +1739,7 @@ impl Df2 {
                 }
                 if ids_all.is_none() {
                     if let Ok(k) = spec.parse::<usize>() {
-                        if k >= 256 && k < VOCAB as usize {
+                        if k >= 256 && k < vocab as usize {
                             let k = (k / 256) * 256;
                             let mut v = Vec::with_capacity(k);
                             v.extend(0..(k - 256) as u32);
@@ -1705,7 +1776,7 @@ impl Df2 {
                 let my_ids: Vec<u32> = ids.iter().copied().skip(r).step_by(tp_u).collect();
                 let k_loc = my_ids.len();
                 ensure!(k_loc % 128 == 0, "hot_vocab k_loc {k_loc} % 128 != 0");
-                let h = D as usize;
+                let h = d_h as usize;
                 let mut w_hot = Vec::with_capacity(k_loc * h);
                 let mut s_hot = Vec::with_capacity(k_loc * 4);
                 let mut id_bytes = Vec::with_capacity(k_loc * 4);
@@ -1748,16 +1819,16 @@ impl Df2 {
             kv5_buf: c.alloc(APR * NL as u64 * 2 * kvh_loc * HD * f)?,
             qkv_buf: c.alloc(RMAX * (hq_loc + 2 * kvh_loc) * HD * f)?,
             gu_buf: c.alloc(RMAX * 2 * ff_loc * f)?,
-            t_part: c.alloc(RMAX * D * f)?,
+            t_part: c.alloc(RMAX * d_h * f)?,
             t8_hw: head_w,
             t8_hs: head_s,
             t8_hsg: t8_head_sg.map_or(0, |(sg, _)| sg),
             t8_h_b128: t8_head_sg.is_some_and(|(_, b128)| b128),
             head_n_loc,
             hot_ids: hot_ids_dev,
-            out_bf16: c.alloc(RMAX * D * 2)?,
-            hq_fp8: c.alloc(RMAX * D)?,
-            hs_fp8: c.alloc(RMAX * (D / 128) * f)?,
+            out_bf16: c.alloc(RMAX * d_h * 2)?,
+            hq_fp8: c.alloc(RMAX * d_h)?,
+            hs_fp8: c.alloc(RMAX * (d_h / 128) * f)?,
             lg_half: c.alloc(RMAX * head_n_loc * 2)?,
             cand_s1: c.alloc(RMAX * 8 * TOPK * 8)?,
             unary_s1: c.alloc(RMAX * 8 * TOPK * f)?,
@@ -1787,6 +1858,15 @@ impl Df2 {
             head: zero_w,
             i2: None,
             tp2: Some(tp2),
+            d: d_h,
+            hq,
+            kvh,
+            ff,
+            cp,
+            vocab,
+            mask_id,
+            theta,
+            tap_layers: geo.tap_layers(),
             kvh_loc,
             cur_ctx: 0,
             fast: true,
@@ -1803,25 +1883,25 @@ impl Df2 {
             mask_dev,
             anch_bf16,
             taps: 0,
-            acat: c.alloc(APR * NTAP * D * f)?,
-            ax: c.alloc(APR * D * f)?,
-            axn: c.alloc(APR * D * f)?,
+            acat: c.alloc(APR * NTAP * d_h * f)?,
+            ax: c.alloc(APR * d_h * f)?,
+            axn: c.alloc(APR * d_h * f)?,
             ak: 0,
             av: 0,
-            iqa: c.alloc(APR * ff_loc.max(NTAP * D))?,
-            isa: c.alloc(APR * ff_loc.max(NTAP * D) / 32 * f)?,
-            hres: c.alloc(RMAX * D * f)?,
-            n1: c.alloc(RMAX * D * f)?,
-            ca: c.alloc(RMAX * CP * f)?,
+            iqa: c.alloc(APR * ff_loc.max(NTAP * d_h))?,
+            isa: c.alloc(APR * ff_loc.max(NTAP * d_h) / 32 * f)?,
+            hres: c.alloc(RMAX * d_h * f)?,
+            n1: c.alloc(RMAX * d_h * f)?,
+            ca: c.alloc(RMAX * cp * f)?,
             a: 0,
             q: 0,
             kk: 0,
             vv: 0,
             o: c.alloc(RMAX * hq_loc * HD * f)?,
-            t: c.alloc(RMAX * D * f)?,
+            t: c.alloc(RMAX * d_h * f)?,
             g: 0,
             u: 0,
-            out: c.alloc(RMAX * D * f)?,
+            out: c.alloc(RMAX * d_h * f)?,
             lg: 0,
             cand,
             unary,
@@ -1932,7 +2012,7 @@ impl Df2 {
         ws: &[(&W, u64, u64)],
     ) -> anyhow::Result<()> {
         ensure!(
-            m <= APR && k % 128 == 0 && k <= FF.max(NTAP * D),
+            m <= APR && k % 128 == 0 && k <= self.ff.max(NTAP * self.d),
             "iu8: {m} rows (k {k})"
         );
         c.launch(
@@ -1962,13 +2042,14 @@ impl Df2 {
             w.sc != 0 && w.k == k && w.addr % 16 == 0,
             "iu8: {w:?} (k {k})"
         );
-        let (sym, grid, block) = if m > 32 && self.tp2.is_some() && (k / 128) % 8 == 0 {
+        let mt_ok = (k / 128) % 8 == 0 || (self.d == 2560 && k / 128 >= 8);
+        let (sym, grid, block) = if m > 32 && self.tp2.is_some() && mt_ok {
             (
                 "qw4_df2_i8_w8_mt4",
                 [w.n.div_ceil(16), m.div_ceil(64), 1],
                 256u32,
             )
-        } else if m > 16 && self.tp2.is_some() && (k / 128) % 8 == 0 {
+        } else if m > 16 && self.tp2.is_some() && mt_ok {
             (
                 "qw4_df2_i8_w8_mt2",
                 [w.n.div_ceil(16), m.div_ceil(32), 1],
@@ -2033,7 +2114,7 @@ impl Df2 {
                 A::P(tp2.tq_qa),
                 A::P(tp2.tq_sx),
                 A::P(tp2.tq_sa),
-                A::L(i64::try_from(RMAX * D)?),
+                A::L(i64::try_from(RMAX * self.d)?),
                 i(RMAX)?,
                 i(w.split1)?,
                 i(w.split2)?,
@@ -2098,21 +2179,47 @@ impl Df2 {
         2 * NL as u64 * self.cstride
     }
 
+    /// Target layer indices whose attention-side mixer outputs feed this drafter (`t + 1`).
+    #[must_use]
+    pub fn tap_layers(&self) -> &[u32] {
+        &self.tap_layers
+    }
+
+    /// Drafter hidden dimension (`2048` Qwen4, `2560` Flash-Next).
+    #[must_use]
+    pub fn hidden(&self) -> u64 {
+        self.d
+    }
+
     /// QW4-DF2-P2: the `2 * NL` logical device regions holding context `ctx`'s live KV ring rows
-    /// for a sequence of length `len` (`min(len, WINDOW)` rows per K/V ring; contiguous `[0..bytes)`).
+    /// for a sequence of length `len` (`min(len, WINDOW)` rows per K/V ring).
     #[must_use]
     pub fn kv_regions(&self, ctx: usize, len: u32) -> Vec<Vec<(u64, u64)>> {
         let rows = u64::from(len).min(WINDOW);
-        let bytes = rows * self.kvh_loc * HD * self.kv_elem_bytes();
+        let elem = self.kv_elem_bytes();
         let off = ctx as u64 * self.cstride;
         let mut out = Vec::with_capacity(2 * NL);
+        // TP2 rings with kvh_loc > 1 store heads contiguously as `[kvh_loc][WINDOW][HD]`.
+        let head_major = self.tp2.is_some() && self.kvh_loc > 1 && rows < WINDOW;
         for li in 0..NL {
-            if bytes > 0 {
+            if rows == 0 {
+                out.push(Vec::new());
+                out.push(Vec::new());
+            } else if head_major {
+                let head_stride = WINDOW * HD * elem;
+                let head_bytes = rows * HD * elem;
+                let mut kr = Vec::with_capacity(self.kvh_loc as usize);
+                let mut vr = Vec::with_capacity(self.kvh_loc as usize);
+                for h in 0..self.kvh_loc {
+                    kr.push((self.kc0[li] + off + h * head_stride, head_bytes));
+                    vr.push((self.vc0[li] + off + h * head_stride, head_bytes));
+                }
+                out.push(kr);
+                out.push(vr);
+            } else {
+                let bytes = rows * self.kvh_loc * HD * elem;
                 out.push(vec![(self.kc0[li] + off, bytes)]);
                 out.push(vec![(self.vc0[li] + off, bytes)]);
-            } else {
-                out.push(Vec::new());
-                out.push(Vec::new());
             }
         }
         out
@@ -2152,13 +2259,14 @@ impl Df2 {
             self.btab + Self::T_AROW,
             i64::try_from(self.cstride / kv_es)?,
         );
+        let d_h = self.d;
         c.launch(
             "qw4_df2_cat5h_c",
-            [m, NTAP * D / 256, 1],
+            [m, NTAP * d_h / 256, 1],
             256,
             &[
                 A::P(taps),
-                A::L(i64::try_from(rows * D)?),
+                A::L(i64::try_from(rows * d_h)?),
                 A::P(arow),
                 A::P(slots),
                 A::P(self.acat),
@@ -2175,17 +2283,17 @@ impl Df2 {
                 256,
                 &[
                     A::P(self.acat),
-                    i(NTAP * D)?,
-                    i(NTAP * D)?,
+                    i(NTAP * d_h)?,
+                    i(NTAP * d_h)?,
                     A::P(fc_tq.sig[0]),
                     A::P(tp2.tq_qa),
                     A::P(tp2.tq_sx),
                     A::P(tp2.tq_sa),
                 ],
             )?;
-            self.tq_gemm(c, tp2, m, fc_tq, self.ax, D)?;
+            self.tq_gemm(c, tp2, m, fc_tq, self.ax, d_h)?;
         } else {
-            self.gl(c, self.acat, m, NTAP * D, &[(&self.fc, self.ax, D)])?;
+            self.gl(c, self.acat, m, NTAP * d_h, &[(&self.fc, self.ax, d_h)])?;
         }
         c.launch(
             "qw4_df2_rms",
@@ -2193,20 +2301,22 @@ impl Df2 {
             256,
             &[
                 A::P(self.ax),
-                i(D)?,
+                i(d_h)?,
                 A::P(self.hn),
                 A::P(self.axn),
-                i(D)?,
+                i(d_h)?,
                 A::F(self.eps),
             ],
         )?;
         if let Some(tp2) = self.tp2.as_ref() {
             let kv_n = NL as u64 * 2 * tp2.kvh_loc * HD;
-            self.mv(c, self.axn, D, m, &tp2.kv5, tp2.kv5_buf, kv_n)?;
-            let (ring5_sym, ring5_z) = if tp2.body_tp == 1 {
-                ("qw4_df2_hnr_ring5_bf16_kvh2", 2)
+            self.mv(c, self.axn, d_h, m, &tp2.kv5, tp2.kv5_buf, kv_n)?;
+            let (ring5_sym, ring5_z) = if tp2.kvh_loc == 1 {
+                ("qw4_df2_hnr_ring5_bf16", 1u64)
+            } else if tp2.kvh_loc == 2 {
+                ("qw4_df2_hnr_ring5_bf16_kvh2", 2u64)
             } else {
-                ("qw4_df2_hnr_ring5_bf16", 1)
+                ("qw4_df2_hnr_ring5_bf16", tp2.kvh_loc)
             };
             return c.launch(
                 ring5_sym,
@@ -2222,18 +2332,18 @@ impl Df2 {
                     A::P(ppos),
                     A::I(div),
                     A::P(slots),
-                    A::F(THETA),
+                    A::F(self.theta),
                     A::F(self.eps),
                 ],
             );
         }
-        let row = KVH * HD;
+        let row = self.kvh * HD;
         for (li, lw) in self.l.iter().enumerate() {
-            self.mv(c, self.axn, D, m, &lw.kb, self.ak, row)?;
-            self.mv(c, self.axn, D, m, &lw.vb, self.av, row)?;
+            self.mv(c, self.axn, d_h, m, &lw.kb, self.ak, row)?;
+            self.mv(c, self.axn, d_h, m, &lw.vb, self.av, row)?;
             c.launch(
                 "qw4_df2_hnr",
-                [m, KVH, 1],
+                [m, self.kvh, 1],
                 64,
                 &[
                     A::P(self.ak),
@@ -2242,7 +2352,7 @@ impl Df2 {
                     A::P(ppos),
                     A::I(div),
                     A::I(0),
-                    A::F(THETA),
+                    A::F(self.theta),
                     A::F(self.eps),
                 ],
             )?;
@@ -2293,11 +2403,12 @@ impl Df2 {
         } else {
             (self.ppos, 1 << 30, 0, 0)
         };
+        let d_h = self.d;
         if let Some(tp2) = self.tp2.as_ref() {
             if let Some(fc_tq) = tp2.fc_tq.as_ref() {
                 let (taps_bf16, taps_f32, plane, row0) = match src {
-                    Some((b, rows, r0)) => (b, 0u64, rows * D, r0),
-                    None => (0u64, self.taps, APR * D, 0),
+                    Some((b, rows, r0)) => (b, 0u64, rows * d_h, r0),
+                    None => (0u64, self.taps, APR * d_h, 0),
                 };
                 c.launch(
                     "qw4_df2_cat5_rot128_q8",
@@ -2314,15 +2425,15 @@ impl Df2 {
                         A::P(tp2.tq_sa),
                     ],
                 )?;
-                self.tq_gemm(c, tp2, m, fc_tq, self.ax, D)?;
+                self.tq_gemm(c, tp2, m, fc_tq, self.ax, d_h)?;
             } else {
                 let (sym, taps, plane, row0) = match src {
-                    Some((b, rows, r0)) => ("qw4_df2_cat5h", b, rows * D, r0),
-                    None => ("qw4_df2_cat5", self.taps, APR * D, 0),
+                    Some((b, rows, r0)) => ("qw4_df2_cat5h", b, rows * d_h, r0),
+                    None => ("qw4_df2_cat5", self.taps, APR * d_h, 0),
                 };
                 c.launch(
                     sym,
-                    [m, NTAP * D / 256, 1],
+                    [m, NTAP * d_h / 256, 1],
                     256,
                     &[
                         A::P(taps),
@@ -2331,16 +2442,16 @@ impl Df2 {
                         A::P(self.acat),
                     ],
                 )?;
-                self.gl(c, self.acat, m, NTAP * D, &[(&self.fc, self.ax, D)])?;
+                self.gl(c, self.acat, m, NTAP * d_h, &[(&self.fc, self.ax, d_h)])?;
             }
         } else {
             let (sym, taps, plane, row0) = match src {
-                Some((b, rows, r0)) => ("qw4_df2_cat5h", b, rows * D, r0),
-                None => ("qw4_df2_cat5", self.taps, APR * D, 0),
+                Some((b, rows, r0)) => ("qw4_df2_cat5h", b, rows * d_h, r0),
+                None => ("qw4_df2_cat5", self.taps, APR * d_h, 0),
             };
             c.launch(
                 sym,
-                [m, NTAP * D / 256, 1],
+                [m, NTAP * d_h / 256, 1],
                 256,
                 &[
                     A::P(taps),
@@ -2349,7 +2460,7 @@ impl Df2 {
                     A::P(self.acat),
                 ],
             )?;
-            self.gl(c, self.acat, m, NTAP * D, &[(&self.fc, self.ax, D)])?;
+            self.gl(c, self.acat, m, NTAP * d_h, &[(&self.fc, self.ax, d_h)])?;
         }
         c.launch(
             "qw4_df2_rms",
@@ -2357,16 +2468,16 @@ impl Df2 {
             256,
             &[
                 A::P(self.ax),
-                i(D)?,
+                i(d_h)?,
                 A::P(self.hn),
                 A::P(self.axn),
-                i(D)?,
+                i(d_h)?,
                 A::F(self.eps),
             ],
         )?;
         if let Some(tp2) = self.tp2.as_ref() {
             let kv_n = NL as u64 * 2 * tp2.kvh_loc * HD;
-            self.mv(c, self.axn, D, m, &tp2.kv5, tp2.kv5_buf, kv_n)?;
+            self.mv(c, self.axn, d_h, m, &tp2.kv5, tp2.kv5_buf, kv_n)?;
             let (kc_base, vc_base) = if batch {
                 (tp2.kc_all, tp2.vc_all)
             } else {
@@ -2375,10 +2486,12 @@ impl Df2 {
                     tp2.vc_all + self.cur_ctx * self.cstride,
                 )
             };
-            let (ring5_sym, ring5_z) = if tp2.body_tp == 1 {
-                ("qw4_df2_hnr_ring5_bf16_kvh2", 2)
+            let (ring5_sym, ring5_z) = if tp2.kvh_loc == 1 {
+                ("qw4_df2_hnr_ring5_bf16", 1u64)
+            } else if tp2.kvh_loc == 2 {
+                ("qw4_df2_hnr_ring5_bf16_kvh2", 2u64)
             } else {
-                ("qw4_df2_hnr_ring5_bf16", 1)
+                ("qw4_df2_hnr_ring5_bf16", tp2.kvh_loc)
             };
             return c.launch(
                 ring5_sym,
@@ -2394,18 +2507,18 @@ impl Df2 {
                     A::P(ppos),
                     A::I(div),
                     A::P(slots),
-                    A::F(THETA),
+                    A::F(self.theta),
                     A::F(self.eps),
                 ],
             );
         }
-        let row = KVH * HD;
+        let row = self.kvh * HD;
         for (li, lw) in self.l.iter().enumerate() {
-            self.mv(c, self.axn, D, m, &lw.kb, self.ak, row)?;
-            self.mv(c, self.axn, D, m, &lw.vb, self.av, row)?;
+            self.mv(c, self.axn, d_h, m, &lw.kb, self.ak, row)?;
+            self.mv(c, self.axn, d_h, m, &lw.vb, self.av, row)?;
             c.launch(
                 "qw4_df2_hnr",
-                [m, KVH, 1],
+                [m, self.kvh, 1],
                 64,
                 &[
                     A::P(self.ak),
@@ -2414,7 +2527,7 @@ impl Df2 {
                     A::P(ppos),
                     A::I(div),
                     A::I(0),
-                    A::F(THETA),
+                    A::F(self.theta),
                     A::F(self.eps),
                 ],
             )?;
@@ -3041,7 +3154,7 @@ impl Df2 {
             ],
         )?;
         self.head(c, rows, self.i2.is_some())?;
-        self.mvp(c, self.out, D, rows, &self.hp, self.hpf, RANK)?;
+        self.mvp(c, self.out, self.d, rows, &self.hp, self.hpf, RANK)?;
         c.launch(
             "qw4_df2_f2bf",
             [(rows * RANK).div_ceil(256), 1, 1],
@@ -3112,10 +3225,12 @@ impl Df2 {
             self.btab + Self::T_PTOKS,
             self.btab + Self::T_ANCH,
         );
+        let d_h = self.d;
+        let cp = self.cp;
         if emb_on_card {
             c.launch(
                 "qw4_df2_emb_fill",
-                [m, D / 256, 1],
+                [m, d_h / 256, 1],
                 256,
                 &[A::P(self.anch_bf16), A::P(self.mask_dev), A::P(self.hres)],
             )?;
@@ -3126,6 +3241,7 @@ impl Df2 {
         let kvh_loc = tp2.kvh_loc;
         let ff_loc = tp2.ff_loc;
         let qkv_ld = (hq_loc + 2 * kvh_loc) * HD;
+        let ar_slot_u32 = i64::try_from(RMAX * d_h / 2)?;
         let ar_conv = |c: &mut Dev<'_, '_>,
                        src: u64,
                        cf: u64,
@@ -3146,7 +3262,7 @@ impl Df2 {
                         A::P(ipc.peer_addr + IPC_FLAGS_OFF),
                         A::P(ipc.my_addr + IPC_FLAGS_OFF),
                         A::P(ipc.ctr),
-                        A::L(i64::try_from(IPC_AR_SLOT_FLOATS / 2)?),
+                        A::L(ar_slot_u32),
                         A::I(ipc.rank as i32),
                         A::P(cf),
                         A::P(base),
@@ -3180,15 +3296,15 @@ impl Df2 {
             256,
             &[
                 A::P(self.hres),
-                i(D)?,
+                i(d_h)?,
                 A::P(self.l[0].ln1),
                 A::P(self.n1),
-                i(D)?,
+                i(d_h)?,
                 A::F(self.eps),
             ],
         )?;
         for (li, (lw, tl)) in self.l.iter().zip(&tp2.layers).enumerate() {
-            self.mvp(c, self.n1, D, m, &lw.kpa, self.ca, CP)?;
+            self.mvp(c, self.n1, d_h, m, &lw.kpa, self.ca, cp)?;
             if let Some(tq) = tl.tq.as_ref() {
                 c.launch(
                     "qw4_df2_conv_rot128_q8_n",
@@ -3196,7 +3312,7 @@ impl Df2 {
                     256,
                     &[
                         A::P(self.n1),
-                        i(D)?,
+                        i(d_h)?,
                         A::P(self.ca),
                         A::P(lw.ba),
                         A::P(tq.qkv.sig[0]),
@@ -3206,7 +3322,7 @@ impl Df2 {
                         A::P(tp2.tq_qa),
                         A::P(tp2.tq_sx),
                         A::P(tp2.tq_sa),
-                        A::L(i64::try_from(RMAX * D)?),
+                        A::L(i64::try_from(RMAX * d_h)?),
                         i(RMAX)?,
                     ],
                 )?;
@@ -3214,18 +3330,18 @@ impl Df2 {
             } else {
                 c.launch(
                     "qw4_df2_conv_q8",
-                    [m, D / 256, 1],
+                    [m, d_h / 256, 1],
                     256,
                     &[
                         A::P(self.n1),
-                        i(D)?,
+                        i(d_h)?,
                         A::P(self.ca),
                         A::P(lw.ba),
                         A::P(self.iqa),
                         A::P(self.isa),
                     ],
                 )?;
-                self.gl_q(c, m, D, &tl.qkv, tp2.qkv_buf, qkv_ld)?;
+                self.gl_q(c, m, d_h, &tl.qkv, tp2.qkv_buf, qkv_ld)?;
             }
             c.launch(
                 "qw4_df2_qkv_hnr",
@@ -3239,25 +3355,39 @@ impl Df2 {
                     A::P(lw.kn),
                     A::P(pp),
                     i(BLOCK)?,
-                    A::F(THETA),
+                    A::F(self.theta),
                     A::F(self.eps),
                 ],
             )?;
             let bk = tp2.qkv_buf + hq_loc * HD * 4;
             let bv = bk + kvh_loc * HD * 4;
-            // QW4-W8c: WMMA BF16 GQA-8 + 8-row-shared split-S attention (64x KV reuse, up to 10x faster).
+            // QW4-W8c: WMMA BF16 split-S attention (GQA-8 128 lanes for Qwen4; GQA-4 64 lanes for Flash-Next).
             let attn_splits: u64 = if nseq <= 4 { 16 } else { 8 };
-            let (split_sym, split_z, red_rot_sym, red_sym) = if tp2.body_tp == 1 {
+            let (split_sym, split_z, split_thr, red_rot_sym, red_sym) = if d_h == 2560 {
+                ensure!(
+                    kvh_loc == 4 && hq_loc == 16,
+                    "Flash-Next DF2 WMMA attention requires TP=2 (hq_loc=16, kvh_loc=4), got {hq_loc}/{kvh_loc}"
+                );
+                (
+                    "qw4_df2_attn_wmma_split",
+                    4u64,
+                    64u32,
+                    "qw4_df2_attn_wmma_reduce_rot128_q8",
+                    "qw4_df2_attn_wmma_reduce",
+                )
+            } else if tp2.body_tp == 1 {
                 (
                     "qw4_df2_attn_wmma_split_kvh2",
-                    2,
+                    2u64,
+                    128u32,
                     "qw4_df2_attn_wmma_reduce_rot128_q8_kvh2",
                     "qw4_df2_attn_wmma_reduce_kvh2",
                 )
             } else {
                 (
                     "qw4_df2_attn_wmma_split",
-                    1,
+                    1u64,
+                    128u32,
                     "qw4_df2_attn_wmma_reduce_rot128_q8",
                     "qw4_df2_attn_wmma_reduce",
                 )
@@ -3265,7 +3395,7 @@ impl Df2 {
             c.launch(
                 split_sym,
                 [nseq, attn_splits, split_z],
-                128,
+                split_thr,
                 &[
                     A::P(tp2.qkv_buf),
                     i(qkv_ld)?,
@@ -3299,7 +3429,7 @@ impl Df2 {
                         A::P(tp2.tq_sa),
                     ],
                 )?;
-                self.tq_gemm(c, tp2, m, &tq.o, tp2.t_part, D)?;
+                self.tq_gemm(c, tp2, m, &tq.o, tp2.t_part, d_h)?;
             } else {
                 c.launch(
                     red_sym,
@@ -3313,10 +3443,10 @@ impl Df2 {
                         i(attn_splits)?,
                     ],
                 )?;
-                self.gl(c, self.o, m, hq_loc * HD, &[(&tl.o, tp2.t_part, D)])?;
+                self.gl(c, self.o, m, hq_loc * HD, &[(&tl.o, tp2.t_part, d_h)])?;
             }
             ar_conv(c, tp2.t_part, self.ca, lw.ba, lw.ln2, self.n1)?;
-            self.mvp(c, self.n1, D, m, &lw.kpm, self.ca, CP)?;
+            self.mvp(c, self.n1, d_h, m, &lw.kpm, self.ca, cp)?;
             if let Some(tq) = tl.tq.as_ref() {
                 c.launch(
                     "qw4_df2_conv_rot128_q8_n",
@@ -3324,7 +3454,7 @@ impl Df2 {
                     256,
                     &[
                         A::P(self.n1),
-                        i(D)?,
+                        i(d_h)?,
                         A::P(self.ca),
                         A::P(lw.bm),
                         A::P(tq.gu.sig[0]),
@@ -3334,7 +3464,7 @@ impl Df2 {
                         A::P(tp2.tq_qa),
                         A::P(tp2.tq_sx),
                         A::P(tp2.tq_sa),
-                        A::L(i64::try_from(RMAX * D)?),
+                        A::L(i64::try_from(RMAX * d_h)?),
                         i(RMAX)?,
                     ],
                 )?;
@@ -3357,29 +3487,29 @@ impl Df2 {
                         A::P(tp2.tq_sa),
                     ],
                 )?;
-                self.tq_gemm(c, tp2, m, &tq.down, tp2.t_part, D)?;
+                self.tq_gemm(c, tp2, m, &tq.down, tp2.t_part, d_h)?;
             } else {
                 c.launch(
                     "qw4_df2_conv_q8",
-                    [m, D / 256, 1],
+                    [m, d_h / 256, 1],
                     256,
                     &[
                         A::P(self.n1),
-                        i(D)?,
+                        i(d_h)?,
                         A::P(self.ca),
                         A::P(lw.bm),
                         A::P(self.iqa),
                         A::P(self.isa),
                     ],
                 )?;
-                self.gl_q(c, m, D, &tl.gu, tp2.gu_buf, 2 * ff_loc)?;
+                self.gl_q(c, m, d_h, &tl.gu, tp2.gu_buf, 2 * ff_loc)?;
                 c.launch(
                     "qw4_df2_silu_q8",
                     [m, ff_loc / 256, 1],
                     256,
                     &[A::P(tp2.gu_buf), i(ff_loc)?, A::P(self.iqa), A::P(self.isa)],
                 )?;
-                self.gl_q(c, m, ff_loc, &tl.down, tp2.t_part, D)?;
+                self.gl_q(c, m, ff_loc, &tl.down, tp2.t_part, d_h)?;
             }
             if li + 1 < NL {
                 ar_conv(c, tp2.t_part, self.ca, lw.bm, self.l[li + 1].ln1, self.n1)?;
@@ -3408,7 +3538,7 @@ impl Df2 {
         } else {
             c.launch(
                 "qw4_df2_rows",
-                [rows, D / 256, 1],
+                [rows, d_h / 256, 1],
                 256,
                 &[A::P(self.hres), A::P(self.t), i(k)?],
             )?;
@@ -3418,23 +3548,23 @@ impl Df2 {
                 256,
                 &[
                     A::P(self.t),
-                    i(D)?,
+                    i(d_h)?,
                     A::P(self.norm),
                     A::P(self.out),
-                    i(D)?,
+                    i(d_h)?,
                     A::F(self.eps),
                 ],
             )?;
             c.launch(
                 "qw4_df2_f2bf",
-                [(rows * D).div_ceil(256), 1, 1],
+                [(rows * d_h).div_ceil(256), 1, 1],
                 256,
-                &[A::P(self.out), A::P(tp2.out_bf16), i(rows * D)?],
+                &[A::P(self.out), A::P(tp2.out_bf16), i(rows * d_h)?],
             )?;
             if tp2.t8_hsg != 0 {
                 c.launch(
                     super::exec::I8R_ROT_Q8,
-                    [D / 2048, rows, 1],
+                    [d_h / 2048, rows, 1],
                     256,
                     &[
                         A::P(tp2.out_bf16),
@@ -3442,7 +3572,7 @@ impl Df2 {
                         A::P(tp2.hq_fp8),
                         A::P(tp2.hs_fp8),
                         A::P(0),
-                        i(D)?,
+                        i(d_h)?,
                     ],
                 )?;
             }
@@ -3467,24 +3597,25 @@ impl Df2 {
                     A::P(tp2.lg_half),
                     i(rows)?,
                     i(tp2.head_n_loc)?,
-                    i(D)?,
+                    i(d_h)?,
                     i(tp2.head_n_loc)?,
                 ],
             )?;
         } else {
             c.launch(
                 saber_kernels::fn50::ACT_QUANT_SYMBOL,
-                [saber_kernels::fn50::act_quant_blocks(rows, D), 1, 1],
+                [saber_kernels::fn50::act_quant_blocks(rows, d_h), 1, 1],
                 u32::try_from(saber_kernels::fn50::ACT_QUANT_THREADS)?,
                 &[
                     A::P(tp2.out_bf16),
                     A::P(tp2.hq_fp8),
                     A::P(tp2.hs_fp8),
                     i(rows)?,
-                    i(D)?,
+                    i(d_h)?,
                 ],
             )?;
-            let (hsym, hgrid, hthr, with_ldc) = super::exec::t8_cell(rows, HALF_VOCAB, HALF_VOCAB);
+            let (hsym, hgrid, hthr, with_ldc) =
+                super::exec::t8_cell(rows, tp2.head_n_loc, tp2.head_n_loc);
             let mut hargs = vec![
                 A::P(tp2.hq_fp8),
                 A::P(tp2.t8_hw),
@@ -3492,11 +3623,11 @@ impl Df2 {
                 A::P(tp2.t8_hs),
                 A::P(tp2.lg_half),
                 i(rows)?,
-                i(HALF_VOCAB)?,
-                i(D)?,
+                i(tp2.head_n_loc)?,
+                i(d_h)?,
             ];
             if with_ldc {
-                hargs.push(i(HALF_VOCAB)?);
+                hargs.push(i(tp2.head_n_loc)?);
             }
             c.launch(hsym, hgrid, u32::try_from(hthr)?, &hargs)?;
         }
@@ -3594,7 +3725,7 @@ impl Df2 {
                 ],
             )?;
         }
-        self.mvp(c, self.out, D, rows, &self.hp, self.hpf, RANK)?;
+        self.mvp(c, self.out, self.d, rows, &self.hp, self.hpf, RANK)?;
         c.launch(
             "qw4_df2_f2bf",
             [(rows * RANK).div_ceil(256), 1, 1],
@@ -4089,14 +4220,14 @@ fn tree_b2_thresh() -> f64 {
         .unwrap_or(1.07)
 }
 
-const STG_BYTES: u64 = 65_536;
+const STG_BYTES: u64 = 131_072;
 const STG_APP: usize = 0; // 3 * APR * 4 = 768 B (apos, aslot, arow)
-const STG_TAB: usize = 1024; // T_ANCH = 576 B (pos, slot, ptoks)
-const STG_ANCH: usize = 2048; // MB * D * 2 = 32,768 B (anchor bf16 rows)
-const STG_OUT: usize = 34_816; // MB * 64 = 512 B (ptoks readback)
-const STG_CAND: usize = 35_840; // TREE_MAX_B * (BLOCK - 1) * TOPK * 8 = 1,792 B (tree lattice cand64)
-const STG_SCORES: usize = 37_888; // TREE_MAX_B * (BLOCK - 1) * TOPK * TOPK * 4 = 14,336 B (tree lattice scores)
-const STG_AHEAD_META: usize = 53_248; // MB * 8 * 4 = 256 B (Wave 2B issue-ahead metadata)
+const STG_TAB: usize = 1024; // T_ANCH = 736 B (pos, slot, ptoks, couple)
+const STG_ANCH: usize = 2048; // MB * D * 2 <= 61,440 B (up to D=3840)
+const STG_OUT: usize = 65_536; // MB * 64 = 512 B (ptoks readback)
+const STG_CAND: usize = 66_560; // TREE_MAX_B * (BLOCK - 1) * TOPK * 8 = 1,792 B (tree lattice cand64)
+const STG_SCORES: usize = 68_608; // TREE_MAX_B * (BLOCK - 1) * TOPK * TOPK * 4 = 14,336 B (tree lattice scores)
+const STG_AHEAD_META: usize = 83_968; // MB * 8 * 4 = 256 B (Wave 2B issue-ahead metadata)
 
 /// QW4-DFP-A3 / QW4-DF2-P1: the drafter inside the engine (rank 0): its own stream / table on the
 /// rank's HIP thread, the tap buffer the target's layers copy into (`Emitter::df2_tap`), captured
@@ -4211,8 +4342,9 @@ impl<'h> Df2Rank<'h> {
     ) -> anyhow::Result<Self> {
         let t0 = std::time::Instant::now();
         let lc = LoadCounters::new();
+        let plugins = plugins_for_hidden(peek_drafter_hidden(pack));
         let ps: &'static PluginSet = Box::leak(Box::new(PluginSet::load_named(
-            hip, prebuilt, &PLUGINS, &lc,
+            hip, prebuilt, &plugins, &lc,
         )?));
         let mut c = Dev::new(hip, ps)?;
         let slots = slots.max(1);
@@ -4229,14 +4361,15 @@ impl<'h> Df2Rank<'h> {
             hot_vocab_spec,
             slots as u64,
         )?;
-        let mask_bf16 = super::store::embed_rows(recs, &[MASK_ID])?;
-        let mut mask_f32 = Vec::with_capacity((D * 4) as usize);
+        let d_h = dr.d;
+        let mask_bf16 = super::store::embed_rows(recs, &[dr.mask_id])?;
+        let mut mask_f32 = Vec::with_capacity((d_h * 4) as usize);
         for pair in mask_bf16.chunks_exact(2) {
             mask_f32.extend_from_slice(&[0, 0, pair[0], pair[1]]);
         }
         c.write(dr.mask_dev, &mask_f32)?;
         dr.mask_row = mask_f32;
-        let tap = c.alloc(NTAP * rows * D * 2)?;
+        let tap = c.alloc(NTAP * rows * d_h * 2)?;
         let stg = hip.host_malloc(STG_BYTES)?;
         let ctx_mib = ((slots as u64 - 1) * dr.cstride * 2 * NL as u64) as f64 / 1048576.0;
         let ev = [
@@ -4418,11 +4551,15 @@ impl<'h> Df2Rank<'h> {
         w: u32,
     ) -> anyhow::Result<()> {
         let rows = u64::from(bucket) * u64::from(w);
+        let plug = self
+            .c
+            .plugin_of("qw4_df2_vemb_i8")
+            .unwrap_or("qw4_df2_tp2");
         let (f, d) = self
             .c
             .table
-            .get("qw4_df2_tp2", "qw4_df2_vemb_i8")
-            .context("qw4_df2_tp2::qw4_df2_vemb_i8 not loaded")?;
+            .get(plug, "qw4_df2_vemb_i8")
+            .with_context(|| format!("{plug}::qw4_df2_vemb_i8 not loaded"))?;
         let args = [
             A::P(self.dr.btab + Df2::T_PTOKS),
             A::P(emb_q_dev),
@@ -4467,13 +4604,13 @@ impl<'h> Df2Rank<'h> {
         emb_q_dev: u64,
         emb_sc_dev: u64,
     ) -> anyhow::Result<()> {
-        let vocab = VOCAB as u32;
+        let vocab = self.dr.vocab as u32;
         let mut ids: Vec<u32> = (0..58u64)
             .map(|i| ((i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 17) % u64::from(vocab)) as u32)
             .collect();
-        ids.extend_from_slice(&[0, 1, MASK_ID, 124_159, 124_160, vocab - 1]);
+        ids.extend_from_slice(&[0, 1, self.dr.mask_id, 124_159, 124_160, vocab - 1]);
         ensure!(ids.len() == 64, "df2 emb self-test size");
-        let row_bytes = (D * 2) as usize;
+        let row_bytes = (self.dr.d * 2) as usize;
         for chunk in ids.chunks(MB as usize) {
             let n = chunk.len();
             let mut tb = vec![0u8; n * 4];
@@ -4807,6 +4944,19 @@ impl<'h> Df2Rank<'h> {
     {
         on_inflight()?;
         self.sync_and_read_ahead(n, k_out, kept_rows, anchors, couple, tree_rows)
+    }
+
+    /// Completed TP2 append and draft. Both streams are on the same GPU.
+    /// The gaps include host scheduling and other work, including the walk.
+    /// Read only after done_ev has completed and before reusing the events.
+    pub(super) fn round_spans_ms(&self, target_end: &Event) -> anyhow::Result<[f64; 4]> {
+        let hip = self.c.hip;
+        Ok([
+            f64::from(hip.elapsed_ms(target_end, &self.aev[0])?),
+            f64::from(hip.elapsed_ms(&self.aev[0], &self.aev[1])?),
+            f64::from(hip.elapsed_ms(&self.aev[1], &self.ev[0])?),
+            f64::from(hip.elapsed_ms(&self.ev[0], &self.ev[1])?),
+        ])
     }
 
     /// Wave 2B + Item 2: sync `done_ev` and parse completed `issue_ahead` drafts (+ optional trees).
@@ -5448,7 +5598,7 @@ fn build_tree_plans(
         );
         let hip = self.c.hip;
         let anchors: Vec<u32> = e.iter().map(|&(_, a, _)| a).collect();
-        let anch_bytes = n * (D * 2) as usize;
+        let anch_bytes = n * (self.dr.d * 2) as usize;
         {
             let buf = self.stg.as_mut_slice();
             super::store::embed_rows_into(
@@ -5688,7 +5838,7 @@ fn build_tree_plans(
         self.settle()?;
         let hip = self.c.hip;
         let ab = super::store::embed_rows(recs, &[anchor])?;
-        let mut x = Vec::with_capacity((BLOCK * D * 4) as usize);
+        let mut x = Vec::with_capacity((BLOCK * self.dr.d * 4) as usize);
         for pair in ab.chunks_exact(2) {
             x.extend_from_slice(&[0, 0, pair[0], pair[1]]);
         }

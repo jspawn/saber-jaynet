@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "mxfp4_gemm_decode_arnq"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/mxfp4_gemm_decode_arnq.hip"
-source_sha256 = "9bbb2b121fa102b7ce5610631ce10672c97dfffbb8f3897ee58b4f2b8db64aa5"
+source_sha256 = "5db9c12f170755a89d6518b66fb194b4a717d9e9a1cf29d680b8fcda2a9c3c0b"
 flags = "--genco --offload-arch=gfx1201 -O3"
-build_hash = "7b6a888aefb53829bbc2ca619a2f0221db84f55a137427242a180a3fd518c5c5"
+build_hash = "807f09332989f85999b323e2be654b87b3db27c4a7515c2660a5390e7ac178cc"
 hsaco = "mxfp4_gemm_decode_arnq.hsaco"
-hsaco_sha256 = "a1b2745707a71fa00ac3954dad751f9989b56df0e24c84783931ab810ba9559f"
+hsaco_sha256 = "b834c8ce1b08e214232e18de386a4bfa685621404d5512233d4c062ebc6c5211"
 
 [[kernel]]
 name = "mxfp4_gemm_decode_arnq_bk128_ks2_tm1_wperm1_nt1"

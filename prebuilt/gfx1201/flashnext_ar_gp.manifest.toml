@@ -2,11 +2,125 @@ schema_version = 1
 plugin = "flashnext_ar_gp"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_ar_gp.hip"
-source_sha256 = "c1da87b04d3f97bc47dc9c9b1ac543ffb0a1b2873ed631fe8729a7ecc8762647"
+source_sha256 = "31dc3f54c238755b185dd7ce85f85987e61988ca71de71451f56a3f25534440d"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "718ba65795d9d1f52128f152a90a4981ce86b807a37632d9faf176670d5cc02d"
+build_hash = "736b59e30b7ec7d26db94068421b95b6dd0616a6151c5d9d350fddda713c338b"
 hsaco = "flashnext_ar_gp.hsaco"
-hsaco_sha256 = "dfe5724efb2abd9d70a84e108425a665ed3e1de6f610d20250c62edf903e31d7"
+hsaco_sha256 = "20875ea9f1ebc224d25689d85fa13eb683e457f71053d35e8ab351bf971d7b87"
+
+[[kernel]]
+name = "qw4_ar_sdma_bf16_pack"
+symbol = "qw4_ar_sdma_bf16_pack.kd"
+kernarg_segment_size = 288
+kernarg_segment_align = 8
+group_segment_fixed_size = 0
+private_segment_fixed_size = 0
+vgpr_count = 8
+sgpr_count = 12
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "in"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "loc"
+
+[[kernel.arg]]
+offset = 16
+size = 4
+value_kind = "by_value"
+name = "n_groups"
+
+[[kernel.arg]]
+offset = 20
+size = 4
+value_kind = "by_value"
+name = "n_chunks"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "by_value"
+name = "scale_off"
+
+[[kernel]]
+name = "qw4_ar_sdma_bf16_unpack_add"
+symbol = "qw4_ar_sdma_bf16_unpack_add.kd"
+kernarg_segment_size = 328
+kernarg_segment_align = 8
+group_segment_fixed_size = 0
+private_segment_fixed_size = 0
+vgpr_count = 28
+sgpr_count = 29
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "my_scr"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "loc"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "out"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "my_ready"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "peer_ack"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "global_buffer"
+name = "arr_cnt"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "n_groups"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "n_chunks"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "by_value"
+name = "scale_off"
+
+[[kernel.arg]]
+offset = 64
+size = 4
+value_kind = "by_value"
+name = "seq"
 
 [[kernel]]
 name = "qw4_ar_sdma_signal"
@@ -40,7 +154,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
 vgpr_count = 2
-sgpr_count = 8
+sgpr_count = 9
 wavefront_size = 32
 max_flat_workgroup_size = 64
 
@@ -64,7 +178,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
 vgpr_count = 2
-sgpr_count = 13
+sgpr_count = 14
 wavefront_size = 32
 max_flat_workgroup_size = 64
 
@@ -136,7 +250,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
 vgpr_count = 58
-sgpr_count = 31
+sgpr_count = 30
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -286,7 +400,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 136
 private_segment_fixed_size = 0
 vgpr_count = 52
-sgpr_count = 47
+sgpr_count = 48
 wavefront_size = 32
 max_flat_workgroup_size = 1024
 
@@ -441,8 +555,8 @@ kernarg_segment_size = 352
 kernarg_segment_align = 8
 group_segment_fixed_size = 4
 private_segment_fixed_size = 0
-vgpr_count = 108
-sgpr_count = 56
+vgpr_count = 103
+sgpr_count = 53
 wavefront_size = 32
 max_flat_workgroup_size = 1024
 

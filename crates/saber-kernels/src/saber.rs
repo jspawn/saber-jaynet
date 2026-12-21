@@ -3734,11 +3734,9 @@ impl Dw6Form {
 /// the wave-parallel body and every other family are refused by name: the halves are derived from
 /// `rot_oneshot<6, kBf16, kPerBlock, kNoCheck>` alone).
 pub fn ar_dw6_form(oneshot: &LaunchDescriptor) -> Result<Dw6Form> {
-    if oneshot.kernel != AR_WPAR_SOURCE {
-        return Err(Error::Rule(format!(
-            "q27dw: `{}` is not the wht6 one-shot `{AR_WPAR_SOURCE}` the DMA halves are derived from",
-            oneshot.kernel
-        )));
+    let exact = oneshot.kernel == "saber_ar_oneshot_2rank_exact_bf16";
+    if !exact && oneshot.kernel != AR_WPAR_SOURCE {
+        return Err(Error::Rule(format!("q27dw: unsupported one-shot {}", oneshot.kernel)));
     }
     let value = |name: &str| -> Result<ArgValue> {
         oneshot
@@ -3752,14 +3750,21 @@ pub fn ar_dw6_form(oneshot: &LaunchDescriptor) -> Result<Dw6Form> {
             v => Err(Error::Rule(format!("{}: `{name}` = {v:?}", oneshot.kernel))),
         }
     };
-    let n_groups = int("n_groups")?;
-    let n_chunks = int("n_chunks")?;
-    // 6 bits a value, 64 values a group: 48 B of payload a group; bf16 scales on the wire, f32 in
-    // the pack -- each region on the wire's 4 KiB grid
-    let payload = n_groups * 48;
-    let scale_off = payload.next_multiple_of(4096);
-    let wire_bytes = (scale_off + n_groups * 2).next_multiple_of(4096);
-    let pack_bytes = (scale_off + n_groups * 4).next_multiple_of(4096);
+    // Raw BF16 uses the same ABI, with a zero scale offset. The payload
+    // is exactly n16 int4s. Only DMA padding is rounded to a page.
+    let (n_groups, n_chunks, scale_off, wire_bytes, pack_bytes) = if exact {
+        let words = int("n16")?;
+        if words % 8 != 0 {
+            return Err(Error::Rule("q27dw: incomplete BF16 group".into()));
+        }
+        let bytes = (words * 16).next_multiple_of(4096);
+        (words / 8, 0, 0, bytes, bytes)
+    } else {
+        let groups = int("n_groups")?;
+        let offset = (groups * 48).next_multiple_of(4096);
+        (groups, int("n_chunks")?, offset, (offset + groups * 2).next_multiple_of(4096),
+            (offset + groups * 4).next_multiple_of(4096))
+    };
     let mut enc = KArgs::new(abi::SIG_SAR_DW6_ENCODE);
     enc.values.push(value("in")?);
     let (enc_args, enc_bytes) = enc
@@ -3793,7 +3798,7 @@ pub fn ar_dw6_form(oneshot: &LaunchDescriptor) -> Result<Dw6Form> {
              bytes: u32|
      -> Result<LaunchDescriptor> {
         Ok(LaunchDescriptor {
-            op: "allreduce_wht_dw6".into(),
+            op: if exact { "allreduce_exact_dw" } else { "allreduce_wht_dw6" }.into(),
             plugin: plugin_for(kernel)?.into(),
             kernel: kernel.into(),
             grid,

@@ -37,6 +37,9 @@ impl Src<'_> {
 pub struct Owned {
     pub bufs: Vec<DevicePtr>,
     pub bytes: u64,
+    /// Shared by sequential target HC calls on this rank's compute stream.
+    pub hc_workspace: u64,
+    pub tile_hc: bool,
 }
 
 impl Owned {
@@ -45,6 +48,8 @@ impl Owned {
         Owned {
             bufs: Vec::new(),
             bytes: 0,
+            hc_workspace: 0,
+            tile_hc: false,
         }
     }
     /// Upload `b` into a new allocation; its address.
@@ -80,15 +85,45 @@ fn hc(
         !w8 || matches!(src, Src::Pack(..)),
         "the fp8 HC mixers come from a PACK's shared/hc8 member"
     );
+    let workspace = if inject && pre.starts_with("model.language_model.layers.") {
+        o.hc_workspace
+    } else {
+        0
+    };
     let mixer = |m: &str| -> anyhow::Result<Vec<u8>> {
         let n = format!("{pre}input_mix_weight_{m}.weight");
+        if workspace != 0 {
+            let Src::Pack(pack, _) = src else {
+                anyhow::bail!("native HC requires a FITQ source");
+            };
+            return Ok(pack
+                .fitq()
+                .context("missing FITQ mixer source")?
+                .hc_plain8(&n, m == "down")?);
+        }
         src.get(&if w8 { super::hc8::rec_name(&n) } else { n })
     };
+    let down = mixer("down")?;
+    let up = mixer("up")?;
+    let tiled = if o.tile_hc {
+        ensure!(
+            !w8 && workspace == 0 && down.len() == 8192 * 256 * 2 && up.len() == down.len(),
+            "unexpected Qwen4 tiled BF16 mixer geometry"
+        );
+        Some((
+            o.up(hip, st, &saber_mem::fitq::tile_hc_bf16(&down, 8192))?,
+            o.up(hip, st, &saber_mem::fitq::tile_hc_bf16(&up, 256))?,
+        ))
+    } else {
+        None
+    };
     Ok(HcW {
+        tiled,
+        workspace,
         w8,
         w: o.up(hip, st, &src.get(&format!("{pre}hc_norm.weight"))?)?,
-        wdown: o.up(hip, st, &mixer("down")?)?,
-        wup: o.up(hip, st, &mixer("up")?)?,
+        wdown: o.up(hip, st, &down)?,
+        wup: o.up(hip, st, &up)?,
         winj: if inject {
             o.up(
                 hip,
@@ -563,6 +598,7 @@ pub fn trunk8_layer(
     l: u32,
     drop: bool,
     ov: Option<&super::trunk8i::Overlay>,
+    ov8: Option<&super::trunk8::FitqOverlay>,
 ) -> anyhow::Result<super::exec::T8W> {
     use super::trunk8::names;
     let pre = format!("{P}layers.{l}.");
@@ -599,8 +635,11 @@ pub fn trunk8_layer(
         let (mut w, mut s, mut n) = (Vec::new(), Vec::new(), 0u64);
         for src in srcs {
             let [wn, sn] = names(src);
-            let wb = p.raw(rank, &wn)?;
-            let sb = p.raw(rank, &sn)?;
+            let (wb, sb) = if let Some(ov8) = ov8 {
+                (ov8.get(&wn)?.to_vec(), ov8.get(&sn)?.to_vec())
+            } else {
+                (p.raw(rank, &wn)?, p.raw(rank, &sn)?)
+            };
             let rn = wb.len() as u64 / k;
             ensure!(
                 rn * k == wb.len() as u64
@@ -723,12 +762,15 @@ pub fn trunk8_head(
     o: &mut Owned,
     hip: &HipThread,
     st: &Stream,
+    ov8: Option<&super::trunk8::FitqOverlay>,
 ) -> anyhow::Result<(u64, u64)> {
     let [wn, sn] = super::trunk8::names("lm_head.weight");
-    Ok((
-        o.up(hip, st, &p.raw(rank, &wn)?)?,
-        o.up(hip, st, &p.raw(rank, &sn)?)?,
-    ))
+    let (wb, sb) = if let Some(ov8) = ov8 {
+        (ov8.get(&wn)?.to_vec(), ov8.get(&sn)?.to_vec())
+    } else {
+        (p.raw(rank, &wn)?, p.raw(rank, &sn)?)
+    };
+    Ok((o.up(hip, st, &wb)?, o.up(hip, st, &sb)?))
 }
 
 /// WS-7: this rank's rotated int8 (`plain8`) head from the `trunk8i` overlay (vocab half):

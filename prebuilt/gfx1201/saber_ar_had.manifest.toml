@@ -4,9 +4,9 @@ arch = "gfx1201"
 source = "crates/saber-kernels/hip/saber_ar_had.hip"
 source_sha256 = "56538b223d1c4569b7792e4e6dc00b1f894d5ec368a24b1da69f44114e067c19"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "2b667ee4a3f2eb35334cc12e5a9b855bcb46268bab302b1c289a478915b8fcae"
+build_hash = "6228dce03fd7e081170ff99b9da172532dcb96bdd031587f6da80f47abef1ce3"
 hsaco = "saber_ar_had.hsaco"
-hsaco_sha256 = "fd0ac6073997465dcf042d9b7a48ce36b347a8227bcf5491511a7fbcbab6ba7c"
+hsaco_sha256 = "fb7adf66d0b7f02df3e7965cbf17acea8404c63e0e5717bb1d8de28fd41315a8"
 
 [[kernel]]
 name = "saber_ar_oneshot_2rank_exact_nq_ssqfma_had32_bf16"
@@ -16,7 +16,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 36
 private_segment_fixed_size = 0
 vgpr_count = 79
-sgpr_count = 46
+sgpr_count = 43
 wavefront_size = 32
 max_flat_workgroup_size = 256
 

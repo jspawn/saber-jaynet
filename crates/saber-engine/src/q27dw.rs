@@ -1,4 +1,4 @@
-//! Q27-WAVE2: the 27B's TP2 prefill wht6 reduce on the DMA wire (`saber_hip::DmaWire`) -- the
+//! Q27-WAVE2: the 27B's exact BF16 or WHT6 TP2 prefill reduce on the DMA wire (`saber_hip::DmaWire`) -- the
 //! `q27dw` host lever (`--engine-host-levers <default>,q27dw`, an ARM, default off).
 //!
 //! Every prefill reduce of a rung of at least [`Q27DW_MIN_ROWS`] rows that resolved to the served
@@ -56,16 +56,26 @@ pub fn dw6_bytes(rows: u32, hidden: u32) -> (u64, u64) {
 /// with the grid's slack) and two packs -- [`Q27Dw::device_bytes`] before the boot, for the ledger.
 #[must_use]
 pub fn leg_bytes(rows: u32, hidden: u32) -> u64 {
-    let (w, p) = dw6_bytes(rows, hidden);
+    let (w, p) = leg_layout(rows, hidden);
     2 * (2 * w + DW_ALIGN) + 2 * p
 }
 
-/// Whether a bound step is a reduce the leg takes: ONE dispatch of the served wht6 one-shot.
+// The same wire may see both forms when a plan splits an oversized band.
+fn leg_layout(rows: u32, hidden: u32) -> (u64, u64) {
+    let raw = (u64::from(rows) * u64::from(hidden) * 2).next_multiple_of(DW_ALIGN);
+    let (wire, pack) = dw6_bytes(rows, hidden);
+    (raw.max(wire), raw.max(pack))
+}
+
+fn eligible(op: &str, kernel: &str) -> bool {
+    (op == "allreduce_wht" && kernel == ks::AR_WPAR_SOURCE)
+        || (op == "allreduce_exact" && kernel == "saber_ar_oneshot_2rank_exact_bf16")
+}
+
+/// Only a single, unfused production one-shot may be replaced.
 #[must_use]
 pub fn takes(step: &BoundStep<'_>) -> bool {
-    step.descs.len() == 1
-        && step.descs[0].op == "allreduce_wht"
-        && step.descs[0].kernel == ks::AR_WPAR_SOURCE
+    step.descs.len() == 1 && eligible(&step.descs[0].op, &step.descs[0].kernel)
 }
 
 /// The leg's counters (the end line).
@@ -141,7 +151,7 @@ impl Q27Dw {
         probe: u8,
         rank: u32,
     ) -> Result<Self, ForwardError> {
-        let (wire_bytes, pack_bytes) = dw6_bytes(max_rows, hidden);
+        let (wire_bytes, pack_bytes) = leg_layout(max_rows, hidden);
         match hip.enable_peer_access(peer_device) {
             Ok(()) => {}
             Err(e) if e.hip_status() == Some(saber_hip::HipError::PeerAccessAlreadyEnabled) => {}
@@ -203,7 +213,7 @@ impl Q27Dw {
     #[must_use]
     pub fn device_bytes(&self) -> u64 {
         let w = self.wire.borrow();
-        2 * (2 * w.slot_bytes() + DW_ALIGN) + self.packs.iter().map(DevicePtr::len).sum::<u64>()
+        2 * (2 * w.stride() + DW_ALIGN) + self.packs.iter().map(DevicePtr::len).sum::<u64>()
     }
 
     /// The end line.
@@ -262,7 +272,11 @@ impl Q27Dw {
             Some(saber_kernels::rules::ArgValue::I32 { ival }) => *ival,
             _ => -1,
         };
-        let k = (key("n_groups"), key("n_chunks"));
+        let k = if one.op == "allreduce_exact" {
+            (key("n16"), 0)
+        } else {
+            (key("n_groups"), key("n_chunks"))
+        };
         let mut forms = self.forms.borrow_mut();
         if let std::collections::btree_map::Entry::Vacant(v) = forms.entry(k) {
             v.insert(
@@ -283,7 +297,7 @@ impl Q27Dw {
             .unwrap_or((words + 4 * DW_PULLED, 0));
         let send = w.send_slot().map_err(dev("the send slot"))?;
         let (_, fs) = w.flag_word(0).map_err(dev("the flag word"))?;
-        let (_, _, acks) = w.ack_ticket().map_err(dev("the ack ticket"))?;
+        let acks = plan.s;
         // the pricing probe: nothing waits the flag (fs 0 passes at once)
         let fs = if self.probe > 0 { 0 } else { fs };
         let (enc, dec) = form
@@ -456,7 +470,7 @@ pub fn cross_cut_bytes(plan: &saber_exec::layer::BlockPlan<'_>) -> (u64, u64, u6
     let mut first: BTreeMap<&str, (u32, bool)> = BTreeMap::new();
     for step in &plan.steps {
         let taken = matches!(&step.route, Route::Kernel { descs, .. }
-            if descs.len() == 1 && descs[0].op == "allreduce_wht" && descs[0].kernel == ks::AR_WPAR_SOURCE);
+            if descs.len() == 1 && eligible(&descs[0].op, &descs[0].kernel));
         for (_, src) in &step.bindings {
             if let Source::Arena { buffer, .. } = src {
                 let e = first.entry(buffer.as_str()).or_insert((seg, false));
@@ -570,6 +584,19 @@ pub fn pair_cut(live: u32, top: u32, lone: bool) -> Option<PairCut> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q27dw_exact_uses_raw_bytes_and_preserves_checked_routes() {
+        assert_eq!(leg_layout(2048, 5120), (20 << 20, 20 << 20));
+        assert!(eligible(
+            "allreduce_exact",
+            "saber_ar_oneshot_2rank_exact_bf16"
+        ));
+        assert!(!eligible(
+            "allreduce_exact",
+            "saber_ar_oneshot_2rank_exact_bf16_chk"
+        ));
+    }
 
     #[test]
     fn q27dw_bytes_put_the_scales_on_the_grid() {

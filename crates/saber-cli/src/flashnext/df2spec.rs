@@ -33,6 +33,18 @@ pub const HOLE_ROWS: u32 = 128;
 /// QW4-DFP-B1/B2 / Phase 2c: the served DFlash2 width by bucket (anchor + drafts; 8 = chain7);
 /// `8:4` unlocks +10% conc-8 throughput under TP=2 coupled drafting (`--fn-mtp-table` overrides).
 pub const DF2_TABLE: &str = "1:8,2:8,4:5,8:4,12:1,16:1";
+/// Flash-Next (`GQA=12`, `exec::wmax() == 5`) default DFlash2 width table (anchor + 4 drafts).
+pub const FN_DF2_TABLE: &str = "1:5,2:5,4:5,8:4,12:1,16:1";
+
+/// Geometry-aware default DFlash2 width table capped at `wmax`.
+#[must_use]
+pub fn default_df2_table(wmax: u32) -> &'static str {
+    if wmax >= 8 {
+        DF2_TABLE
+    } else {
+        FN_DF2_TABLE
+    }
+}
 /// The drafter pack's format tag (`tools/pack/build_ink2_dflash2.py`; Inkling's reader names it
 /// `inkling2_draft::df2::PACK_FORMAT`).
 pub const PACK_FORMAT: &str = "ink2-dflash2/1";
@@ -62,6 +74,14 @@ pub struct Df2Geom {
     pub rope_theta: f64,
 }
 
+impl Df2Geom {
+    /// Target layer indices whose attention-side mixer outputs feed the drafter (`t + 1`).
+    #[must_use]
+    pub fn tap_layers(&self) -> Vec<u32> {
+        self.taps.iter().map(|&t| t as u32 + 1).collect()
+    }
+}
+
 /// Parse a drafter `config.json` (or `manifest.json["config"]` / FITQ `meta.drafter.source.config`).
 pub fn parse_config(c: &Value) -> anyhow::Result<Df2Geom> {
     let d = &c["dflash_config"];
@@ -75,6 +95,10 @@ pub fn parse_config(c: &Value) -> anyhow::Result<Df2Geom> {
         .iter()
         .map(|x| x.as_u64().context("target_layer_ids"))
         .collect::<anyhow::Result<Vec<u64>>>()?;
+    let rope_theta = c["rope_theta"]
+        .as_f64()
+        .or_else(|| c["rope_parameters"]["rope_theta"].as_f64())
+        .context("drafter config: rope_theta")?;
     Ok(Df2Geom {
         hidden: u(c, "hidden_size")?,
         vocab: u(c, "vocab_size")?,
@@ -90,9 +114,7 @@ pub fn parse_config(c: &Value) -> anyhow::Result<Df2Geom> {
         selector_rank: u(d, "selector_rank")?,
         selector_top_k: u(d, "selector_top_k")?,
         conv_group: u(d, "conv_group_size")?,
-        rope_theta: c["rope_theta"]
-            .as_f64()
-            .context("drafter config: rope_theta")?,
+        rope_theta,
     })
 }
 
@@ -106,12 +128,13 @@ pub fn parse_manifest(m: &Value) -> anyhow::Result<Df2Geom> {
     parse_config(&m["config"])
 }
 
-/// The drafter against the target's boot geometry and the forms round A builds (the Qwen4 twin
-/// of Inkling's DFlash2 runtime: block 8, window 2,048, selector 256 / 16, conv group 16).
+/// The drafter against the target's boot geometry and the forms round A builds (block 8,
+/// window 2,048, 5 layers, 5 taps, selector 256 / 16, conv group 16; Qwen4 `H=2048` or
+/// Flash-Next `H=2560`).
 pub fn check_against(d: &Df2Geom, g: &QwGeom) -> anyhow::Result<()> {
     ensure!(
-        g.family == ModelFamily::Qwen4Moe,
-        "--fn-spec dflash2: Qwen4 only (boot model {})",
+        matches!(g.family, ModelFamily::Qwen4Moe | ModelFamily::Qwen4Exp),
+        "--fn-spec dflash2: Qwen4 / Flash-Next only (boot model {})",
         g.family.model_type()
     );
     ensure!(
@@ -123,11 +146,17 @@ pub fn check_against(d: &Df2Geom, g: &QwGeom) -> anyhow::Result<()> {
         g.vocab
     );
     ensure!(
-        d.block == BLOCK && d.window == WINDOW && d.taps == TAPS,
-        "drafter block {} window {} taps {:?}: round A builds block {BLOCK}, window {WINDOW}, \
-         taps {TAPS:?}",
+        matches!(d.hidden, 2048 | 2560),
+        "drafter hidden {} unsupported (supported: 2048, 2560)",
+        d.hidden
+    );
+    ensure!(
+        d.block == BLOCK && d.window == WINDOW && d.layers == 5 && d.taps.len() == 5,
+        "drafter block {} window {} layers {} taps {:?}: expected block {BLOCK}, window {WINDOW}, \
+         5 layers, 5 taps",
         d.block,
         d.window,
+        d.layers,
         d.taps
     );
     ensure!(
@@ -149,6 +178,16 @@ pub fn check_against(d: &Df2Geom, g: &QwGeom) -> anyhow::Result<()> {
         d.heads,
         d.kv_heads,
         d.head_dim
+    );
+    let gqa = d.heads / d.kv_heads.max(1);
+    ensure!(
+        (d.hidden == 2048 && d.heads == 16 && d.kv_heads == 2 && gqa == 8)
+            || (d.hidden == 2560 && d.heads == 32 && d.kv_heads == 8 && gqa == 4),
+        "drafter head geometry {} / {} (GQA {}) unsupported for hidden {}",
+        d.heads,
+        d.kv_heads,
+        gqa,
+        d.hidden
     );
     Ok(())
 }
@@ -450,11 +489,25 @@ mod tests {
         let mut m = manifest();
         m["config"]["dflash_config"]["target_layer_ids"] = json!([1, 9, 17, 25]);
         assert!(check_against(&parse_manifest(&m).unwrap(), &qw4()).is_err());
-        // the Flash-Next geometry refuses by family
-        let mut fnx = QwGeom::flashnext();
-        fnx.hidden = 2048;
-        fnx.vocab = 248_320;
+        // Mismatched target hidden (Flash-Next 2560 vs Qwen4 2048 drafter) refuses
+        let fnx = QwGeom::flashnext();
         assert!(check_against(&d, &fnx).is_err());
+        // Native Flash-Next D-Flash 2 drafter (H=2560, HQ=32, KVH=8, rope_parameters.rope_theta=10000) passes
+        let fn_cfg = json!({
+            "hidden_size": 2560, "vocab_size": 248320, "num_hidden_layers": 5,
+            "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
+            "intermediate_size": 7680, "sliding_window": 2048,
+            "rope_parameters": { "rope_theta": 10000.0 },
+            "dflash_config": {
+                "block_size": 8, "target_layer_ids": [5, 15, 25, 35, 45],
+                "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16,
+                "conv_group_size": 16
+            }
+        });
+        let fd = parse_config(&fn_cfg).unwrap();
+        assert_eq!(fd.tap_layers(), vec![6, 16, 26, 36, 46]);
+        assert!((fd.rope_theta - 10_000.0).abs() < 1e-6);
+        check_against(&fd, &fnx).unwrap();
     }
 
     #[test]

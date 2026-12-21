@@ -238,22 +238,30 @@ pub fn plugins_fmt_spec(
 ) -> anyhow::Result<Vec<&'static str>> {
     let mut v = plugins()?;
     if fmt == saber_mem::xtier::XtierFormat::TqdMix {
-        let (front, back) = if t46 {
-            (
-                saber_kernels::moe::PLUGIN_TQD46,
-                saber_kernels::moe::PLUGIN_TQD46_BACK,
-            )
+        if super::boot_geom().is_flashnext() {
+            v.push(saber_kernels::moe::PLUGIN_FN_TQDMIX);
+            v.push(saber_kernels::moe::PLUGIN_FN_TQDMIX_BACK);
+            // D-Flash 2 issue-ahead (`df2_mode`) uses the 16-word-block `_w8` walk twin
+            // (`flashnext_dstep_w8::fn119a_walk_w8`), which handles verify widths 2..=8.
+            v.push("flashnext_dstep_w8");
         } else {
-            (
-                saber_kernels::moe::PLUGIN_TQDMIX,
-                saber_kernels::moe::PLUGIN_TQDMIX_BACK,
-            )
-        };
-        for p in v.iter_mut() {
-            if *p == saber_kernels::moe::PLUGIN_TQD4 {
-                *p = front;
-            } else if *p == saber_kernels::moe::PLUGIN_TQD4_BACK {
-                *p = back;
+            let (front, back) = if t46 {
+                (
+                    saber_kernels::moe::PLUGIN_TQD46,
+                    saber_kernels::moe::PLUGIN_TQD46_BACK,
+                )
+            } else {
+                (
+                    saber_kernels::moe::PLUGIN_TQDMIX,
+                    saber_kernels::moe::PLUGIN_TQDMIX_BACK,
+                )
+            };
+            for p in v.iter_mut() {
+                if *p == saber_kernels::moe::PLUGIN_TQD4 {
+                    *p = front;
+                } else if *p == saber_kernels::moe::PLUGIN_TQD4_BACK {
+                    *p = back;
+                }
             }
         }
     } else if fmt == saber_mem::xtier::XtierFormat::Exl3 {
@@ -316,7 +324,18 @@ pub fn plugin_aliases_spec(
     exl3_spec: Exl3KernelSpec,
 ) -> &'static [(&'static str, &'static str)] {
     if fmt == saber_mem::xtier::XtierFormat::TqdMix {
-        if t46 {
+        if super::boot_geom().is_flashnext() {
+            &[
+                (
+                    saber_kernels::moe::PLUGIN_FN_TQDMIX,
+                    saber_kernels::moe::PLUGIN_TQD4,
+                ),
+                (
+                    saber_kernels::moe::PLUGIN_FN_TQDMIX_BACK,
+                    saber_kernels::moe::PLUGIN_TQD4_BACK,
+                ),
+            ]
+        } else if t46 {
             &[
                 (
                     saber_kernels::moe::PLUGIN_TQD46,

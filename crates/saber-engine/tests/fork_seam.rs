@@ -98,6 +98,7 @@ fn prefill_leader(exec: &mut RealExecutor<NullForward>, params: &SamplingParams)
         step_index: 0,
         position: 0,
         penalties: None,
+        ..SlotSampling::default()
     };
     let slots = vec![BatchSlot {
         request_id: RequestId(1),
@@ -168,6 +169,7 @@ fn a_branch_draws_the_leaders_row_at_its_own_key() {
             step_index: 0,
             position: 0,
             penalties: None,
+            ..SlotSampling::default()
         };
         let slots = vec![BatchSlot {
             request_id: RequestId(1),
@@ -526,6 +528,7 @@ fn prefill_step_at(
         step_index: 0,
         position: 0,
         penalties: None,
+        ..SlotSampling::default()
     };
     let slots = vec![BatchSlot {
         request_id: RequestId(1),

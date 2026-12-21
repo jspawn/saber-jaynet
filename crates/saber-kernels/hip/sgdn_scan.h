@@ -357,7 +357,8 @@ __device__ __forceinline__ void chunk_scan(const u16* __restrict__ q, const u16*
 }
 
 // QW4-W2: 32-wide V-quarter twin (`gridDim.x = 4`, 64 WGs at H=16 on 64-CU gfx1201 = 100% CU utilization).
-// Every WMMA chain, rounding, and epilogue expression is bit-exact to `chunk_scan` above.
+// FP16 keeps the original WMMA chains. In FP32 mode each state operand
+// contributes a high BF16 term and a rounded BF16 residual to both products.
 constexpr int kScanVP32 = 36;
 struct ScanLds32 {
   u16 k[kChunk][kScanKP];
@@ -381,6 +382,21 @@ __device__ __forceinline__ void chunk_scan_v32(const u16* __restrict__ q, const 
                                                const int* __restrict__ ht_idx = nullptr) {
   typedef typename StateElem<KIND>::type ST;
   __shared__ __attribute__((aligned(16))) ScanLds32 L;
+  __shared__ __attribute__((aligned(16))) u16 residual[KIND == kStateF32 ? 32 : 1][kScanKP];
+  auto stage_state = [&](int vrow, int col, f32x8 values) {
+    u16* sp = &L.s[vrow][col];
+    if constexpr (KIND == kStateF32) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const u16 hi = rne16(values[j]);
+        sp[j] = hi;
+        residual[vrow][col + j] = rne16(values[j] - bf(hi));
+      }
+    } else {
+      *(u32x2*)sp = u32x2{away16x2(values[0], values[1]), away16x2(values[2], values[3])};
+      *(u32x2*)(sp + 4) = u32x2{away16x2(values[4], values[5]), away16x2(values[6], values[7])};
+    }
+  };
   const int bv = blockIdx.x, hv = blockIdx.y, nq = blockIdx.z;
   const int v0 = 32 * bv;
   const int hq = hv / (H / Hg);
@@ -402,9 +418,7 @@ __device__ __forceinline__ void chunk_scan_v32(const u16* __restrict__ q, const 
     state_load<KIND, 8>(tmp, h0 + (long)(v0 + 16 * vt + c) * kDim + 16 * KT + 8 * h);
 #pragma unroll
     for (int e = 0; e < 8; ++e) St[kt][e] = tmp[e];
-    u16* sp = &L.s[16 * vt + c][16 * KT + 8 * h];
-    *(u32x2*)sp = u32x2{away16x2(St[kt][0], St[kt][1]), away16x2(St[kt][2], St[kt][3])};
-    *(u32x2*)(sp + 4) = u32x2{away16x2(St[kt][4], St[kt][5]), away16x2(St[kt][6], St[kt][7])};
+    stage_state(16 * vt + c, 16 * KT + 8 * h, St[kt]);
   }
 
   const long kpitch = (long)Hg * kDim, vpitch = (long)H * kDim;
@@ -488,6 +502,11 @@ __device__ __forceinline__ void chunk_scan_v32(const u16* __restrict__ q, const 
       const bf16x8 fk1 = frag_row(&L.k[16 * (ptb + 1) + c][16 * sk], h);
       U = wmma(fk, fs, U);
       O = wmma(fs, fq, O);
+      if constexpr (KIND == kStateF32) {
+        const bf16x8 lo = frag_row(&residual[16 * vt + c][16 * sk], h);
+        U = wmma(fk, lo, U);
+        O = wmma(lo, fq, O);
+      }
       P[0] = wmma(fk0, fq, P[0]);
       P[1] = wmma(fk1, fq, P[1]);
       if (sk & 1) {
@@ -640,9 +659,7 @@ __device__ __forceinline__ void chunk_scan_v32(const u16* __restrict__ q, const 
 #pragma unroll
       for (int kt = 0; kt < 2; ++kt) {
         const int KT = kt0 + kt;
-        u16* sp = &L.s[16 * vt + c][16 * KT + 8 * h];
-        *(u32x2*)sp = u32x2{away16x2(St[kt][0], St[kt][1]), away16x2(St[kt][2], St[kt][3])};
-        *(u32x2*)(sp + 4) = u32x2{away16x2(St[kt][4], St[kt][5]), away16x2(St[kt][6], St[kt][7])};
+        stage_state(16 * vt + c, 16 * KT + 8 * h, St[kt]);
       }
     }
     lds_sync();

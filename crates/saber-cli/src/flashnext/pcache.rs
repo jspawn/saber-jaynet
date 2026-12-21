@@ -1416,7 +1416,13 @@ impl Tree {
             "--fn-prefix-tree-ram-gib: must be 0.5..=8 GiB per rank (256..=4096 pages of 2 MiB, \
              got {pages} pages)"
         );
-        let slab = hip.host_malloc(u64::from(pages) * TREE_PAGE)?;
+        // Isolate the large, late cache allocation from the model's page policy.
+        let bytes = u64::from(pages) * TREE_PAGE;
+        let slab = if std::env::var("SABER_TREE_SHMEM").as_deref() == Ok("1") {
+            hip.host_malloc_shmem(bytes)?
+        } else {
+            hip.host_malloc(bytes)?
+        };
         let words =
             hip.malloc_with_flags(GATE_BYTES as u64, saber_hip::MallocFlags::FineGrained)?;
         let vring = hip.host_malloc((GATE_SLOTS * GATE_BYTES) as u64)?;

@@ -40,7 +40,7 @@ use std::sync::Arc;
 use saber_model::draft::Verified;
 use saber_plan::{Bucket, Phase};
 use saber_serve::engine::{PromptPositionLogprobs, RequestId, SampledLogprobs, TokenId};
-use saber_serve::sampling::SamplingParams;
+use saber_serve::sampling::{ForcedStep, SamplingParams};
 
 /// Identifies one sequence inside the scheduler. Unique for the life of the process; a request is
 /// one sequence today (`n > 1` is not implemented — see the crate docs).
@@ -165,6 +165,8 @@ pub struct SlotSampling {
     /// The tokens the penalties read, when they bind. `None` is the common case and means the
     /// sampler does not touch a logit before the argmax.
     pub penalties: Option<Arc<PenaltyHistory>>,
+    /// Forced-prefix state for this step (`tool_choice: "required"` / named function).
+    pub forced: ForcedStep,
 }
 
 impl SlotSampling {
@@ -181,6 +183,7 @@ impl SlotSampling {
             step_index: 0,
             position: 0,
             penalties: None,
+            forced: ForcedStep::Inactive,
         }
     }
 

@@ -4,9 +4,9 @@ arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_gdn.hip"
 source_sha256 = "fd8ef412f94cb6034590cf7717f50c0c20283f8bc0c2699500d5ba90b1d5af11"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "b3a0a050ea0fe2433be7e8cd7ff35d8e45322354ad37368f2b5ee67def696c92"
+build_hash = "3bfa96f52f28726b95251ebfaf998a254a87436b3764b3ee8e45a600d1a1f441"
 hsaco = "flashnext_gdn.hsaco"
-hsaco_sha256 = "17a4c7a72ecb7d1dda8b571ec358cd2bf8015ae0fcd11d5ab042b14575344f25"
+hsaco_sha256 = "264dfc83a4a6e4c70f366b2bd3744956726673a0d5590b5a2f159f030a75e655"
 
 [[kernel]]
 name = "fn_gdn_chunk_scan_xg0_f16s_k128_v128_c64"
@@ -859,10 +859,10 @@ name = "fn_gdn_chunk_scan_xg_idx_k128_v32_c64"
 symbol = "fn_gdn_chunk_scan_xg_idx_k128_v32_c64.kd"
 kernarg_segment_size = 112
 kernarg_segment_align = 8
-group_segment_fixed_size = 44032
+group_segment_fixed_size = 52480
 private_segment_fixed_size = 0
-vgpr_count = 210
-sgpr_count = 54
+vgpr_count = 234
+sgpr_count = 55
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -1051,9 +1051,9 @@ name = "fn_gdn_chunk_scan_xg_k128_v32_c64"
 symbol = "fn_gdn_chunk_scan_xg_k128_v32_c64.kd"
 kernarg_segment_size = 92
 kernarg_segment_align = 8
-group_segment_fixed_size = 44032
+group_segment_fixed_size = 52480
 private_segment_fixed_size = 0
-vgpr_count = 210
+vgpr_count = 234
 sgpr_count = 54
 wavefront_size = 32
 max_flat_workgroup_size = 256

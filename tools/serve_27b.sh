@@ -290,6 +290,7 @@ $CTR run -d --name "$CNAME" --security-opt label=disable --security-opt seccomp=
   "${CTR_GPU[@]}" "${CTR_USER[@]}" --ipc=host --network=host \
   -v "$REPO":/work -v "$PACKS":/packs:ro ${FITQ_MOUNTS[@]+"${FITQ_MOUNTS[@]}"} -v "$CACHE_REAL":"$CACHE_REAL" -v "$SHARED":"$SHARED" \
   -v "$REPO/.cache/cargo-registry":/opt/rust/cargo/registry -w /work \
+  -e SABER_P2P_MODE="${SABER_P2P_MODE:-sdma}" \
   -e HIP_VISIBLE_DEVICES="$HIP_DEVICES" -e GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" -e CUDA_VISIBLE_DEVICES= -e LD_LIBRARY_PATH=/opt/rocm/lib \
   -e SABER_ONE_PROC="${SABER_ONE_PROC:-1}" \
   -e CARGO_TARGET_DIR=/work/.cache/target-container --entrypoint /bin/bash "$IMG" \

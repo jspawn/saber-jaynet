@@ -826,6 +826,15 @@ impl Seq {
     /// The history is built **only** under penalties because it is the one part of this whose size
     /// is the sequence's length: at prod's defaults (no penalty at all) a sampled row costs the
     /// same as a greedy one here.
+    /// Forced-prefix action for this sequence's next output token.
+    fn forced_step(&self) -> saber_serve::sampling::ForcedStep {
+        let Some(fp) = self.params.forced_prefix.as_ref() else {
+            return saber_serve::sampling::ForcedStep::Inactive;
+        };
+        let output = &self.tokens[self.prompt_len.min(self.tokens.len())..];
+        fp.step_for(output)
+    }
+
     fn sampling(&self) -> SlotSampling {
         let penalties = (self.params.presence_penalty != 0.0
             || self.params.frequency_penalty != 0.0
@@ -844,6 +853,7 @@ impl Seq {
             // its leader's prompt, so this is the decision's own index, not the schedule's.
             position: self.tokens.len().saturating_sub(self.prompt_len) as u64,
             penalties,
+            forced: self.forced_step(),
         }
     }
 }
@@ -3893,7 +3903,7 @@ impl Core {
             .enumerate()
             .map(|(i, seq_index)| {
                 let s = &self.running[*seq_index];
-                let verify_width = if s.first_step {
+                let verify_width = if s.first_step || s.forced_step().is_active() {
                     0
                 } else {
                     let w = self
@@ -3951,7 +3961,9 @@ impl Core {
             .iter()
             .map(|i| {
                 let s = &self.running[*i];
-                self.config.width.ragged_slot(&s.ema, running, s.first_step)
+                self.config
+                    .width
+                    .ragged_slot(&s.ema, running, s.first_step || s.forced_step().is_active())
             })
             .collect();
         let rows: u32 = widths.iter().map(|w| w.rows).sum();

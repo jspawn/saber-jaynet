@@ -2791,3 +2791,148 @@ async fn a_long_context_boot_accepts_a_body_past_two_mib() {
         }
     }
 }
+
+/// `tool_choice: "required"` and named function `tool_choice` must:
+/// 1. populate `SamplingParams::forced_prefix` (gated on `</think>` when thinking is on,
+///    immediate when thinking is off; full `<function=NAME>\n` for named or single-tool
+///    `"required"`, and `<tool_call>\n<function` for multi-tool `"required"`), and
+/// 2. NOT strip the resulting `tool_calls` from the HTTP reply.
+#[tokio::test]
+async fn required_and_named_tool_choice_set_forced_prefix_and_return_tool_calls() {
+    let engine = Arc::new(MockEngine::new(model_info()));
+    let reply = "Simple: 56.</think><tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n</tool_call>";
+    for _ in 0..4 {
+        engine.push_script(MockScript::in_steps_of(
+            bytes_of(reply),
+            12,
+            FinishReason::Stop,
+        ));
+    }
+    let state = ServerState::builder(
+        engine.clone(),
+        Arc::new(ByteCodec),
+        Arc::new(MinimalChatRenderer),
+    )
+    .enable_auto_tool_choice(true)
+    .tool_parser(ToolParserKind::Qwen3Coder)
+    .reasoning_parser(ReasoningParserKind::Qwen3)
+    .default_enable_thinking(true)
+    .build();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { saber_serve::server::serve(state, listener).await.unwrap() });
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/v1/chat/completions");
+
+    let two_tools = json!([
+        weather_tools()[0].clone(),
+        {"type": "function", "function": {"name": "calculator", "parameters": {"type": "object"}}}
+    ]);
+
+    // 1. Multi-tool `tool_choice="required"` with thinking ON
+    let r1: Value = client
+        .post(&url)
+        .json(&chat_body(json!({
+            "tools": two_tools,
+            "tool_choice": "required",
+            "max_tokens": 500,
+        })))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["choices"][0]["finish_reason"], json!("tool_calls"));
+    assert_eq!(
+        r1["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        json!("get_weather")
+    );
+
+    // 2. Single-tool `tool_choice="required"` with thinking OFF
+    let r2: Value = client
+        .post(&url)
+        .json(&chat_body(json!({
+            "tools": weather_tools(),
+            "tool_choice": "required",
+            "chat_template_kwargs": {"enable_thinking": false},
+            "max_tokens": 500,
+        })))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["choices"][0]["finish_reason"], json!("tool_calls"));
+    assert_eq!(
+        r2["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        json!("get_weather")
+    );
+
+    // 3. Named function `tool_choice` with thinking ON
+    let r3: Value = client
+        .post(&url)
+        .json(&chat_body(json!({
+            "tools": two_tools,
+            "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+            "max_tokens": 500,
+        })))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r3["choices"][0]["finish_reason"], json!("tool_calls"));
+    assert_eq!(
+        r3["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        json!("get_weather")
+    );
+
+    // 4. Control: `tool_choice="auto"` leaves `forced_prefix` unset
+    let _r4: Value = client
+        .post(&url)
+        .json(&chat_body(json!({
+            "tools": two_tools,
+            "tool_choice": "auto",
+            "max_tokens": 500,
+        })))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let recorded = engine.submitted();
+    assert_eq!(recorded.len(), 4);
+    let fp0 = recorded[0]
+        .params
+        .forced_prefix
+        .as_ref()
+        .expect("multi-tool required sets forced_prefix");
+    assert_eq!(fp0.after_tokens, bytes_of("</think>"));
+    assert_eq!(fp0.tokens, bytes_of("<tool_call>\n<function"));
+
+    let fp1 = recorded[1]
+        .params
+        .forced_prefix
+        .as_ref()
+        .expect("single-tool required sets forced_prefix");
+    assert!(fp1.after_tokens.is_empty(), "thinking off forces immediately");
+    assert_eq!(fp1.tokens, bytes_of("<tool_call>\n<function=get_weather>\n"));
+
+    let fp2 = recorded[2]
+        .params
+        .forced_prefix
+        .as_ref()
+        .expect("named tool_choice sets forced_prefix");
+    assert_eq!(fp2.after_tokens, bytes_of("</think>"));
+    assert_eq!(fp2.tokens, bytes_of("<tool_call>\n<function=get_weather>\n"));
+
+    assert!(
+        recorded[3].params.forced_prefix.is_none(),
+        "auto must not force a prefix"
+    );
+}

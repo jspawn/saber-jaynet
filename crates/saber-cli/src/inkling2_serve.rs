@@ -1331,6 +1331,9 @@ fn sample_row(
     row: &mut [f32],
     s: &SlotSampling,
 ) -> (TokenId, Option<SampledLogprobs>) {
+    if let Some(forced) = s.forced.token() {
+        return (forced, None);
+    }
     let params = RowParams::resolve(&s.params, VOCAB);
     let ctx = match &s.penalties {
         Some(h) => PenaltyContext {
@@ -1388,6 +1391,14 @@ fn sample_seam(
     s: &SlotSampling,
 ) -> Option<(TokenId, Option<SampledLogprobs>)> {
     let params = RowParams::resolve(&s.params, VOCAB);
+    if let Some(forced) = s.forced.token() {
+        let lp = if params.logprobs.is_some() {
+            sampler.logprobs_at(row, &params, forced).ok()
+        } else {
+            None
+        };
+        return Some((forced, lp));
+    }
     if !params.no_penalties() {
         return None;
     }

@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "p27_tree_gdn16"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/p27_tree_gdn16.hip"
-source_sha256 = "2c00bf9534900ca151ed8026940b10f19447db3e0ac2b25ba19576c496949784"
+source_sha256 = "8317fdfc60b380571721010f8f90be3908f46ff7a630e75b673045e32a87e463"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "61bb0afcbbe49d8e5299f01cde8e9ef03731ccc53691550765c200b5563c0be3"
+build_hash = "e7eeb7c2277104efcb65482b6d4a13ed9180740761fc4b27f577ba514b076258"
 hsaco = "p27_tree_gdn16.hsaco"
-hsaco_sha256 = "0f6a933942c9350f8a142372dbb3e230bb679e67abe8d9de042b0ede3837e2ac"
+hsaco_sha256 = "2c6f1b75de6747abad991fc09cc7201723aae8418b8055da3a01efbdb901a052"
 
 [[kernel]]
 name = "p27_gdn_tree16_advance_f16s_k128_v128"
@@ -263,6 +263,186 @@ group_segment_fixed_size = 18752
 private_segment_fixed_size = 0
 vgpr_count = 142
 sgpr_count = 50
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "q"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "k"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "v"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "av"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "bv"
+
+[[kernel.arg]]
+offset = 40
+size = 8
+value_kind = "by_value"
+name = "ab_stride"
+
+[[kernel.arg]]
+offset = 48
+size = 8
+value_kind = "global_buffer"
+name = "a_log"
+
+[[kernel.arg]]
+offset = 56
+size = 8
+value_kind = "global_buffer"
+name = "dt_bias"
+
+[[kernel.arg]]
+offset = 64
+size = 8
+value_kind = "global_buffer"
+name = "state"
+
+[[kernel.arg]]
+offset = 72
+size = 8
+value_kind = "by_value"
+name = "st_slot"
+
+[[kernel.arg]]
+offset = 80
+size = 8
+value_kind = "by_value"
+name = "st_head"
+
+[[kernel.arg]]
+offset = 88
+size = 8
+value_kind = "global_buffer"
+name = "slot"
+
+[[kernel.arg]]
+offset = 96
+size = 8
+value_kind = "global_buffer"
+name = "o"
+
+[[kernel.arg]]
+offset = 104
+size = 8
+value_kind = "global_buffer"
+name = "cu"
+
+[[kernel.arg]]
+offset = 112
+size = 8
+value_kind = "global_buffer"
+name = "anc"
+
+[[kernel.arg]]
+offset = 120
+size = 8
+value_kind = "global_buffer"
+name = "ts_in"
+
+[[kernel.arg]]
+offset = 128
+size = 8
+value_kind = "global_buffer"
+name = "ts_out"
+
+[[kernel.arg]]
+offset = 136
+size = 8
+value_kind = "by_value"
+name = "ts_seq"
+
+[[kernel.arg]]
+offset = 144
+size = 8
+value_kind = "by_value"
+name = "ts_head"
+
+[[kernel.arg]]
+offset = 152
+size = 8
+value_kind = "global_buffer"
+name = "acc"
+
+[[kernel.arg]]
+offset = 160
+size = 8
+value_kind = "global_buffer"
+name = "zg"
+
+[[kernel.arg]]
+offset = 168
+size = 8
+value_kind = "global_buffer"
+name = "nw"
+
+[[kernel.arg]]
+offset = 176
+size = 4
+value_kind = "by_value"
+name = "neps"
+
+[[kernel.arg]]
+offset = 180
+size = 4
+value_kind = "by_value"
+name = "nact"
+
+[[kernel.arg]]
+offset = 184
+size = 4
+value_kind = "by_value"
+name = "h"
+
+[[kernel.arg]]
+offset = 188
+size = 4
+value_kind = "by_value"
+name = "hg"
+
+[[kernel.arg]]
+offset = 192
+size = 4
+value_kind = "by_value"
+name = "scale"
+
+[[kernel.arg]]
+offset = 196
+size = 4
+value_kind = "by_value"
+name = "sp_thr"
+
+[[kernel]]
+name = "p27_gdn_tree16_f32s_k128_v128_ab1_norm0_vs1_adv0"
+symbol = "p27_gdn_tree16_f32s_k128_v128_ab1_norm0_vs1_adv0.kd"
+kernarg_segment_size = 200
+kernarg_segment_align = 8
+group_segment_fixed_size = 18752
+private_segment_fixed_size = 0
+vgpr_count = 137
+sgpr_count = 48
 wavefront_size = 32
 max_flat_workgroup_size = 256
 

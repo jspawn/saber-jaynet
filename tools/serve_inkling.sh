@@ -148,7 +148,7 @@ DF2=$(dirname "$PROOT")/inkling-2-mini-dflash2
 $CTR rm -f "$CNAME" >/dev/null 2>&1 || true
 $CTR run -d --name "$CNAME" --security-opt label=disable --security-opt seccomp=unconfined \
   "${CTR_GPU[@]}" "${CTR_USER[@]}" --ipc=host --network=host \
-  -e HIP_VISIBLE_DEVICES="$DEVS" -e LD_LIBRARY_PATH=/opt/rocm/lib "${MNT[@]}" \
+  -e SABER_ONE_PROC="${SABER_ONE_PROC:-1}" -e HIP_VISIBLE_DEVICES="$DEVS" -e LD_LIBRARY_PATH=/opt/rocm/lib "${MNT[@]}" \
   -v "$REPO":/work:ro -v "$BIN":/opt/saber/saber:ro -w /work --entrypoint /opt/saber/saber "$IMG" \
   engine --pack "$PACK" --tp "$TP" --prebuilt /work/prebuilt/gfx1201 --hip-lib /opt/rocm/lib/libamdhip64.so.7 \
   --ink-serve "$PORT" --ink-serve-seqs 8 --ink-out /out "$@" >/dev/null || { echo "$CTR run failed" >&2; exit 1; }

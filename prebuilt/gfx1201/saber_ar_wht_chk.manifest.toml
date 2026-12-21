@@ -4,9 +4,9 @@ arch = "gfx1201"
 source = "crates/saber-kernels/hip/saber_ar_wht_chk.hip"
 source_sha256 = "a697e4f4830763587289e06ac078e947cd6d30ffb93b22566f740e0ccb8c67d3"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "8fb3b6178954ca33343bf300ff26316bc58a753c8a97b06bde2f30b2d5619e6b"
+build_hash = "fe2ccf07d1074db643f57e16d0ddfd23202e41043e6636ce1093d842a290d179"
 hsaco = "saber_ar_wht_chk.hsaco"
-hsaco_sha256 = "e080cad49dab3fe5adb42fe97fdae8c2b62043bb4a1cb0008cbfdbfa04450141"
+hsaco_sha256 = "7ed9d19eceaa316dfdf0423dbcca7c75fc060d8fda5def2162aeb3c4ad2538a4"
 
 [[kernel]]
 name = "saber_ar_oneshot_2rank_wht4_bf16_chk"

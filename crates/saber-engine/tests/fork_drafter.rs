@@ -734,6 +734,7 @@ fn at_the_fork_the_branchs_run_is_a_copy_of_the_leaders_in_pages_of_its_own() {
             step_index: 0,
             position: 0,
             penalties: None,
+            ..SlotSampling::default()
         },
     }];
     let out = exec.execute(&StepBatch {

@@ -5,3 +5,5 @@
 // (hc_count, hidden, lowrank) to these objects). Built with -ffp-contract=off (the parent's row).
 #define FN_GEOM_QW4 1
 #include "flashnext_hc8p.hip"
+
+#include "qw4_hc_fitq.h"

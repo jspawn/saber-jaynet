@@ -25,9 +25,9 @@ Usage:
   tools/serve.sh stop
 
 Options:
-  --model PATH       Path to a .fitq file, a .fitq model directory, or a legacy Saber pack
+  --model PATH       Path to a .fitq file/dir, an EXL3 v2 directory, or a legacy Saber pack
   --drafter PATH     Optional D-Flash 2 drafter (.fitq file, directory, or legacy pack; "off" disables)
-  --tp 1|2           Tensor parallel width (default: 2; Qwen4 FITQ, 27B, and Inkling 2 support 1 or 2)
+  --tp 1|2           Tensor parallel width (default: 2; Qwen4 FITQ/EXL3 v2, 27B, and Inkling 2 support 1 or 2)
   --port PORT        HTTP listen port (default: 8080)
   --vision MODE      Vision tower mode: on | lazy | off (auto when omitted)
   --no-build         Skip container release build and reuse existing binary
@@ -55,7 +55,9 @@ mp = os.path.join(root, "manifest.json")
 if os.path.isfile(mp):
     m = json.load(open(mp))
     mod = m.get("model", "")
-    if mod in ("qwen4_moe", "qwen4_exp"):
+    if mod == "qwen4_exp":
+        print("flashnext"); sys.exit(0)
+    if mod == "qwen4_moe":
         print("qwen4"); sys.exit(0)
     if mod == "inkling2_loop":
         print("inkling2"); sys.exit(0)
@@ -67,12 +69,15 @@ if os.path.isfile(cp):
     c = json.load(open(cp))
     mt = c.get("model_type") or c.get("text_config", {}).get("model_type", "")
     tc_mt = c.get("text_config", {}).get("model_type", "")
-    if mt in ("qwen4_moe", "qwen4_exp") or tc_mt in ("qwen4_moe", "qwen4_exp"):
+    if mt == "qwen4_exp" or tc_mt == "qwen4_exp":
+        print("flashnext"); sys.exit(0)
+    if mt == "qwen4_moe" or tc_mt == "qwen4_moe":
         print("qwen4"); sys.exit(0)
     if mt == "inkling2_loop" or tc_mt == "inkling2_loop":
         print("inkling2"); sys.exit(0)
     if "num_experts" in c.get("text_config", {}) or "num_experts" in c:
-        print("qwen4"); sys.exit(0)
+        tc = c.get("text_config", c)
+        print("flashnext" if tc.get("hidden_size") == 2560 else "qwen4"); sys.exit(0)
     print("27b"); sys.exit(0)
 
 # 3. Bare .fitq header inspection (works even without config.json)
@@ -85,6 +90,9 @@ if fp and os.path.isfile(fp):
     if any("mlp.experts.0." in k for k in keys):
         if any("language_model.model.embed_norm" in k or "final_input.query" in k for k in keys):
             print("inkling2"); sys.exit(0)
+        emb = keys.get("model.language_model.embed_tokens.weight") or keys.get("model.embed_tokens.weight") or {}
+        if emb.get("shape", [0, 0])[-1] == 2560:
+            print("flashnext"); sys.exit(0)
         print("qwen4"); sys.exit(0)
     if any("linear_attn.in_proj_qkv" in k for k in keys):
         print("27b"); sys.exit(0)
@@ -124,7 +132,11 @@ for fp in found:
         if "fc.weight" in ks or "model.fc.weight" in ks:
             role = "drafter"
         if any("mlp.experts.0." in k for k in ks):
-            fam = "inkling2" if any("final_input.query" in k for k in ks) else "qwen4"
+            if any("final_input.query" in k for k in ks):
+                fam = "inkling2"
+            else:
+                emb = ks.get("model.language_model.embed_tokens.weight") or ks.get("model.embed_tokens.weight") or {}
+                fam = "flashnext" if emb.get("shape", [0, 0])[-1] == 2560 else "qwen4"
         elif any("linear_attn.in_proj_qkv" in k for k in ks):
             fam = "27b"
         elif role == "drafter":
@@ -132,7 +144,7 @@ for fp in found:
             if os.path.isfile(cp):
                 c = json.load(open(cp))
                 h = c.get("hidden_size", 0)
-                fam = "qwen4" if h in (2048, 2560) else ("inkling2" if h == 2304 else "27b")
+                fam = "flashnext" if h == 2560 else ("qwen4" if h == 2048 else ("inkling2" if h == 2304 else "27b"))
     except Exception:
         pass
     print(f"{role:10s} {fam:9s} {vis:6s} {sz:6.2f}GB {d}")
@@ -200,6 +212,30 @@ NB=()
 [ -n "$PORT_ARG" ] && export PORT="$PORT_ARG"
 
 case "$FAMILY" in
+  flashnext)
+    export PACK="$MODEL"
+    if [ "$DRAFTER" = off ] || [ "$DRAFTER" = none ]; then
+      export FN_SPEC=off
+    elif [ -n "$DRAFTER" ]; then
+      export FN_SPEC=dflash2
+      export FN_DRAFT_PACK="$DRAFTER"
+    elif is_fitq_src "$MODEL"; then
+      parent=$(dirname "$( [ -f "$MODEL" ] && dirname "$MODEL" || echo "$MODEL" )")
+      cand=""
+      for pat in "*Flash-Next*DFlash2*FITQ*" "*DFlash2*FITQ*8.00*" "*DFlash2*FITQ*6.00*" "*DFlash2*FITQ*"; do
+        for d in "$parent"/$pat; do
+          if is_fitq_src "$d"; then cand="$d"; break 2; fi
+        done
+      done
+      if [ -n "$cand" ]; then
+        echo "== saber serve: auto-selected sibling FitQ D-Flash 2 drafter: $cand"
+        export FN_SPEC=dflash2
+        export FN_DRAFT_PACK="$cand"
+      fi
+    fi
+    [ -n "$VISION" ] && EXTRA+=(--fn-vision "$VISION")
+    exec "$REPO/tools/serve_flashnext.sh" "${NB[@]}" "${EXTRA[@]}"
+    ;;
   qwen4)
     export PACK="$MODEL"
     if [ "$DRAFTER" = off ] || [ "$DRAFTER" = none ]; then

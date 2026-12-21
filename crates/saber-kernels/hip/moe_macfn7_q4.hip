@@ -540,7 +540,7 @@ __device__ __forceinline__ void far_exchange(const int nb, const int T, const __
         // 40 s of the 100 MHz realtime clock: a peer KFD-queue eviction (FN121: > 50 ms served steps)
         // is a WAIT, never a timeout (FN137b h2: a 50 ms bound timed out 19 times on a served boot);
         // the shipped one-shot bounds its spin at SABER_AR_SPIN_MAX polls, the same order
-        if (far_now() - t0 > 4000000000ull) { atomicAdd(&fa.diag[0], 1u); break; }
+        if (far_now() - t0 > 4000000000ull) { atomicAdd(&fa.diag[0], 1u); __builtin_trap(); }
       }
     }
     if (FMODE == 2) {   // _chk: the peer is at this call or the next one, never further

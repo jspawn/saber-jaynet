@@ -4,9 +4,9 @@ arch = "gfx1201"
 source = "crates/saber-kernels/hip/saber_ar_wht_split.hip"
 source_sha256 = "d32128674b08277c2863041fb953edbe55e874846ae3ee8bb1a4093047e2f11a"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "7d5c43c159220711b4fed82bf76d95a010410bdd2fea0b3a8ce87e9271ef0766"
+build_hash = "abf4778b7e89a56fb9e2b425ee4a41ecd25a301f4c399b98b55b4a12d458abd6"
 hsaco = "saber_ar_wht_split.hsaco"
-hsaco_sha256 = "492cfe9c884162aa2d9077843431b4646df8af427b9525351ae8b738a4142a5b"
+hsaco_sha256 = "ca1cf5f59d7e6ee9c5f1c3839de9a26b0cc6dd2907ac984b0adafccb75f9818c"
 
 [[kernel]]
 name = "saber_ar_split_2rank_wht6_bf16_push"

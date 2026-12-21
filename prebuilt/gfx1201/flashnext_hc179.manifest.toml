@@ -2,9 +2,9 @@ schema_version = 1
 plugin = "flashnext_hc179"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_hc179.hip"
-source_sha256 = "4ee152d4b26411121110772f843917bde197b19a6da6db25cc77678d876e5216"
+source_sha256 = "52c8bba46cd69d476573e3cb4f9b3e613986fcf22b94310c6ea92a549b26040a"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "27d61d4650a2d8d483e99900e4d21acd8b8ba6e6aeaf7a19e586ea8698562e53"
+build_hash = "786b9da39e4153441a1ed0e932a5be81536a47d7a2a78e1e8968b81a76e74ce4"
 hsaco = "flashnext_hc179.hsaco"
 hsaco_sha256 = "89621d24437d6fafa50ea54edad77727539ae515295f2574c88d6ff6f9429e0b"
 

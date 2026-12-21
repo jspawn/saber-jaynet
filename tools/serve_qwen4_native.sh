@@ -160,6 +160,9 @@ if is_fitq_src "$PACK" || is_exl3_src "$PACK"; then
   if ! has_extra_flag --fn-ple-resident; then
     ENGINE_ARGS+=(--fn-ple-resident)
   fi
+  if is_exl3_src "$PACK" && ! has_extra_flag --fn-hc-backend; then
+    ENGINE_ARGS+=(--fn-hc-backend bf16)
+  fi
   if ! has_extra_flag --fn-thinking; then
     ENGINE_ARGS+=(--fn-thinking "$FN_THINKING")
   fi
@@ -231,6 +234,13 @@ if is_fitq_src "$PACK" || is_exl3_src "$PACK"; then
     HIP_VISIBLE_DEVICES="$HIP_DEVS"
     GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}"
     SABER_ONE_PROC="${SABER_ONE_PROC:-1}"
+    SABER_P2P_MODE="${SABER_P2P_MODE:-sdma}"
+    SABER_QW4_BF16_DU="${SABER_QW4_BF16_DU:-1}"
+    SABER_QW4_TREE_FRONT="${SABER_QW4_TREE_FRONT:-1}"
+    SABER_TREE_SHMEM="${SABER_TREE_SHMEM:-0}"
+    SABER_TREE_SETTLE="${SABER_TREE_SETTLE:-0}"
+    SABER_QW4_FRONT10="${SABER_QW4_FRONT10:-1}"
+    SABER_QW4_BF16_TILE="${SABER_QW4_BF16_TILE:-0}"
     SABER_NVME="$NVME"
     CUDA_VISIBLE_DEVICES=
     TOKENIZERS_PARALLELISM=false
@@ -238,7 +248,8 @@ if is_fitq_src "$PACK" || is_exl3_src "$PACK"; then
     LD_LIBRARY_PATH="$ROCM/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   )
   for var in SABER_DF2_REP_BODY SABER_PF_HC_SP SABER_PF_SP_SLICES \
-             SABER_PREFILL_BATCH SABER_TREE_B2 SABER_PF_SDMA_PULL; do
+             SABER_PREFILL_BATCH SABER_TREE_B2 SABER_PF_SDMA_PULL \
+             SABER_GRAPH_SYMBOLS SABER_TQD_R512_FUSED; do
     [[ -z "${!var:-}" ]] || ENV_ARGS+=("$var=${!var}")
   done
   echo "== starting native Qwen4 FITQ on $HOST:$PORT (TP=$TP, HIP_VISIBLE_DEVICES=$HIP_DEVS, ONE_PROC=${SABER_ONE_PROC:-1})" >&2

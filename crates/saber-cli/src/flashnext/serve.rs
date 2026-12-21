@@ -976,6 +976,18 @@ pub fn device_row(o: &RowOut, penalty_ids: &[TokenId]) -> DeviceRow {
 #[must_use]
 pub fn row_req(s: &SlotSampling) -> (RowParams, Vec<TokenId>, RowReq) {
     let params = RowParams::resolve(&s.params, VOCAB);
+    if s.forced.token().is_some() {
+        return (
+            params,
+            Vec::new(),
+            RowReq {
+                probes: Vec::new(),
+                temp: 0.0,
+                lse: params.logprobs.is_some(),
+                tk: 0,
+            },
+        );
+    }
     let ctx = penalty_ctx(s);
     let ids = params.penalty_ids(&ctx);
     let temp = if !params.is_greedy() && params.top_p < 1.0 {
@@ -1017,6 +1029,16 @@ pub fn sample(
     pen: &[TokenId],
     s: &SlotSampling,
 ) -> Option<(TokenId, Option<SampledLogprobs>)> {
+    if let Some(forced) = s.forced.token() {
+        let lp = if params.logprobs.is_some() {
+            sampler
+                .logprobs_at(&device_row(o, pen), params, forced)
+                .ok()
+        } else {
+            None
+        };
+        return Some((forced, lp));
+    }
     let ctx = penalty_ctx(s);
     let mut noise: Box<dyn saber_serve::sampler::NoiseSource> = match s.params.seed {
         Some(seed) => Box::new(saber_serve::sampler::SeededNoise::new(

@@ -13,6 +13,7 @@
 //!   (TP=2 / EP=2 with the tiers).
 
 pub mod bufs;
+mod command_wire;
 pub mod couple;
 pub mod cstop;
 pub mod cstop_cal;

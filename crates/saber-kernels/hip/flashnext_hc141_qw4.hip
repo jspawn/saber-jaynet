@@ -917,3 +917,4 @@ extern "C" __global__ __launch_bounds__(256) void qw4_hc_du_m64_final_h8(
     __bf16 *__restrict__ bi, int m, float eps) {
   qw4_hc_du_m64_body<2, 0>(src, blk, inj, hid, nw, wdn, wij, wup, part, bar, xnorm, inj_out, bi, m, eps);
 }
+#include "qw4_hc_bf16.h"

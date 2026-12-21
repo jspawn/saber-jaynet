@@ -80,6 +80,9 @@ __device__ __forceinline__ int4 add_word(int4 a, int4 b) {
 __device__ __forceinline__ u32 take_seq(u32* seq, int b, u32* bcast) {
   if (threadIdx.x == 0) *bcast = atomicAdd(seq + b, 1u) + 1u;
   __syncthreads();
+  // A wrapped sequence or expired wait cannot authorize a scratch read.
+  // Fail the dispatch before any dependent work can publish an invalid result.
+  if (*bcast == 0u) __builtin_trap();
   return *bcast;
 }
 
@@ -113,7 +116,7 @@ __device__ __forceinline__ u64 signal_wait(u32* peer_flag, const u32* my_flag, u
   flag_release(peer_flag, s);
   u64 z = 0;
   while (flag_acquire(my_flag) < s) {
-    if (++z > SABER_AR_SPIN_MAX) break;
+    if (++z > SABER_AR_SPIN_MAX) __builtin_trap();
   }
   return z;
 }

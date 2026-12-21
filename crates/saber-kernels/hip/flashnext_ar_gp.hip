@@ -88,7 +88,7 @@ qw4_ar_sdma_wait_ack(const unsigned* my_ack, unsigned need_seq) {
     sar::u64 z = 0;
     while (sar::flag_acquire(my_ack) < need_seq) {
       __builtin_amdgcn_s_sleep(2);
-      if (++z > SABER_AR_SPIN_MAX) break;
+      if (++z > SABER_AR_SPIN_MAX) __builtin_trap();
     }
   }
 }
@@ -115,7 +115,7 @@ qw4_ar_sdma_wht6_unpack_add(const char* my_scr, const char* loc, unsigned short*
     sar::u64 z = 0;
     while (sar::flag_acquire(my_ready) < seq) {
       __builtin_amdgcn_s_sleep(2);
-      if (++z > SABER_AR_SPIN_MAX) break;
+      if (++z > SABER_AR_SPIN_MAX) __builtin_trap();
     }
   }
   __syncthreads();
@@ -174,8 +174,40 @@ qw4_ar_sdma_wait_ack_all(const unsigned* my_ack_base, int n_slices, unsigned seq
       sar::u64 z = 0;
       while (sar::flag_acquire(my_ack_base + k) < seq) {
         __builtin_amdgcn_s_sleep(2);
-        if (++z > SABER_AR_SPIN_MAX) break;
+        if (++z > SABER_AR_SPIN_MAX) __builtin_trap();
       }
+    }
+  }
+}
+
+// Same launch ABI as the packed path. Each group is 64 BF16 elements.
+// No conversion of either operand before sar::add_word.
+extern "C" __global__ void __launch_bounds__(256)
+qw4_ar_sdma_bf16_pack(const int4* in, int4* dst, int groups, int, long) {
+  for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < 8u * groups; i += gridDim.x * blockDim.x)
+    dst[i] = in[i];
+  sar::fence_sys();
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+qw4_ar_sdma_bf16_unpack_add(const int4* peer, const int4* local, int4* out, const unsigned* ready,
+                            unsigned* ack, unsigned* ctr, int groups, int, long, unsigned seq) {
+  if (threadIdx.x == 0) {
+    sar::u64 spins = 0;
+    while (sar::flag_acquire(ready) < seq) {
+      if (++spins > SABER_AR_SPIN_MAX) __builtin_trap();
+      __builtin_amdgcn_s_sleep(2);
+    }
+  }
+  __syncthreads();
+  sar::acquire_opt(1);
+  for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < 8u * groups; i += gridDim.x * blockDim.x)
+    out[i] = sar::add_word<sar::kBf16>(local[i], peer[i]);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    if (__hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1) {
+      __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      sar::flag_release(ack, seq);
     }
   }
 }

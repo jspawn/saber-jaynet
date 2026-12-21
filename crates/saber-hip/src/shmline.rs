@@ -34,7 +34,8 @@
 //! |---|---|---|
 //! | 0 | `seq` -- the call that filled the slot (0 = never) | LAST, with Release |
 //! | 8 | `len` -- payload bytes | before `seq` |
-//! | 16..64 | reserved (0) | -- |
+//! | 16..24 | parked command reader (Linux) | while waiting |
+//! | 24..64 | reserved (0) | -- |
 //! | 64 .. 64 + round8(len) | payload, 8-byte words (the tail word zero-padded) | first |
 //! | 64 + round8(len) | trailer = `seq` | before `seq` |
 //!
@@ -418,19 +419,45 @@ impl ShmLine {
         Ok(theirs)
     }
 
-    /// Variable-length peer exchange (e.g. rank 0 sends a command frame while rank 1 sends `&[]`).
-    ///
-    /// Spins hot for 2 ms so active decode/commit handshakes land in <1 us with zero syscalls, then
-    /// sleeps in 200 us steps to avoid burning CPU while idle. When `idle_wait` is true (follower
-    /// waiting for the next command between requests), the wait has no timeout; when false, it
-    /// enforces `self.timeout`.
+    // Park on a separate shared word. The writer clears it after publication.
+    // If the clear races the syscall, FUTEX_WAIT sees zero and returns EAGAIN.
+    #[cfg(target_os = "linux")]
+    fn park(&self, slot: usize, seq: u64, remaining: Duration) {
+        let flag = self.word(slot + 16);
+        flag.store(1, Ordering::SeqCst);
+        if self.word(slot).load(Ordering::SeqCst) != seq {
+            let ns = remaining.min(Duration::from_millis(250)).as_nanos();
+            let ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: ns as _,
+            };
+            // SAFETY: aligned low word of the live shared flag, timespec lives
+            // through the call. Always recheck the header after any wake/error.
+            unsafe {
+                libc::syscall(libc::SYS_futex, flag.as_ptr(), libc::FUTEX_WAIT, 1, &ts);
+            }
+        }
+        flag.store(0, Ordering::Relaxed);
+    }
+
+    /// Variable-length command exchange. Idle followers park after a brief spin.
+    /// Heartbeats must arrive within the configured deadline on either side.
     ///
     /// # Errors
-    /// [`Self::post`]'s, a timeout (when `!idle_wait`), a protocol mismatch, a payload exceeding
-    /// `self.cap`, or a torn read.
+    /// A timeout, protocol mismatch, oversized frame or torn read.
     pub fn exchange_var(&mut self, mine: &[u8], idle_wait: bool) -> Result<Vec<u8>, String> {
         let seq = self.seq + 1;
         self.post(seq, mine)?;
+        #[cfg(target_os = "linux")]
+        {
+            let flag = self.word(self.slot_off(self.rank, seq) + 16);
+            if flag.swap(0, Ordering::SeqCst) != 0 {
+                // SAFETY: same live, aligned shared word as in park().
+                unsafe {
+                    libc::syscall(libc::SYS_futex, flag.as_ptr(), libc::FUTEX_WAKE, 1);
+                }
+            }
+        }
         let peer = 1 - self.rank;
         let s = self.slot_off(peer, seq);
         let mut h = self.word(s).load(Ordering::Acquire);
@@ -446,13 +473,22 @@ impl ShmLine {
                     ));
                 }
                 let el = t.elapsed();
-                if !idle_wait && el > self.timeout {
+                if el >= self.timeout {
                     return Err(format!(
                         "cmd line rank {}: the peer never posted call {seq} (slot at {h})",
                         self.rank
                     ));
                 }
                 spins += 1;
+                #[cfg(target_os = "linux")]
+                if idle_wait && el >= Duration::from_millis(2) {
+                    self.park(s, seq, self.timeout - el);
+                    h = self.word(s).load(Ordering::Acquire);
+                    if h == seq {
+                        break;
+                    }
+                    continue;
+                }
                 if el >= Duration::from_millis(2) {
                     std::thread::sleep(Duration::from_micros(200));
                 } else if spins > 4096 {
@@ -638,6 +674,39 @@ mod tests {
         a.post(1, &[1u8; 8]).unwrap();
         let e = a.take_with(1, 8, || {}).unwrap_err();
         assert!(e.contains("never posted call 1"), "{e}");
+    }
+
+    #[test]
+    fn asymmetric_pick_fallback_is_refused_on_both_ranks() {
+        let (mut a, mut b) = pair("fallback", 64);
+        let t = std::thread::spawn(move || a.exchange(&[]));
+        assert!(b.exchange(&[1; 64]).unwrap_err().contains("expected"));
+        assert!(t.join().unwrap().unwrap_err().contains("expected"));
+    }
+
+    #[test]
+    fn idle_reader_times_out_without_heartbeat() {
+        let (_a, mut b) = pair("idle-dead", 64);
+        b.timeout = Duration::from_millis(20);
+        assert!(b
+            .exchange_var(&[], true)
+            .unwrap_err()
+            .contains("never posted"));
+    }
+
+    #[test]
+    fn parked_reader_wakes_for_each_slot() {
+        let (mut a, mut b) = pair("parked", 64);
+        let t = std::thread::spawn(move || {
+            for seq in 1u64..=8 {
+                std::thread::sleep(Duration::from_millis(5));
+                assert_eq!(a.exchange_var(&seq.to_le_bytes(), false).unwrap(), [1]);
+            }
+        });
+        for seq in 1u64..=8 {
+            assert_eq!(b.exchange_var(&[1], true).unwrap(), seq.to_le_bytes());
+        }
+        t.join().unwrap();
     }
 
     #[test]

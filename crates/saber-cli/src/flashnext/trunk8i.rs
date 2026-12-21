@@ -343,10 +343,20 @@ impl Overlay {
 
     /// Native EXL3 v2: build rank `rank`'s in-memory `trunk8i` overlay (all target layers'
     /// GDN/QSA projections + shared `lm_head` + input signs) directly from `exl3` in parallel
-    /// across CPU threads — zero disk repack.
+    /// across CPU threads — zero disk repack (TP=2 default).
     pub fn from_exl3(
         exl3: &Arc<Exl3Ckpt>,
         rank: u32,
+        rot: &str,
+    ) -> anyhow::Result<(Self, usize)> {
+        Self::from_exl3_tp(exl3, rank, 2, rot)
+    }
+
+    /// Native EXL3 v2 `trunk8i` overlay builder parameterized on `tp ∈ {1, 2}`.
+    pub fn from_exl3_tp(
+        exl3: &Arc<Exl3Ckpt>,
+        rank: u32,
+        tp: u32,
         rot: &str,
     ) -> anyhow::Result<(Self, usize)> {
         let g = super::boot_geom();
@@ -356,12 +366,13 @@ impl Overlay {
             "had2048" => 2048,
             other => anyhow::bail!("trunk8i from_exl3: unsupported rot {other}"),
         };
-        let r = rank as usize;
+        let r = if tp == 1 { 0 } else { rank as usize };
+        let tp_u = tp as usize;
         let kd = (g.gdn_k_heads * g.gdn_k_dim) as usize;
         let vd = (g.gdn_v_heads * g.gdn_v_dim) as usize;
         let h = g.hidden as usize;
-        let hkd = kd / 2;
-        let hvd = vd / 2;
+        let hkd = kd / tp_u;
+        let hvd = vd / tp_u;
 
         let f32_bytes = |v: &[f32]| -> Vec<u8> {
             let mut b = Vec::with_capacity(v.len() * 4);
@@ -396,7 +407,7 @@ impl Overlay {
             Layer(u32),
         }
 
-        let half_v = (g.vocab as usize) / 2;
+        let half_v = (g.vocab as usize) / tp_u;
         let head_split = half_v >= 128 && half_v % 128 == 0 && exl3.has_trellis("lm_head");
         let mut jobs: Vec<Exl3TrunkJob> = Vec::with_capacity(nl as usize + 16);
         let head_nchunks = if head_split {
@@ -430,10 +441,11 @@ impl Overlay {
 
         let q_full = (g.attn_heads * 2 * g.head_dim) as usize;
         let kv_full = (g.attn_kv_heads * g.head_dim) as usize;
-        let q_rng = ((q_full / 2) % 128 == 0).then_some((r * (q_full / 2), (r + 1) * (q_full / 2)));
-        let kv_rng =
-            ((kv_full / 2) % 128 == 0).then_some((r * (kv_full / 2), (r + 1) * (kv_full / 2)));
-        let gdn_aligned = hkd % 128 == 0 && hvd % 128 == 0;
+        let q_rng = (tp > 1 && (q_full / tp_u) % 128 == 0)
+            .then_some((r * (q_full / tp_u), (r + 1) * (q_full / tp_u)));
+        let kv_rng = (tp > 1 && (kv_full / tp_u) % 128 == 0)
+            .then_some((r * (kv_full / tp_u), (r + 1) * (kv_full / tp_u)));
+        let gdn_aligned = tp > 1 && hkd % 128 == 0 && hvd % 128 == 0;
 
         type HeadPiece = (usize, Vec<u8>, Vec<f32>, Option<Vec<f32>>);
         type ChunkOut = (Vec<(String, Vec<u8>)>, Vec<HeadPiece>, usize);
@@ -472,7 +484,7 @@ impl Overlay {
                                     }
                                 }
                                 Exl3TrunkJob::HeadFull => {
-                                    let row_rng = (half_v % 128 == 0)
+                                    let row_rng = (tp > 1 && half_v % 128 == 0)
                                         .then_some((r * half_v, (r + 1) * half_v));
                                     let (qi, sc, sg) = ck.read_trunk_i8_aligned_rows(
                                         "lm_head.weight",
@@ -481,7 +493,7 @@ impl Overlay {
                                         row_rng,
                                     )?;
                                     tot += 1;
-                                    let (w_half, s_half) = if row_rng.is_some() {
+                                    let (w_half, s_half) = if row_rng.is_some() || tp == 1 {
                                         (&qi[..], &sc[..])
                                     } else {
                                         (
@@ -523,10 +535,10 @@ impl Overlay {
                                             (&k_nm, &kq, &ks, kv_rng.is_some()),
                                             (&v_nm, &vq, &vs, kv_rng.is_some()),
                                         ] {
-                                            let (hn, wh, sh) = if pre_sliced {
+                                            let (hn, wh, sh) = if pre_sliced || tp == 1 {
                                                 (sm.len(), &qm[..], &sm[..])
                                             } else {
-                                                let hn = sm.len() / 2;
+                                                let hn = sm.len() / tp_u;
                                                 (
                                                     hn,
                                                     &qm[r * hn * h..(r + 1) * hn * h],
@@ -544,12 +556,15 @@ impl Overlay {
                                             ck.read_trunk_i8_aligned(&o_nm, None, hk)?;
                                         tot += 1;
                                         let k_full = sg_out.len();
-                                        let hk_r = k_full / 2;
-                                        let oh = slice_cols(&oq, os.len(), k_full, r * hk_r, hk_r);
-                                        out.push((
-                                            format!("{o_nm}.i8r.w"),
-                                            super::mtp8::preshuffle(&oh, os.len(), hk_r),
-                                        ));
+                                        let hk_r = k_full / tp_u;
+                                        let oh_w = if tp == 1 {
+                                            super::mtp8::preshuffle(&oq, os.len(), hk_r)
+                                        } else {
+                                            let oh =
+                                                slice_cols(&oq, os.len(), k_full, r * hk_r, hk_r);
+                                            super::mtp8::preshuffle(&oh, os.len(), hk_r)
+                                        };
+                                        out.push((format!("{o_nm}.i8r.w"), oh_w));
                                         out.push((format!("{o_nm}.i8r.ws"), f32_bytes(&os)));
                                         out.push((
                                             group_out(l, true),
@@ -596,6 +611,16 @@ impl Overlay {
                                             sm.extend_from_slice(&vs);
                                             sm.extend_from_slice(&zs);
                                             sg
+                                        } else if tp == 1 {
+                                            let (qkv_q, qkv_s, sg) =
+                                                ck.read_trunk_i8_aligned(&qkv_nm, None, hk)?;
+                                            let (z_q, z_s, _) =
+                                                ck.read_trunk_i8_aligned(&z_nm, Some(&sg), hk)?;
+                                            qm.extend_from_slice(&qkv_q);
+                                            qm.extend_from_slice(&z_q);
+                                            sm.extend_from_slice(&qkv_s);
+                                            sm.extend_from_slice(&z_s);
+                                            sg
                                         } else {
                                             let (qkv_q, qkv_s, sg) =
                                                 ck.read_trunk_i8_aligned(&qkv_nm, None, hk)?;
@@ -638,12 +663,15 @@ impl Overlay {
                                             ck.read_trunk_i8_aligned(&out_nm, None, hk)?;
                                         tot += 1;
                                         let k_full = sg_out.len();
-                                        let hk_r = k_full / 2;
-                                        let oh = slice_cols(&oq, os.len(), k_full, r * hk_r, hk_r);
-                                        out.push((
-                                            format!("{out_nm}.i8r.w"),
-                                            super::mtp8::preshuffle(&oh, os.len(), hk_r),
-                                        ));
+                                        let hk_r = k_full / tp_u;
+                                        let oh_w = if tp == 1 {
+                                            super::mtp8::preshuffle(&oq, os.len(), hk_r)
+                                        } else {
+                                            let oh =
+                                                slice_cols(&oq, os.len(), k_full, r * hk_r, hk_r);
+                                            super::mtp8::preshuffle(&oh, os.len(), hk_r)
+                                        };
+                                        out.push((format!("{out_nm}.i8r.w"), oh_w));
                                         out.push((format!("{out_nm}.i8r.ws"), f32_bytes(&os)));
                                         out.push((
                                             group_out(l, false),

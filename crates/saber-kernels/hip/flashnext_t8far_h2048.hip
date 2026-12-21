@@ -732,7 +732,7 @@ __device__ __forceinline__ void t8far_exchange(const __bf16 *sp, const int m0, c
       while (t8far_acq(&fa.mflags[wg]) < s) {
         // 40 s of the 100 MHz realtime clock: a peer KFD-queue eviction is a WAIT, never a
         // timeout (FN137b h2's law; the shipped one-shot bounds its spin at the same order)
-        if (wall_clock64() - t0 > 4000000000ull) { atomicAdd(&fa.diag[0], 1u); break; }
+        if (wall_clock64() - t0 > 4000000000ull) { atomicAdd(&fa.diag[0], 1u); __builtin_trap(); }
       }
     }
     if (FMODE == 2) {   // _chk: the peer is at this call or the next one, never further

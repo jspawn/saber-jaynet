@@ -461,7 +461,7 @@ extern "C" __global__ __launch_bounds__(256) void qw4_df2_top16_p2p_merge(
   if (tid == 0) {
     unsigned long long z = 0;
     while (sar::flag_acquire(&my_flags[64]) < seq) {
-      if (++z > SABER_AR_SPIN_MAX) break;
+      if (++z > SABER_AR_SPIN_MAX) __builtin_trap();
     }
   }
   __syncthreads();
@@ -603,7 +603,7 @@ extern "C" __global__ __launch_bounds__(256) void qw4_df2_ar_conv_rms(
     if (t >= 1) {
       unsigned long long z = 0;
       while (sar::flag_acquire(&my_flags[r - 1]) < seq) {
-        if (++z > SABER_AR_SPIN_MAX) break;
+        if (++z > SABER_AR_SPIN_MAX) __builtin_trap();
       }
     }
   }
@@ -2172,7 +2172,7 @@ extern "C" __global__ __launch_bounds__(128) void qw4_df2_ptoks_p2p_recv(
   if (tid == 0) {
     unsigned long long z = 0;
     while (sar::flag_acquire(&my_flags[65]) < seq) {
-      if (++z > SABER_AR_SPIN_MAX) break;
+      if (++z > SABER_AR_SPIN_MAX) __builtin_trap();
     }
   }
   __syncthreads();

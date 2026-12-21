@@ -213,6 +213,7 @@ fn sampling(params: &SamplingParams, step: u64) -> SlotSampling {
         step_index: step,
         position: step,
         penalties: None,
+        ..SlotSampling::default()
     }
 }
 

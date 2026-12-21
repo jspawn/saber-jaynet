@@ -17,7 +17,12 @@ const REPS: usize = 12;
 /// (label, row bytes, rows, slabs)
 fn cases() -> Vec<(&'static str, u64, u64, u64)> {
     let mut v = Vec::new();
-    for &(label, rb) in &[("wht6", 2000u64), ("bf16", 5120u64)] {
+    for &(label, rb) in &[
+        ("wht6", 2000u64),
+        ("bf16", 5120u64),
+        ("qw4-wht6", 1600u64),
+        ("qw4-bf16", 4096u64),
+    ] {
         for &rows in &[8192u64, 2048] {
             for &k in &[1u64, 2, 4] {
                 v.push((label, rb, rows, k));

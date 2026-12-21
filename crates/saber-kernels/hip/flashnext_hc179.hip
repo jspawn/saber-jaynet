@@ -327,7 +327,7 @@ __device__ __forceinline__ void fn_hc8_down2_body(
       unsigned long long zz = 0;
       while (__hip_atomic_load(&rp_my_flags[tid], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) <
              sq) {
-        if (++zz > 4000000000ULL) break;
+        if (++zz > 4000000000ULL) __builtin_trap();
       }
     }
     __syncthreads();
@@ -1053,7 +1053,7 @@ __device__ __forceinline__ void fn_hc8_down2q_body(
       unsigned long long zz = 0;
       while (__hip_atomic_load(&rp_my_flags[tid], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) <
              sq) {
-        if (++zz > 4000000000ULL) break;
+        if (++zz > 4000000000ULL) __builtin_trap();
       }
     }
     __syncthreads();
@@ -1737,7 +1737,7 @@ __device__ __forceinline__ void fn_hc_down2qb_body(
       unsigned long long zz = 0;
       while (__hip_atomic_load(&rp_my_flags[tid], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) <
              sq) {
-        if (++zz > 4000000000ULL) break;
+        if (++zz > 4000000000ULL) __builtin_trap();
       }
     }
     __syncthreads();
@@ -2124,7 +2124,7 @@ __device__ __forceinline__ void fn179_down2l_body(
       unsigned long long zz = 0;
       while (__hip_atomic_load(&rp_my_flags[tid], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) <
              sq) {
-        if (++zz > 4000000000ULL) break;
+        if (++zz > 4000000000ULL) __builtin_trap();
       }
     }
     __syncthreads();

@@ -2910,6 +2910,11 @@ impl CopyQueue for HipCopyQueue<'_> {
         reads: &[(u64, u32)],
         qd: usize,
     ) -> Result<Vec<(u64, u32)>, TierError> {
+        // Native FITQ / EXL3 tiers synthesize expert records on the fly (`read_record`), not at
+        // fixed file offsets `h.record_offset(i)`; never issue raw P2PDMA reads against them.
+        if xt.is_fitq() || xt.is_exl3() {
+            return Ok(reads.to_vec());
+        }
         let (Some(p), Some(v)) = (self.pool.as_mut(), self.valve.as_ref()) else {
             return Ok(reads.to_vec());
         };

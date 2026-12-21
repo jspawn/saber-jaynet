@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "flashnext_hc8p_qw4"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_hc8p_qw4.hip"
-source_sha256 = "f8ff14a9a48e8023046a1eac86dc9930aa4a5958532b22654952bd8cba4981a9"
+source_sha256 = "be95c147b6aaf4af2bdff3dfbf79a5630aad00d5c1883f71cbe5ed23bc0c1641"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "55252cbe0ea05636a704e30b2f2a304bbcf6cde8f5beb9994198048627dbb3ce"
+build_hash = "f8172484f0412c5f72779313d8b6de2af57237d26867456db46daaefe4ff4361"
 hsaco = "flashnext_hc8p_qw4.hsaco"
-hsaco_sha256 = "d23747fb30420dc55021a5fe9a00021e1f41e913ad85148070dbd82f23dcc537"
+hsaco_sha256 = "0cbd3517f474a14773d3854620c482e73b1f76ed3d2faf8f3f8240e5230a79a0"
 
 [[kernel]]
 name = "fn122_hc8_dequant"
@@ -8029,3 +8029,69 @@ offset = 88
 size = 4
 value_kind = "by_value"
 name = "m"
+
+[[kernel]]
+name = "qw4_hc_fitq_cols"
+symbol = "qw4_hc_fitq_cols.kd"
+kernarg_segment_size = 24
+kernarg_segment_align = 8
+group_segment_fixed_size = 16384
+private_segment_fixed_size = 0
+vgpr_count = 67
+sgpr_count = 12
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "down"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "up"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "tmp"
+
+[[kernel]]
+name = "qw4_hc_fitq_rows"
+symbol = "qw4_hc_fitq_rows.kd"
+kernarg_segment_size = 32
+kernarg_segment_align = 8
+group_segment_fixed_size = 33792
+private_segment_fixed_size = 0
+vgpr_count = 75
+sgpr_count = 14
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "down"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "up"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "tmp"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "out"

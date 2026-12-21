@@ -129,6 +129,9 @@ if is_fitq_src "$PACK" || is_exl3_src "$PACK"; then
   [ -z "$FN_KV_SET" ] && [ ! -f "$PACK/kv_scales.json" ] && FN_KV=int8
   case " ${ARGS[*]:-} " in *" --fn-ple-resident "*) ;; *) ARGS+=(--fn-ple-resident) ;; esac
 fi
+if is_exl3_src "$PACK"; then
+  case " ${ARGS[*]:-} " in *" --fn-hc-backend "*|*" --fn-hc-backend="*) ;; *) ARGS+=(--fn-hc-backend bf16) ;; esac
+fi
 # Pure D-Flash 2 default when the drafter pack (or native .fitq drafter) is present (FN_SPEC=mtp|off or explicit FN_MTP rolls back).
 if [ "$FN_SPEC" = off ]; then
   FN_MTP=0
@@ -201,7 +204,14 @@ HIP_DEVS=${HIP_VISIBLE_DEVICES:-$([ "$TP" = 1 ] && echo "${GPU:-0}" || echo "0,1
 $CTR rm -f "$CNAME" >/dev/null 2>&1 || true
 $CTR run -d --name "$CNAME" --security-opt label=disable --security-opt seccomp=unconfined \
   "${CTR_GPU[@]}" "${CTR_USER[@]}" --ipc=host --network=host \
-  -e HIP_VISIBLE_DEVICES="$HIP_DEVS" -e GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" -e LD_LIBRARY_PATH=/opt/rocm/lib -e PYTHONDONTWRITEBYTECODE=1 -e SABER_NVME="$NVME" -e SABER_ONE_PROC="${SABER_ONE_PROC:-1}" ${SABER_DF2_REP_BODY:+-e SABER_DF2_REP_BODY="$SABER_DF2_REP_BODY"} ${SABER_PF_HC_SP:+-e SABER_PF_HC_SP="$SABER_PF_HC_SP"} ${SABER_PF_SP_SLICES:+-e SABER_PF_SP_SLICES="$SABER_PF_SP_SLICES"} "${P2P[@]}" \
+  -e SABER_QW4_BF16_DU="${SABER_QW4_BF16_DU:-1}" \
+  -e SABER_QW4_TREE_FRONT="${SABER_QW4_TREE_FRONT:-1}" \
+  -e SABER_TREE_SHMEM="${SABER_TREE_SHMEM:-0}" \
+  -e SABER_TREE_SETTLE="${SABER_TREE_SETTLE:-0}" \
+  -e SABER_QW4_FRONT10="${SABER_QW4_FRONT10:-1}" \
+  -e SABER_QW4_BF16_TILE="${SABER_QW4_BF16_TILE:-0}" \
+  -e SABER_P2P_MODE="${SABER_P2P_MODE:-sdma}" \
+  ${SABER_GRAPH_SYMBOLS:+-e SABER_GRAPH_SYMBOLS="$SABER_GRAPH_SYMBOLS"} ${SABER_TQD_R512_FUSED:+-e SABER_TQD_R512_FUSED="$SABER_TQD_R512_FUSED"} -e HIP_VISIBLE_DEVICES="$HIP_DEVS" -e GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" -e LD_LIBRARY_PATH=/opt/rocm/lib -e PYTHONDONTWRITEBYTECODE=1 -e SABER_NVME="$NVME" -e SABER_ONE_PROC="${SABER_ONE_PROC:-1}" ${SABER_DF2_REP_BODY:+-e SABER_DF2_REP_BODY="$SABER_DF2_REP_BODY"} ${SABER_PF_HC_SP:+-e SABER_PF_HC_SP="$SABER_PF_HC_SP"} ${SABER_PF_SP_SLICES:+-e SABER_PF_SP_SLICES="$SABER_PF_SP_SLICES"} "${P2P[@]}" \
   -v "$SHARED":"$SHARED" -v "$NVME"/models:"$NVME"/models:ro -v "$NVME"/saber-packs:"$NVME"/saber-packs:ro \
   -v "$NVME"/saber-kv:"$NVME"/saber-kv -v "$REPO":/work:ro ${EXTRA_MOUNTS[@]+"${EXTRA_MOUNTS[@]}"} ${BINMOUNT[@]+"${BINMOUNT[@]}"} -w /work --entrypoint /bin/bash "$IMG" \
   -c "ulimit -c 0; exec ${SERVE_PREFIX:-} $ENGINE_CMD" >/dev/null || { echo "$CTR run failed" >&2; exit 1; }

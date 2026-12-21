@@ -160,6 +160,7 @@ fn sampling(r: &Req) -> SlotSampling {
         step_index: r.steps,
         position: r.ids.len() as u64,
         penalties: None,
+        ..SlotSampling::default()
     }
 }
 

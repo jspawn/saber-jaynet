@@ -199,3 +199,92 @@ async fn the_distribution_comes_back_cut_to_the_tokens_that_committed() {
         "max_tokens is the bound and every one of those tokens has a distribution"
     );
 }
+
+#[tokio::test]
+async fn forced_prefix_disables_drafting_until_emitted_and_hands_over_forced_tokens() {
+    use saber_serve::sampling::{ForcedPrefix, ForcedStep};
+
+    const THINK_END: TokenId = 900;
+    const PREFIX: [TokenId; 2] = [901, 902];
+
+    #[derive(Debug)]
+    struct ForcedRecorder {
+        seen: Arc<Mutex<Vec<(ForcedStep, u32)>>>,
+        script: Vec<TokenId>,
+        idx: usize,
+    }
+    impl StepExecutor for ForcedRecorder {
+        fn execute(&mut self, batch: &StepBatch<'_>) -> StepResult {
+            let mut seqs = Vec::with_capacity(batch.slots.len());
+            for slot in batch.slots {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((slot.sampling.forced, slot.verify_width));
+                let tok = match slot.sampling.forced.token() {
+                    Some(t) => t,
+                    None => {
+                        let t = self.script.get(self.idx).copied().unwrap_or(42);
+                        self.idx += 1;
+                        t
+                    }
+                };
+                seqs.push(SeqStep {
+                    seq_id: slot.seq_id,
+                    tokens: vec![tok],
+                    draft_tokens: 0,
+                    accepted_tokens: 0,
+                    logprobs: None,
+                    prompt_logprobs: None,
+                    cached_tokens: None,
+                });
+            }
+            StepResult { seqs, error: None }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sched = scheduler(ForcedRecorder {
+        seen: Arc::clone(&seen),
+        // Emits one thinking token, then `</think>`, then ordinary continuation tokens.
+        script: vec![10, THINK_END, 77, 78],
+        idx: 0,
+    });
+    let params = SamplingParams {
+        temperature: 0.0,
+        max_tokens: Some(6),
+        forced_prefix: Some(ForcedPrefix {
+            after_tokens: vec![THINK_END],
+            tokens: PREFIX.to_vec(),
+        }),
+        ..SamplingParams::default()
+    };
+    let sub = sched.submit(request(&[1, 2, 3], params)).expect("submit");
+    sched.run_steps(8);
+    let events = drain(sub).await;
+    let out: Vec<TokenId> = events.into_iter().flat_map(|e| e.new_tokens).collect();
+    assert_eq!(out, vec![10, THINK_END, 901, 902, 77, 78]);
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().map(|(f, _)| *f).collect::<Vec<_>>(),
+        vec![
+            ForcedStep::Armed,
+            ForcedStep::Armed,
+            ForcedStep::Force(901),
+            ForcedStep::Force(902),
+            ForcedStep::Inactive,
+            ForcedStep::Inactive,
+        ]
+    );
+    // Every step while Armed or Force must have verify_width == 0 (no speculative drafting).
+    for (step, &(forced, width)) in seen.iter().enumerate() {
+        if forced.is_active() {
+            assert_eq!(width, 0, "step {step} ({forced:?}) must not draft");
+        }
+    }
+    assert!(
+        seen.last().unwrap().1 > 0,
+        "speculative verify_width resumes once ForcedStep becomes Inactive"
+    );
+}

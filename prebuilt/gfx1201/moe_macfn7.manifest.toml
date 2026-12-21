@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "moe_macfn7"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/moe_macfn7.hip"
-source_sha256 = "f9aa30ebb87761e09ce55a638dfa933a45892c8978896e002cab1e3836d82eb7"
+source_sha256 = "fcbccfc485311d2a89caf4868a3c246221449d9d1494e7a8c2e54b710e5540df"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "0133aa3afdc03b9c7e194aeeb648745263941d8216e19c7a1a80862ef067778b"
+build_hash = "240cd6da8cbe630cce9ff46a3aac80d5150e85da761b1c67057bdd0209f1c9aa"
 hsaco = "moe_macfn7.hsaco"
-hsaco_sha256 = "725041cb8e584eb8764e888c166f5ddc57a11aec9b0af41d9753863e38bb1cfd"
+hsaco_sha256 = "5f82d9db922e79c304aa486efb1d320c4e90bfbf9d970a556758a0d9af610d35"
 
 [[kernel]]
 name = "macfn7_back_h2_far_gu1_dn1"
@@ -202,7 +202,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 3504
 private_segment_fixed_size = 0
 vgpr_count = 136
-sgpr_count = 90
+sgpr_count = 94
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -574,7 +574,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 3508
 private_segment_fixed_size = 0
 vgpr_count = 136
-sgpr_count = 94
+sgpr_count = 96
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -946,7 +946,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 3512
 private_segment_fixed_size = 0
 vgpr_count = 136
-sgpr_count = 100
+sgpr_count = 102
 wavefront_size = 32
 max_flat_workgroup_size = 256
 

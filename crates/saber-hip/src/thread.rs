@@ -1196,6 +1196,18 @@ impl HipThread {
                 }
             }
         }
+        self.host_malloc_shmem(bytes)
+    }
+
+    /// Allocate a counted hipHostMalloc buffer without changing the page policy
+    /// for other allocations on this thread.
+    ///
+    /// # Errors
+    /// Zero length or HIP allocation failure.
+    pub fn host_malloc_shmem(&self, bytes: u64) -> Result<PinnedBuf> {
+        if bytes == 0 {
+            return Err(Error::Invalid("hipHostMalloc of 0 bytes".into()));
+        }
         let p = self.run(move |lib, ctx| lib.host_malloc(ctx, bytes, 0).map(|p| p as usize))?;
         Ok(PinnedBuf::new_counted(
             p as *mut c_void,

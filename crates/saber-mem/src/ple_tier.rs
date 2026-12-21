@@ -1323,7 +1323,62 @@ impl PleTier {
                 }
             }
         }
+        for m in &maps {
+            m.advise_random();
+        }
         self.res = Some(maps);
+        Ok((total_bytes, t.elapsed().as_secs_f64()))
+    }
+
+    /// Re-fault any pages of this rank's PLE slice that Linux compaction/reclaim may have evicted
+    /// during subsequent boot allocations (pinned hugepages, prefix tree RAM tier, HIP graphs),
+    /// then advise `MADV_RANDOM` to prevent multi-MiB readahead amplification during serving.
+    /// Returns `(total_table_bytes, seconds)`.
+    pub fn repopulate_resident_rank(
+        &mut self,
+        rank: usize,
+        world: usize,
+    ) -> Result<(u64, f64), PleError> {
+        let Some(maps) = self.res.as_ref() else {
+            return Ok((0, 0.0));
+        };
+        let io = |e: std::io::Error| PleError::Io(e.to_string());
+        let t = Instant::now();
+        for m in maps {
+            m.advise_normal();
+        }
+        let span = self.index.rows_per_shard * self.index.row_bytes;
+        let w = world.max(1);
+        let r = rank.min(w - 1);
+        let mut total_bytes = 0u64;
+        if self.index.shards.len() >= w {
+            for (si, sh) in self.index.shards.iter().enumerate() {
+                total_bytes += span;
+                if si % w == r {
+                    maps[sh.file as usize]
+                        .populate(sh.offset, span)
+                        .map_err(io)?;
+                }
+            }
+        } else {
+            const PAGE: u64 = 4096;
+            for sh in &self.index.shards {
+                total_bytes += span;
+                let chunk = (span / w as u64) & !(PAGE - 1);
+                let lo = sh.offset + chunk * r as u64;
+                let hi = if r + 1 == w {
+                    sh.offset + span
+                } else {
+                    sh.offset + chunk * (r + 1) as u64
+                };
+                if hi > lo {
+                    maps[sh.file as usize].populate(lo, hi - lo).map_err(io)?;
+                }
+            }
+        }
+        for m in maps {
+            m.advise_random();
+        }
         Ok((total_bytes, t.elapsed().as_secs_f64()))
     }
 

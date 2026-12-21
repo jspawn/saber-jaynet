@@ -743,6 +743,9 @@ pub const MOE_EXTRAS: &[Extra] = &[
         "a Qwen4 (H 2048 / IH 256 / top-8) MACaQ back half",
     ),
 ];
+/// Width-ten Qwen4 verification router, with one wave per output tile.
+pub const FRONT10: &str = "moe_front_e256_nw16_s4_dpp";
+
 /// QW4-WP2a2: the MoE objects.
 pub const MOE_OBJECTS: &[&str] = &["moe_route_q4", "moe_route163_q4", "moe_macfn7_q4"];
 // ---- end QW4-WP2a2 (MoE) ----
@@ -890,6 +893,7 @@ mod tests {
             .iter()
             .map(|t| t.twin.to_string())
             .chain(MOE_EXTRAS.iter().map(|e| e.symbol.to_string()))
+            .chain([FRONT10.to_string()])
             .collect();
         let shipped: BTreeSet<String> = MOE_OBJECTS.iter().flat_map(|o| kernels(o)).collect();
         assert_eq!(listed, shipped);

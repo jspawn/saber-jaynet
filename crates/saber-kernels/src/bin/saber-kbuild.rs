@@ -75,6 +75,8 @@ const EXTRA_FLAGS: &[(&str, &str)] = &[
     // QW4-DFP-A2: the Qwen4 twin of `ink_df2` -- the parent's flag.
     ("qw4_df2", "-ffp-contract=off"),
     ("qw4_df2_tp2", "-ffp-contract=off"),
+    // Flash-Next (D=2560, GQA=4) D-Flash 2 kernels (tools/gen_fn_df2.py) -- same flag as qw4_df2.
+    ("fn_df2", "-ffp-contract=off"),
     ("qw4_tree_", "-ffp-contract=off"),
     // MACFN9: the MACaQ prefill tiles (tools/gen_macfn9_pf.py): moe_macfn3's GEMM body verbatim + one cache-policy
     // template parameter and the W-stationary probe form; built as the parent.
@@ -87,6 +89,8 @@ const EXTRA_FLAGS: &[(&str, &str)] = &[
     ("tqd4", "-ffp-contract=off"),
     // FITQ-I2: the generic-by-code twin of tqd4 (tools/gen_tqdmix.py) builds as its parent.
     ("tqdmix", "-ffp-contract=off"),
+    // Flash-Next (H=2560, I=640, EP=2) mixed-bitrate FITQ bodies (tools/gen_fn_tqdmix.py).
+    ("fn_tqdmix", "-ffp-contract=off"),
     // Specialized {t4, t6}-only twin of tqd4 (tools/gen_tqd46.py) builds as its parent.
     ("tqd46", "-ffp-contract=off"),
     // Native EXL3 v2 routed-expert bodies (tools/gen_exl3_moe.py) build with contraction off.

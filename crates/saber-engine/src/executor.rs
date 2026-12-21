@@ -869,6 +869,19 @@ impl<R: ForwardRunner> RealExecutor<R> {
     /// The request the head is handed for this row, and whether the row must be read densely
     /// whatever the seam says (a penalty list wider than the seam can gather).
     fn row_request(&mut self, sampling: &SlotSampling) -> (RowRequest, bool) {
+        if sampling.forced.token().is_some() {
+            let greedy = RowParams::resolve(&sampling.params, self.vocab());
+            if greedy.logprobs.is_some() {
+                return (
+                    RowRequest {
+                        temperature: Some(1.0),
+                        penalty_ids: Vec::new(),
+                    },
+                    false,
+                );
+            }
+            return (RowRequest::greedy(), false);
+        }
         let Some(params) = self.row_params(sampling) else {
             // A GREEDY ROW THAT ASKED FOR LOGPROBS still needs the seam. The token is the
             // argmax's and nothing below changes that — but the numbers a client asked to be told
@@ -932,6 +945,14 @@ impl<R: ForwardRunner> RealExecutor<R> {
         force_dense: bool,
         draws: Option<&SlotDraws>,
     ) -> Option<Vec<SampledLogprobs>> {
+        if let Some(forced) = sampling.forced.token() {
+            if let Some(last) = commit.tokens.last_mut() {
+                *last = forced;
+            }
+            let greedy = RowParams::resolve(&sampling.params, self.vocab());
+            greedy.logprobs?;
+            return self.report_logprobs(commit, &greedy);
+        }
         let Some(params) = self.row_params(sampling) else {
             // GREEDY. The token is the argmax's and stays the argmax's — nothing below runs, which
             // is the whole of "temperature 0 is the step it was". The one thing a greedy row may
@@ -1698,7 +1719,7 @@ impl<R: ForwardRunner> RealExecutor<R> {
             .slots
             .iter()
             .map(|s| {
-                (!self.step_keyed_draws)
+                (!self.step_keyed_draws && s.sampling.forced.token().is_none())
                     .then(|| self.row_params(&s.sampling))
                     .flatten()
             })
@@ -1719,7 +1740,9 @@ impl<R: ForwardRunner> RealExecutor<R> {
                 // the bucket's width and REPORTING it would silently disable the EMA's climb-out,
                 // because `accepted >= drafted` would then need a full block's acceptance rather than a
                 // full scheduled one.
-                let ask = if band.is_some() {
+                let ask = if s.sampling.forced.is_active() {
+                    0
+                } else if band.is_some() {
                     s.verify_width.clamp(1, width) - 1
                 } else {
                     k.min(s.verify_width)

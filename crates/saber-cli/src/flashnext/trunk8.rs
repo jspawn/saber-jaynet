@@ -249,6 +249,213 @@ pub fn quantize_rows(w: &[u8], n: usize, k: usize) -> anyhow::Result<(Vec<u8>, V
     Ok((q, sc))
 }
 
+/// Quantize an f32 `[n, k]` matrix directly to preshuffled e4m3 `[n, k]` + f32 `[n/128, k/128]`
+/// bytes (matches [`quantize_rows`] + `mtp8::preshuffle`, zero intermediate bf16 allocation).
+fn quantize_f32_preshuffled(w: &[f32], n: usize, k: usize) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    ensure!(w.len() == n * k, "f32 [{n}, {k}]: {} elems", w.len());
+    ensure!(fits(n, k), "W8 needs N % 128, K % 128 (got {n} x {k})");
+    let (nb, kb) = (n / BLK, k / BLK);
+    let mut q = vec![0u8; n * k];
+    let mut sc_bytes = Vec::with_capacity(nb * kb * 4);
+    for bn in 0..nb {
+        for bk in 0..kb {
+            let mut amax = 0f32;
+            for r in bn * BLK..(bn + 1) * BLK {
+                let row = &w[r * k + bk * BLK..r * k + (bk + 1) * BLK];
+                for &v in row {
+                    ensure!(v.is_finite(), "row {r}: non-finite weight");
+                    amax = amax.max(v.abs());
+                }
+            }
+            let s = amax / 448.0;
+            sc_bytes.extend_from_slice(&s.to_le_bytes());
+            if s == 0.0 {
+                continue;
+            }
+            let inv = 1.0 / s;
+            for r in bn * BLK..(bn + 1) * BLK {
+                let row = &w[r * k + bk * BLK..r * k + (bk + 1) * BLK];
+                let qrow = &mut q[r * k + bk * BLK..r * k + (bk + 1) * BLK];
+                for c in 0..BLK {
+                    let x = row[c] * inv;
+                    ensure!(x.abs() < 464.0, "row {r} col {c}: {x} out of e4m3 range");
+                    qrow[c] = saber_cpux::e4m3_rne(x);
+                }
+            }
+        }
+    }
+    Ok((super::mtp8::preshuffle(&q, n, k), sc_bytes))
+}
+
+/// In-memory FP8 E4M3 `trunk8` overlay built directly from a native `.fitq` container in parallel
+/// across CPU threads (zero disk repack; enables `--fn-trunk w8-hc8-head` on Flash-Next FITQ).
+#[derive(Debug)]
+pub struct FitqOverlay {
+    recs: std::collections::HashMap<String, Vec<u8>>,
+}
+
+impl FitqOverlay {
+    /// Build rank `rank`'s FP8 E4M3 `trunk8` records (all target layers' GDN/QSA projections, plus
+    /// `lm_head` when `head` is true) directly from `fitq` for `tp ∈ {1, 2}`.
+    pub fn from_fitq_tp(
+        fitq: &std::sync::Arc<saber_mem::fitq::FitqFile>,
+        rank: u32,
+        tp: u32,
+        head: bool,
+    ) -> anyhow::Result<Self> {
+        let g = super::boot_geom();
+        let nl = g.layers;
+        let r = rank as usize;
+        let tp_u = tp as usize;
+        let kd = (g.gdn_k_heads * g.gdn_k_dim) as usize;
+        let vd = (g.gdn_v_heads * g.gdn_v_dim) as usize;
+        let h = g.hidden as usize;
+        let hkd = kd / tp_u;
+        let hvd = vd / tp_u;
+
+        let slice_cols = |w: &[f32], n: usize, k: usize, c0: usize, c_len: usize| -> Vec<f32> {
+            let mut out = Vec::with_capacity(n * c_len);
+            for row in 0..n {
+                let a = row * k + c0;
+                out.extend_from_slice(&w[a..a + c_len]);
+            }
+            out
+        };
+
+        let n_workers = std::thread::available_parallelism()
+            .map(|n| n.get().min(16))
+            .unwrap_or(8);
+        let mut jobs: Vec<i32> = Vec::with_capacity(nl as usize + usize::from(head));
+        if head {
+            jobs.push(-1);
+        }
+        jobs.extend(0..nl as i32);
+        let chunk_sz = jobs.len().div_ceil(n_workers).max(1);
+
+        let parts: Vec<anyhow::Result<Vec<(String, Vec<u8>)>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .chunks(chunk_sz)
+                .map(|chunk| {
+                    let fq = std::sync::Arc::clone(fitq);
+                    scope.spawn(move || -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+                        let mut out = Vec::new();
+                        for &job in chunk {
+                            if job < 0 {
+                                let (w, n, k) = fq.decode_matrix_f32("lm_head.weight")?;
+                                ensure!(k == h, "lm_head: k={k} != {h}");
+                                let hn = n / tp_u;
+                                let (qw, qs) = quantize_f32_preshuffled(
+                                    &w[r * hn * h..(r + 1) * hn * h],
+                                    hn,
+                                    h,
+                                )?;
+                                let [wn, sn] = names("lm_head.weight");
+                                out.push((wn, qw));
+                                out.push((sn, qs));
+                                continue;
+                            }
+                            let l = job as u32;
+                            let pre = format!("model.language_model.layers.{l}");
+                            if l % 4 == 3 {
+                                for suf in ["q_proj", "k_proj", "v_proj"] {
+                                    let nm = format!("{pre}.self_attn.{suf}.weight");
+                                    let (w, n, k) = fq.decode_matrix_f32(&nm)?;
+                                    ensure!(k == h, "{nm}: k={k} != {h}");
+                                    let hn = n / tp_u;
+                                    let (qw, qs) = quantize_f32_preshuffled(
+                                        &w[r * hn * h..(r + 1) * hn * h],
+                                        hn,
+                                        h,
+                                    )?;
+                                    let [wn, sn] = names(&nm);
+                                    out.push((wn, qw));
+                                    out.push((sn, qs));
+                                }
+                                let o_nm = format!("{pre}.self_attn.o_proj.weight");
+                                let (ow, on, ok) = fq.decode_matrix_f32(&o_nm)?;
+                                let hk = ok / tp_u;
+                                let (qw, qs) = if tp == 1 {
+                                    quantize_f32_preshuffled(&ow, on, hk)?
+                                } else {
+                                    let oh = slice_cols(&ow, on, ok, r * hk, hk);
+                                    quantize_f32_preshuffled(&oh, on, hk)?
+                                };
+                                let [wn, sn] = names(&o_nm);
+                                out.push((wn, qw));
+                                out.push((sn, qs));
+                            } else {
+                                let qkv_nm = format!("{pre}.linear_attn.in_proj_qkv.weight");
+                                let z_nm = format!("{pre}.linear_attn.in_proj_z.weight");
+                                let out_nm = format!("{pre}.linear_attn.out_proj.weight");
+                                let (qkv, _, qkv_k) = fq.decode_matrix_f32(&qkv_nm)?;
+                                let (z, _, z_k) = fq.decode_matrix_f32(&z_nm)?;
+                                ensure!(qkv_k == h && z_k == h, "L{l} gdn in_proj k mismatch");
+                                let n_half = 2 * hkd + 2 * hvd;
+                                let mut wm = Vec::with_capacity(n_half * h);
+                                if tp == 1 {
+                                    wm.extend_from_slice(&qkv);
+                                    wm.extend_from_slice(&z);
+                                } else {
+                                    wm.extend_from_slice(&qkv[(r * hkd) * h..((r + 1) * hkd) * h]);
+                                    wm.extend_from_slice(
+                                        &qkv[(kd + r * hkd) * h..(kd + (r + 1) * hkd) * h],
+                                    );
+                                    wm.extend_from_slice(
+                                        &qkv[(2 * kd + r * hvd) * h..(2 * kd + (r + 1) * hvd) * h],
+                                    );
+                                    wm.extend_from_slice(&z[(r * hvd) * h..((r + 1) * hvd) * h]);
+                                }
+                                let (qw, qs) = quantize_f32_preshuffled(&wm, n_half, h)?;
+                                let [wn, sn] = names(&format!("layer.{l}.gdn.in_proj_qkvz.w"));
+                                out.push((wn, qw));
+                                out.push((sn, qs));
+
+                                let (ow, on, ok) = fq.decode_matrix_f32(&out_nm)?;
+                                let hk = ok / tp_u;
+                                let (qw, qs) = if tp == 1 {
+                                    quantize_f32_preshuffled(&ow, on, hk)?
+                                } else {
+                                    let oh = slice_cols(&ow, on, ok, r * hk, hk);
+                                    quantize_f32_preshuffled(&oh, on, hk)?
+                                };
+                                let [wn, sn] = names(&out_nm);
+                                out.push((wn, qw));
+                                out.push((sn, qs));
+                            }
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("fitq trunk8 worker panicked"))
+                .collect()
+        });
+        let mut recs = std::collections::HashMap::new();
+        for p in parts {
+            for (k, v) in p? {
+                recs.insert(k, v);
+            }
+        }
+        Ok(Self { recs })
+    }
+
+    /// Number of FP8 `trunk8` records in this in-memory overlay.
+    #[must_use]
+    pub fn records(&self) -> usize {
+        self.recs.len()
+    }
+
+    /// Read record `name` from the overlay.
+    pub fn get(&self, name: &str) -> anyhow::Result<&[u8]> {
+        self.recs
+            .get(name)
+            .map(Vec::as_slice)
+            .with_context(|| format!("fitq trunk8 overlay missing record `{name}`"))
+    }
+}
+
 /// The pack's two members of a bf16 `[n, k]` record: (preshuffled e4m3, fp32 scale bytes).
 pub fn quantize(w: &[u8], n: usize, k: usize) -> anyhow::Result<[Vec<u8>; 2]> {
     let (q, sc) = quantize_rows(w, n, k)?;

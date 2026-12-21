@@ -38,7 +38,7 @@ use crate::protocol::{
     ResponseMessage, StreamUsage, ToolCallWire, Usage,
 };
 use crate::requests::{RequestTracker, TrackStart};
-use crate::sampling::SamplingParams;
+use crate::sampling::{ForcedPrefix, SamplingParams};
 use crate::state::ServerState;
 
 #[derive(Debug, thiserror::Error)]
@@ -380,6 +380,7 @@ fn sampling_from_chat(
         repetition_penalty: f64_to_f32(req.repetition_penalty, defaults.repetition_penalty),
         ignore_eos: req.ignore_eos.unwrap_or(false),
         include_stop_str_in_output: req.include_stop_str_in_output.unwrap_or(false),
+        forced_prefix: None,
     };
     params.validate(state.limits)?;
     Ok(params)
@@ -476,6 +477,66 @@ impl ParseSpec {
         }
         ServeParser::new(&self.profile, &self.shape())
     }
+}
+
+/// Token prefix to force during decoding for `tool_choice: "required"` and named function
+/// `tool_choice`. Returns `None` for `"auto"`, `"none"`, absent `tool_choice`, or servers
+/// without a tool parser.
+fn forced_prefix_for(
+    req: &ChatCompletionRequest,
+    spec: &ParseSpec,
+    codec: &dyn crate::detok::TextCodec,
+) -> Result<Option<ForcedPrefix>, ApiError> {
+    if !spec.profile.tool_parsing() {
+        return Ok(None);
+    }
+    let prefix_text = match req.tool_choice.as_ref() {
+        Some(Value::String(s)) if s == "required" => {
+            // When a single tool is declared, force its full `<function=NAME>\n` header;
+            // otherwise stop at `<function` (an exact BPE pre-token boundary before `=NAME`)
+            // so the model chooses among the declared tools without a tokenization seam.
+            let sole_name = req.tools.as_deref().and_then(|tools| {
+                (tools.len() == 1)
+                    .then(|| {
+                        tools[0]
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .filter(|n| !n.is_empty())
+                    })
+                    .flatten()
+            });
+            match sole_name {
+                Some(name) => format!("<tool_call>\n<function={name}>\n"),
+                None => "<tool_call>\n<function".to_owned(),
+            }
+        }
+        Some(Value::Object(o)) => {
+            let Some(name) = o
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+            else {
+                return Ok(None);
+            };
+            format!("<tool_call>\n<function={name}>\n")
+        }
+        _ => return Ok(None),
+    };
+    let tokens = codec.encode(&prefix_text)?;
+    if tokens.is_empty() {
+        return Ok(None);
+    }
+    let after_tokens = if spec.enable_thinking {
+        codec.encode("</think>")?
+    } else {
+        Vec::new()
+    };
+    Ok(Some(ForcedPrefix {
+        after_tokens,
+        tokens,
+    }))
 }
 
 // ── per-choice step machinery ───────────────────────────────────────────────────
@@ -1204,6 +1265,7 @@ async fn chat_completions(
             .map_err(|e| refuse(e.into()))?;
     }
     let mut params = sampling_from_chat(&req, &state)?;
+    params.forced_prefix = forced_prefix_for(&req, &spec, state.codec.as_ref())?;
     // QW4-WP5: a Qwen4 request that names no budget gets the card's (reasoning + response, or
     // the response alone with the effort off) when the context leaves more than that.
     if let (Some(plane), None) = (&state.qwen4, params.max_tokens) {

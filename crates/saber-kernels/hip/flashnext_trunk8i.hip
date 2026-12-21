@@ -627,7 +627,7 @@ __device__ __forceinline__ void i8far_exchange(const __bf16 *sp, const int m0, c
     i8far_rel(&fa.pflags[wg], s);
     const unsigned long long t0 = wall_clock64();
     while (i8far_acq(&fa.mflags[wg]) < s) {
-      if (wall_clock64() - t0 > 4000000000ull) { atomicAdd(&fa.diag[0], 1u); break; }
+      if (wall_clock64() - t0 > 4000000000ull) { atomicAdd(&fa.diag[0], 1u); __builtin_trap(); }
       __builtin_amdgcn_s_sleep(1);
     }
   }
@@ -1254,7 +1254,7 @@ __device__ __forceinline__ void i8far_exchange_n32(const __bf16 *sp, const int m
     i8far_rel(&fa.pflags[wg], s);
     const unsigned long long t0 = wall_clock64();
     while (i8far_acq(&fa.mflags[wg]) < s) {
-      if (wall_clock64() - t0 > 4000000000ull) { atomicAdd(&fa.diag[0], 1u); break; }
+      if (wall_clock64() - t0 > 4000000000ull) { atomicAdd(&fa.diag[0], 1u); __builtin_trap(); }
       __builtin_amdgcn_s_sleep(1);
     }
   }
