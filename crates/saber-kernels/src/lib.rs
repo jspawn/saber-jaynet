@@ -141,7 +141,7 @@ pub fn rule_table_for_plugin(plugin: &str) -> Option<&'static str> {
         // the iu8 GEMMs (named by `macaq_iu8::cell`, the band is data there) and the int8
         // producer twins (renamed from their had32 twins by `macaq_iu8::i8_twin`, like the had32 twins
         // follow their parents' tables).
-        "macaq_iu8" => "noop_gfx1201.toml",
+        "macaq_iu8" | "dense_fitq" => "noop_gfx1201.toml",
         // the iu8 decode pair + row 3 (`macaq_iu8::{pair, ar_nq}`, bound by the planner's folds).
         "macaq_iu8f" => "noop_gfx1201.toml",
         // the iu8 drafter's int8 producer twins (`dflash_iu8::resolve_*`, bound by the drafter plan on an
@@ -616,6 +616,7 @@ pub mod prebuilt {
         // the had32 producers (`tools/gen_macaq_iu8.py`). Named only by the 27B planner's
         // `KernelOp::GemmI4A8` / `GemmI8A8` routes and `macaq_iu8::i8_twin`.
         ("macaq_iu8.hsaco", "macaq_iu8_dec_w4_tm1"),
+        ("dense_fitq.hsaco", "dense_fitq_linear"),
         // the iu8 fused decode bodies (`tools/gen_macaq_iu8f.py`): the decode pair and row 3.
         ("macaq_iu8f.hsaco", "macaq_iu8f_pair_w4_tm1"),
         // the iu8 drafter's per-token int8 producer twins (named only by `dflash_iu8`).

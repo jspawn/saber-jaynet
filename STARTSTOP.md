@@ -630,3 +630,34 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 For JayNet, use the same endpoint and model ID with its normal OpenAI client, tool definitions, streaming setting, and coding prompts.
+
+## Native dense FITQ on gfx1201
+
+For a target-only 27B FITQ checkpoint such as Hemmingway 1.5, opt in per
+process. Check both GPUs are free first. Use the directory containing
+`model.fitq`, `tokenizer.json` and `chat_template.jinja`.
+
+```bash
+/opt/rocm/bin/rocm-smi --showpids
+SABER_DENSE_FITQ=1 PACK="$CHECKPOINT" DRAFT= tools/serve_27b_native.sh --tp 2
+```
+
+A successful opt-in prints `dense FITQ: native GPU decoder`. In JayNet set
+`SABER_DENSE_FITQ=1` in the 27B FITQ preset and leave `MTP_MODEL` empty.
+Use a Saber build containing this feature and the matching
+`prebuilt/gfx1201/dense_fitq` code object and manifest. Remove the setting
+or use `0` to restore CPU conversion to MACaQ. Keep the default for drafts.
+
+The native path gathers rank-local tiles directly from t3p5, t4, t5, t6 and
+plain8 matrices. It keeps the original scales and signs, uses BF16 for the
+small exact BA projections and keeps the existing embedding and output head
+paths. The kernel reverses the H32 activation transform on the existing i8
+edge, applies the source input rotation, multiplies via FP16 WMMA with FP32
+accumulation, then applies output scaling and rotation. Input rotation
+blocks must be 128 or 1024 and output blocks 128. Misaligned shards are
+rejected. No persistent converted weight file is needed.
+
+For a CPU-only TP2 check run
+`SABER_DENSE_FITQ=1 cargo run --release -p saber-mem --example check_dense_fitq -- "$CHECKPOINT"`.
+With the GPUs free, `tools/dense_fitq/check.sh` compares synthetic GEMMs
+against the CPU decoder. This checks numerical error, not writing quality.

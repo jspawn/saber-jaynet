@@ -1184,7 +1184,9 @@ impl<'g> BlockPlan<'g> {
             }
             // an iu8 plan's decode GEMMs take the same two folds (row 3, then the pair) on the
             // `macaq_iu8f` bodies; rows 4 and the wht fold have no iu8 form.
-            if matches!(op.kernel, KernelOp::GemmI4A8 | KernelOp::GemmI8A8) {
+            if graph.dense_fitq_layout.is_none()
+                && matches!(op.kernel, KernelOp::GemmI4A8 | KernelOp::GemmI8A8)
+            {
                 if let (Some(ar), Some(norm)) = (ops.get(i + 1), ops.get(i + 2)) {
                     fusion = plan
                         .gemm_ar_fusion(op, ar, norm, &consumers, mxfp4, saber_rules)?
@@ -3237,7 +3239,12 @@ impl<'g> Planner<'g> {
                 } else {
                     saber_kernels::macaq_iu8::WKind::I8
                 };
-                let desc = saber_kernels::macaq_iu8::resolve(w, m, n, k).map_err(refused)?;
+                let desc = if self.graph.dense_fitq_layout.is_some() {
+                    saber_kernels::macaq_iu8::dense_fitq(w, m, n, k)
+                } else {
+                    saber_kernels::macaq_iu8::resolve(w, m, n, k)
+                }
+                .map_err(refused)?;
                 Route::Kernel {
                     descs: vec![desc],
                     shape: Shape::new(m, n, k),

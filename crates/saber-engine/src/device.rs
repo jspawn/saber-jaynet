@@ -1398,7 +1398,14 @@ pub fn pack_target_graph(p: &PackGraph<'_>) -> Result<Graph, saber_model::ModelE
                     p.pack.display()
                 )));
             }
-            let g = g.with_macaq_iu8(&w8i)?;
+            let mut g = g.with_macaq_iu8(&w8i)?;
+            if saber_mem::fitq_pack::dense_native() && saber_mem::fitq::is_fitq_source(p.pack) {
+                g.dense_fitq_layout = Some(saber_mem::fitq_pack::DENSE_LAYOUT);
+                if p.rank == 0 {
+                    eprintln!("dense FITQ: native GPU decoder, per-token i8 activations");
+                }
+                return Ok(g);
+            }
             static SAID_IU8: std::sync::Once = std::sync::Once::new();
             SAID_IU8.call_once(|| {
                 eprintln!(
@@ -17481,6 +17488,27 @@ fn prefix_draft_regions<'a>(
     Ok(out)
 }
 
+// On gfx1201 the pageable GDN snapshot copy can fault at the first long
+// prefill. Stage one slot at a time through pinned memory. Blocking copies
+// fence the stream before the buffer is reused. Cached images stay pageable.
+fn dense_prefix_staging(
+    hip: &HipThread,
+    bufs: &[StateBuf],
+) -> Result<Option<saber_hip::PinnedBuf>, ForwardError> {
+    if !saber_mem::fitq_pack::dense_native() {
+        return Ok(None);
+    }
+    bufs.iter()
+        .filter_map(|b| b.per_slot)
+        .max()
+        .filter(|n| *n > 0)
+        .map(|n| {
+            hip.host_malloc(n)
+                .map_err(device_err("dense FITQ prefix staging"))
+        })
+        .transpose()
+}
+
 /// FN52: copy one rank's half of a session's prefix state off the card: every slotted GDN
 /// buffer's LIVE slot of the run based at `slot` after `committed` tokens (the park image's
 /// placement law), and the drafter's pages over the prefix.
@@ -17492,6 +17520,7 @@ fn prefix_image_save(
     committed: u32,
     draft: Option<DraftPark<'_>>,
 ) -> Result<PrefixImage, ForwardError> {
+    let mut staging = dense_prefix_staging(hip, state_bufs)?;
     let mut gdn = Vec::new();
     for buf in state_bufs {
         let Some(per_slot) = buf.per_slot else {
@@ -17499,8 +17528,15 @@ fn prefix_image_save(
         };
         let s = buf.live_slot(slot, committed).unwrap_or(slot);
         let mut v = vec![0u8; per_slot as usize];
-        hip.memcpy_d2h_at_blocking(&mut v, &buf.ptr, u64::from(s) * per_slot, stream)
+        let dst = match &mut staging {
+            Some(host) => &mut host.as_mut_slice()[..per_slot as usize],
+            None => v.as_mut_slice(),
+        };
+        hip.memcpy_d2h_at_blocking(dst, &buf.ptr, u64::from(s) * per_slot, stream)
             .map_err(device_err("prefix cache: reading a GDN state slot"))?;
+        if let Some(host) = &staging {
+            v.copy_from_slice(&host.as_slice()[..per_slot as usize]);
+        }
         gdn.push(v);
     }
     let mut out = Vec::new();
@@ -17525,6 +17561,7 @@ fn prefix_image_load(
     img: &PrefixImage,
     draft: Option<DraftPark<'_>>,
 ) -> Result<(), ForwardError> {
+    let mut staging = dense_prefix_staging(hip, state_bufs)?;
     let mut g = img.gdn.iter();
     for buf in state_bufs {
         let Some(per_slot) = buf.per_slot else {
@@ -17542,7 +17579,15 @@ fn prefix_image_load(
             )));
         }
         let s = buf.live_slot(slot, 1).unwrap_or(slot);
-        hip.memcpy_h2d_at_blocking(&buf.ptr, u64::from(s) * per_slot, v, stream)
+        let src = match &mut staging {
+            Some(host) => {
+                let bytes = &mut host.as_mut_slice()[..v.len()];
+                bytes.copy_from_slice(v);
+                &*bytes
+            }
+            None => v.as_slice(),
+        };
+        hip.memcpy_h2d_at_blocking(&buf.ptr, u64::from(s) * per_slot, src, stream)
             .map_err(device_err("prefix cache: writing a GDN state slot"))?;
     }
     match draft {

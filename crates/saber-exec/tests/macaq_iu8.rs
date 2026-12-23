@@ -395,3 +395,39 @@ fn the_records_shards_and_refusals() {
         assert!(w4only.ops.iter().all(|o| o.kernel != KernelOp::GemmI8A8));
     }
 }
+
+#[test]
+fn dense_fitq_never_binds_legacy_weight_kernels() {
+    for tp in [1, 2] {
+        let had = Graph::qwen38_27b(ModelConfig::qwen38_27b(), tp)
+            .unwrap()
+            .with_macaq_had()
+            .unwrap();
+        let w8 = bc3(&had);
+        let mut graph = had.with_macaq_iu8(&w8).unwrap();
+        graph.dense_fitq_layout = Some(0x465101);
+        for (bucket, fuse) in BUCKETS {
+            let p = plan(&graph, bucket, fuse);
+            let mut count = 0;
+            for step in &p.steps {
+                if !matches!(step.op.kernel, KernelOp::GemmI4A8 | KernelOp::GemmI8A8) {
+                    continue;
+                }
+                let Route::Kernel { descs, .. } = &step.route else {
+                    panic!("legacy fusion")
+                };
+                assert_eq!(descs.len(), 1);
+                assert_eq!(descs[0].kernel, "dense_fitq_linear");
+                assert!(step.bindings.iter().any(|(_, b)| matches!(
+                    b,
+                    Source::Weight {
+                        layout: 0x465101,
+                        ..
+                    }
+                )));
+                count += 1;
+            }
+            assert_eq!(count, 304);
+        }
+    }
+}

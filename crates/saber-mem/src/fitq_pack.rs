@@ -8,6 +8,16 @@
 
 #![forbid(unsafe_code)]
 
+mod native;
+
+/// On-device mixed-code matrix. Deliberately incompatible with layouts 17 and 18.
+pub const DENSE_LAYOUT: u32 = 0x465101;
+
+/// Opt-in until GPU acceptance. Other model families do not use this adapter.
+pub fn dense_native() -> bool {
+    std::env::var("SABER_DENSE_FITQ").as_deref() == Ok("1")
+}
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -49,6 +59,7 @@ pub enum FitqPackKind {
 
 #[derive(Debug, Clone)]
 enum RecSpec {
+    Native(Vec<native::Piece>),
     /// Direct tensor decode to BF16 (replicated).
     Bf16Exact { name: String },
     /// Dim-0 row slice `[r * rows_per_rank .. (r + 1) * rows_per_rank]` decoded to BF16.
@@ -179,7 +190,14 @@ impl FitqPackSource {
         };
         let kind = detect_kind(&fitq)?;
         match kind {
-            FitqPackKind::Dense27bTarget => build_27b_target(fitq, rank, tp_size),
+            FitqPackKind::Dense27bTarget => {
+                let src = build_27b_target(fitq, rank, tp_size)?;
+                if dense_native() {
+                    native::convert(src)
+                } else {
+                    Ok(src)
+                }
+            }
             FitqPackKind::Dense27bDraft => build_27b_draft(fitq, target_fitq, rank, tp_size),
         }
     }
@@ -239,6 +257,7 @@ impl FitqPackSource {
         let r = self.rank as usize;
         let tp = self.tp_size as usize;
         match spec {
+            RecSpec::Native(parts) => native::gather(&self.fitq, parts),
             RecSpec::Bf16Exact { name } => self
                 .fitq
                 .decode_tensor_bf16(name)

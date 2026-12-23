@@ -2013,6 +2013,8 @@ impl fmt::Display for LayoutFault {
 /// not values worth comparing two graphs by.
 #[derive(Clone, Debug)]
 pub struct Graph {
+    /// Mixed-code FITQ decoder matrix layout when the pack uses native GPU decoding.
+    pub dense_fitq_layout: Option<u32>,
     /// The config it was built from.
     pub config: ModelConfig,
     /// Tensor-parallel ranks the shapes are sharded for.
@@ -2948,6 +2950,7 @@ impl Graph {
             saber,
             glue,
             gdn_fused_max_items: GDN_FUSED_MAX_ITEMS,
+            dense_fitq_layout: None,
         })
     }
 
@@ -3536,7 +3539,12 @@ impl Graph {
                 )));
             }
             if matrix {
-                for rec in gemm_records(op, &groups)? {
+                for mut rec in gemm_records(op, &groups)? {
+                    if let Some(layout) = self.dense_fitq_layout {
+                        if matches!(rec.layout_id, LAYOUT_I4_ROW_FRAG | LAYOUT_I8_ROW_FRAG) {
+                            rec.layout_id = layout;
+                        }
+                    }
                     push_unique(&mut out, &mut seen, rec)?;
                 }
             }

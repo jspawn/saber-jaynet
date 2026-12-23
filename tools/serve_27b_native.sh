@@ -18,6 +18,8 @@ Usage: tools/serve_27b_native.sh [--tp 1|2] [--no-build] [saber serve options]
 Common overrides: ROCM_PATH, SABER_PACKS, SABER_BIN, HOST, PORT, MAX_CTX,
 MAX_SEQS, BATCHES, WIDTHS, DRAFT_BLOCK, BUDGET_MIB, MODEL, PREBUILT, DEVICE,
 HIP_DEVICES. HOST defaults to loopback.
+SABER_DENSE_FITQ=1 opts into native packed dense decoder weights (FITQ target only,
+set DRAFT=). Omit the variable or set it to 0 to use the MACaQ conversion path.
 EOF
 }
 
@@ -75,6 +77,17 @@ if [ -f "$TARGET_PACK" ] && [[ "$TARGET_PACK" == *.fitq ]]; then
 elif [ -d "$TARGET_PACK" ] && [ ! -f "$TARGET_PACK/manifest.json" ] && compgen -G "$TARGET_PACK/*.fitq" >/dev/null; then
   IS_FITQ_TARGET=1
 fi
+case "${SABER_DENSE_FITQ:-0}" in
+  0) ;;
+  1)
+    if [[ "$IS_FITQ_TARGET" != 1 || -n "$DRAFT" ]]; then
+      echo "SABER_DENSE_FITQ=1 requires a dense FITQ target and DRAFT=" >&2
+      exit 2
+    fi
+    # Avoid the extra SDMA dispatches on large TP2 prefill buckets.
+    export SABER_P2P_MODE="${SABER_P2P_MODE:-exact}" ;;
+  *) echo "SABER_DENSE_FITQ must be 0 or 1" >&2; exit 2 ;;
+esac
 DRAFT_PACK=""
 IS_FITQ_DRAFT=0
 if [ -n "$DRAFT" ]; then

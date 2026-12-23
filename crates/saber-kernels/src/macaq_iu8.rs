@@ -439,6 +439,18 @@ pub fn resolve(w: WKind, m: u32, n: u32, k: u32) -> Result<LaunchDescriptor> {
     describe(w, cell(w, m, n, k)?, m, n, k)
 }
 
+/// Packed native dense weights use the unfused A-tile ABI at every batch size.
+pub fn dense_fitq(w: WKind, m: u32, n: u32, k: u32) -> Result<LaunchDescriptor> {
+    let c = Cell {
+        plugin: "dense_fitq",
+        symbol: "dense_fitq_linear".into(),
+        grid: [n.div_ceil(128), m.div_ceil(16), 1],
+        threads: 256,
+        ks: 1,
+    };
+    describe(w, c, m, n, k)
+}
+
 fn describe(w: WKind, c: Cell, m: u32, n: u32, k: u32) -> Result<LaunchDescriptor> {
     let sig = abi::signature_for(&c.symbol)
         .ok_or_else(|| Error::Rule(format!("{}: no declared signature", c.symbol)))?;

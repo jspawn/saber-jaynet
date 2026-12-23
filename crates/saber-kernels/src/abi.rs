@@ -7772,7 +7772,7 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_FN_T8_A8W8_LDC
     } else if kernel.starts_with("macaq_iu8_dec_") {
         SIG_MACAQ_IU8_DEC
-    } else if kernel.starts_with("macaq_iu8_pf_") {
+    } else if kernel == "dense_fitq_linear" || kernel.starts_with("macaq_iu8_pf_") {
         SIG_MACAQ_IU8_PF
     } else if kernel.starts_with("macaq_iu8f_pair_") || kernel.starts_with("macaq_iu8f_pairb_") {
         // the ba-first pair takes the pair's arguments

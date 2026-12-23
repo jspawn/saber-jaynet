@@ -1,0 +1,69 @@
+schema_version = 1
+plugin = "dense_fitq"
+arch = "gfx1201"
+source = "crates/saber-kernels/hip/dense_fitq.hip"
+source_sha256 = "08a35842662373d649e9c2424defdffe7cee190dd40f0264be26fe27b7620c1c"
+flags = "--genco --offload-arch=gfx1201 -O3"
+build_hash = "c5b00dadf69c23bcea9d38c8c43d31c742da23ba0f66fa55583cf9e532b2c22b"
+hsaco = "dense_fitq.hsaco"
+hsaco_sha256 = "206b7398b94265cbe402d5adcab3dad3143f77c1ca5382d3fd98b76e25bf2c7e"
+
+[[kernel]]
+name = "dense_fitq_linear"
+symbol = "dense_fitq_linear.kd"
+kernarg_segment_size = 312
+kernarg_segment_align = 8
+group_segment_fixed_size = 32768
+private_segment_fixed_size = 0
+vgpr_count = 93
+sgpr_count = 54
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "a"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "w"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "as"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "ws"
+
+[[kernel.arg]]
+offset = 32
+size = 8
+value_kind = "global_buffer"
+name = "c"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "k"
