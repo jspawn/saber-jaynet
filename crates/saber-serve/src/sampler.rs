@@ -722,6 +722,21 @@ impl Sampler {
         Self::default()
     }
 
+    /// Raw logprobs for a forced token, before penalties or temperature.
+    pub fn dense_logprobs_at(
+        &self,
+        logits: &[f32],
+        params: &RowParams,
+        token: TokenId,
+    ) -> Option<SampledLogprobs> {
+        if token as usize >= logits.len() {
+            return None;
+        }
+        params.logprobs.map(|_| {
+            gather_logprobs(&log_softmax(logits), Ids::Identity, token, params, None)
+        })
+    }
+
     /// Sample one row from a **dense** logit vector — the reference path, and the one
     /// `the internal reference harness` compares against prod. `logits` is consumed:
     /// The reference server's sampler is in-place too, and a caller that wants the raw row keeps a copy.

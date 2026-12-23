@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Barrier, Mutex};
-use std::time::Instant;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context};
 use saber_exec::{ArgBindings, LaunchCounters, LaunchCtx, Launcher, LoadCounters, PluginSet};
@@ -99,6 +99,7 @@ pub struct GenerateRequest {
     pub decode: usize,
     pub ignore_eos: bool,
     pub sampling: SamplingSpec,
+    pub forced_prefix: Option<saber_serve::sampling::ForcedPrefix>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,11 +203,81 @@ impl EmbedTable {
     }
 }
 
+/// Reusable rendezvous. A failed rank permanently breaks the entire group:
+/// it is unsafe to reuse a partial reduction for the next request.
+#[derive(Default)]
+struct Round {
+    generation: u64,
+    arrived: usize,
+    failure: Option<String>,
+}
+
+#[derive(Default)]
+struct Rendezvous {
+    state: Mutex<Round>,
+    wake: Condvar,
+}
+
+impl Rendezvous {
+    fn fail(&self, reason: String) {
+        self.state.lock().unwrap().failure.get_or_insert(reason);
+        self.wake.notify_all();
+    }
+
+    fn wait(&self, ranks: usize, timeout: Duration) -> anyhow::Result<()> {
+        if ranks == 1 {
+            return Ok(());
+        }
+        let mut state = self.state.lock().unwrap();
+        let generation = state.generation;
+        state.arrived += 1;
+        if state.arrived == ranks {
+            state.arrived = 0;
+            state.generation += 1;
+            self.wake.notify_all();
+        } else {
+            let (next, timeout) = self
+                .wake
+                .wait_timeout_while(state, timeout, |s| {
+                    s.generation == generation && s.failure.is_none()
+                })
+                .unwrap();
+            state = next;
+            if timeout.timed_out() && state.generation == generation {
+                state
+                    .failure
+                    .get_or_insert_with(|| "rank rendezvous timed out".into());
+                self.wake.notify_all();
+            }
+        }
+        if let Some(reason) = &state.failure {
+            bail!("NemoChonk rank group failed: {reason}");
+        }
+        Ok(())
+    }
+}
+
+/// Wake peers on any early return or panic, including during model load.
+struct RankGuard<'a> {
+    group: &'a Rendezvous,
+    rank: usize,
+    finished: bool,
+}
+
+impl Drop for RankGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.group
+                .fail(format!("rank {} exited unexpectedly", self.rank));
+        }
+    }
+}
+
 /// Deterministic host-RAM AllReduce across EP ranks (28 x [M, 768] f32 per step).
 struct EpAllReduce {
     world_size: usize,
     slots: Vec<Mutex<Vec<f32>>>,
-    barrier: Barrier,
+    barrier: Rendezvous,
 }
 
 impl EpAllReduce {
@@ -215,20 +286,21 @@ impl EpAllReduce {
         Self {
             world_size,
             slots,
-            barrier: Barrier::new(world_size),
+            barrier: Rendezvous::default(),
         }
     }
 
-    fn sum_inplace(&self, rank: usize, data: &mut [f32]) {
+    fn sum_inplace(&self, rank: usize, data: &mut [f32]) -> anyhow::Result<()> {
         if self.world_size <= 1 {
-            return;
+            return Ok(());
         }
         {
             let mut slot = self.slots[rank].lock().unwrap();
             slot.clear();
             slot.extend_from_slice(data);
         }
-        self.barrier.wait();
+        self.barrier
+            .wait(self.world_size, Duration::from_secs(60))?;
         // Deterministic sum order 0..world_size so all ranks get bit-identical results.
         let guards: Vec<_> = self.slots.iter().map(|m| m.lock().unwrap()).collect();
         for (i, dst) in data.iter_mut().enumerate() {
@@ -239,7 +311,7 @@ impl EpAllReduce {
             *dst = acc;
         }
         drop(guards);
-        self.barrier.wait();
+        self.barrier.wait(self.world_size, Duration::from_secs(60))
     }
 }
 
@@ -1711,7 +1783,7 @@ fn forward_chunk(
                         ar_host_bytes.resize(nbytes, 0);
                         hip.memcpy_d2h_at_blocking(ar_host_bytes, &s.moe_latent_sum_f32, 0, stream)?;
                         let mut f32_vals = bytes_to_f32_vec(ar_host_bytes);
-                        ep.sum_inplace(model.rank, &mut f32_vals);
+                        ep.sum_inplace(model.rank, &mut f32_vals)?;
                         let reduced_bytes = f32_slice_as_bytes(&f32_vals);
                         hip.memcpy_h2d_at_blocking(&s.moe_latent_sum_f32, 0, &reduced_bytes, stream)?;
                     }
@@ -1822,7 +1894,8 @@ fn forward_chunk(
         }
     }
 
-    Ok(())
+    // Do not report a finished chunk until all peers passed the last layer.
+    ep.barrier.wait(ep.world_size, Duration::from_secs(60))
 }
 
 fn generate_one(
@@ -1835,6 +1908,7 @@ fn generate_one(
     ep: &EpAllReduce,
     worker_txs: &[mpsc::Sender<WorkerCmd>],
     request: &GenerateRequest,
+    cancelled: impl Fn() -> bool,
     mut on_step: impl FnMut(&[u32], &[SampledLogprobs], u32, Option<GenerationFinish>) -> bool,
 ) -> anyhow::Result<Vec<u32>> {
     ensure!(!request.tokens.is_empty(), "empty prompt");
@@ -1844,7 +1918,8 @@ fn generate_one(
     ensure!(max_decode > 0, "prompt fills max_ctx");
 
     for tx in worker_txs {
-        let _ = tx.send(WorkerCmd::ResetState);
+        tx.send(WorkerCmd::ResetState)
+            .map_err(|_| anyhow::anyhow!("rank lost during reset"))?;
     }
     model.reset_state(hip, stream)?;
 
@@ -1857,15 +1932,20 @@ fn generate_one(
     let prompt_len = request.tokens.len();
     let mut pos = 0usize;
     while pos < prompt_len {
+        if cancelled() {
+            on_step(&[], &[], 0, Some(GenerationFinish::Abort));
+            return Ok(Vec::new());
+        }
         let end = (pos + model.max_chunk).min(prompt_len);
         let chunk = &request.tokens[pos..end];
         let last_chunk = end == prompt_len;
         for tx in worker_txs {
-            let _ = tx.send(WorkerCmd::ForwardChunk {
+            tx.send(WorkerCmd::ForwardChunk {
                 tokens: chunk.to_vec(),
                 pos0: pos,
                 compute_logits: last_chunk,
-            });
+            })
+            .map_err(|_| anyhow::anyhow!("rank lost during forward pass"))?;
         }
         forward_chunk(
             hip,
@@ -1897,19 +1977,32 @@ fn generate_one(
     let t_dec = Instant::now();
 
     for step in 0..max_decode {
-        let sampled = sampler
-            .sample_dense(
-                &mut logits,
-                &row_params,
-                &PenaltyContext {
-                    prompt: &request.tokens,
-                    output: &output,
-                },
-                noise.as_mut(),
-            )
-            .map_err(|e| anyhow::anyhow!("sampling failed: {e}"))?;
-        let tok = sampled.token_id;
-        let lp: Vec<SampledLogprobs> = sampled.logprobs.into_iter().collect();
+        if cancelled() {
+            on_step(&[], &[], step as u32, Some(GenerationFinish::Abort));
+            break;
+        }
+        let forced = request
+            .forced_prefix
+            .as_ref()
+            .and_then(|p| p.step_for(&output).token());
+        let (tok, lp) = if let Some(tok) = forced {
+            ensure!((tok as usize) < logits.len(), "invalid forced token {tok}");
+            (tok, sampler.dense_logprobs_at(&logits, &row_params, tok))
+        } else {
+            let sampled = sampler
+                .sample_dense(
+                    &mut logits,
+                    &row_params,
+                    &PenaltyContext {
+                        prompt: &request.tokens,
+                        output: &output,
+                    },
+                    noise.as_mut(),
+                )
+                .map_err(|e| anyhow::anyhow!("sampling failed: {e}"))?;
+            (sampled.token_id, sampled.logprobs)
+        };
+        let lp: Vec<SampledLogprobs> = lp.into_iter().collect();
         output.push(tok);
 
         let is_eos = !request.ignore_eos && tok == special::EOS;
@@ -1928,11 +2021,12 @@ fn generate_one(
         // Decode step for next token.
         let tok_slice = [tok];
         for tx in worker_txs {
-            let _ = tx.send(WorkerCmd::ForwardChunk {
+            tx.send(WorkerCmd::ForwardChunk {
                 tokens: vec![tok],
                 pos0: pos,
                 compute_logits: true,
-            });
+            })
+            .map_err(|_| anyhow::anyhow!("rank lost during forward pass"))?;
         }
         forward_chunk(
             hip,
@@ -1963,7 +2057,11 @@ fn generate_one(
         request.id,
         prompt_len,
         pf_ms,
-        if pf_ms > 0.0 { prompt_len as f64 / (pf_ms * 1e-3) } else { 0.0 },
+        if pf_ms > 0.0 {
+            prompt_len as f64 / (pf_ms * 1e-3)
+        } else {
+            0.0
+        },
         output.len(),
         dec_tps,
     );
@@ -1972,15 +2070,21 @@ fn generate_one(
 }
 
 pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
-    ensure!(!args.devices.is_empty(), "--devices must list at least one GPU");
+    ensure!(
+        !args.devices.is_empty(),
+        "--devices must list at least one GPU"
+    );
+    ensure!(
+        args.max_ctx > 1 && args.max_chunk > 0,
+        "invalid context or chunk size"
+    );
     let world_size = args.devices.len();
     let cfg = NemoChonkConfig::from_dir(&args.model_dir)
         .with_context(|| format!("loading NemoChonk config from {}", args.model_dir.display()))?;
     let fitq_path = args.model_dir.join("model.fitq");
     let t_open = Instant::now();
     let fitq = Arc::new(
-        FitqFile::open(&fitq_path)
-            .with_context(|| format!("opening {}", fitq_path.display()))?,
+        FitqFile::open(&fitq_path).with_context(|| format!("opening {}", fitq_path.display()))?,
     );
     eprintln!(
         "nemochonk: opened {} ({} tensors) in {} ms",
@@ -1994,7 +2098,11 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
     // Spawn worker threads for ranks 1..world_size (parallel weight loading!).
     let mut worker_txs = Vec::with_capacity(world_size - 1);
     let mut worker_joins = Vec::with_capacity(world_size - 1);
-    let ready_barrier = Arc::new(Barrier::new(world_size));
+    let mut main_guard = RankGuard {
+        group: &ep.barrier,
+        rank: 0,
+        finished: false,
+    };
 
     for rank in 1..world_size {
         let (tx, rx) = mpsc::channel::<WorkerCmd>();
@@ -2002,7 +2110,6 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
         let fitq_c = Arc::clone(&fitq);
         let embed_c = Arc::clone(&embed);
         let ep_c = Arc::clone(&ep);
-        let ready_c = Arc::clone(&ready_barrier);
         let cfg_c = cfg.clone();
         let prebuilt_c = args.prebuilt.clone();
         let hip_lib_c = args.hip_lib.clone();
@@ -2013,6 +2120,11 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
         let join = std::thread::Builder::new()
             .name(format!("nc-rank{rank}"))
             .spawn(move || -> anyhow::Result<()> {
+                let mut guard = RankGuard {
+                    group: &ep_c.barrier,
+                    rank,
+                    finished: false,
+                };
                 let hip = HipThread::spawn_named(&hip_lib_c, &format!("hip-nc-r{rank}"))?;
                 hip.set_device(device)?;
                 let load_counters = LoadCounters::new();
@@ -2027,7 +2139,7 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
                 let model = RankModel::load(
                     &fitq_c, &hip, &stream, &cfg_c, rank, world_size, max_ctx, max_chunk,
                 )?;
-                ready_c.wait();
+                ep_c.barrier.wait(world_size, Duration::from_secs(300))?;
 
                 let mut embed_buf = Vec::new();
                 let mut ar_buf = Vec::new();
@@ -2057,7 +2169,10 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
                                 None,
                             )?;
                         }
-                        WorkerCmd::Shutdown => break,
+                        WorkerCmd::Shutdown => {
+                            guard.finished = true;
+                            break;
+                        }
                     }
                 }
                 Ok(())
@@ -2086,7 +2201,7 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
         args.max_ctx,
         args.max_chunk,
     )?;
-    ready_barrier.wait();
+    ep.barrier.wait(world_size, Duration::from_secs(300))?;
 
     // Drop OS page cache on model.fitq after all weights are resident in VRAM.
     let dropped = fitq.drop_non_ple_page_cache();
@@ -2109,6 +2224,7 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
                 decode: *decode,
                 ignore_eos: false,
                 sampling: SamplingSpec::default(),
+                forced_prefix: None,
             };
             let out_ids = generate_one(
                 &hip,
@@ -2120,6 +2236,7 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
                 &ep,
                 &worker_txs,
                 &req,
+                || false,
                 |_, _, _, _| true,
             )?;
             println!("{}", bpe.decode(&out_ids, false));
@@ -2144,6 +2261,7 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
                     continue;
                 }
                 job.begin();
+                let mut next_step = 0;
                 let res = generate_one(
                     &hip,
                     &stream,
@@ -2154,14 +2272,32 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
                     &ep,
                     &worker_txs,
                     &job.request,
-                    |toks, lp, step, finish| job.emit(toks, lp, step, finish),
+                    || job.is_aborted(),
+                    |toks, lp, step, finish| {
+                        next_step = step + 1;
+                        job.emit(toks, lp, step, finish)
+                    },
                 );
                 if let Err(err) = res {
                     eprintln!("nemochonk req {} error: {err:#}", job.request.id);
+                    // A rank may be mid-collective. Never reuse that group.
+                    ep.barrier.fail(format!("{err:#}"));
+                    job.fail_group(next_step, &server.jobs);
+                    let _ = server.shutdown.send(());
+                    drop(server.jobs);
+                    // Give HTTP time to flush the terminal event even on fatal errors.
+                    let started = Instant::now();
+                    while !server.join.is_finished() && started.elapsed() < Duration::from_secs(2) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    return Err(err);
                 }
                 job.complete();
             }
-            let _ = server.join.join();
+            server
+                .join
+                .join()
+                .map_err(|_| anyhow::anyhow!("HTTP thread panicked"))??;
             Ok(())
         }
     };
@@ -2170,9 +2306,58 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
         let _ = tx.send(WorkerCmd::Shutdown);
     }
     for j in worker_joins {
-        if let Ok(Err(e)) = j.join() {
-            eprintln!("nemochonk worker error: {e:#}");
-        }
+        j.join()
+            .map_err(|_| anyhow::anyhow!("rank thread panicked"))??;
     }
+    main_guard.finished = true;
     run_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_rank_releases_peers_before_timeout() {
+        let group = Rendezvous::default();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| group.wait(2, Duration::from_secs(3)));
+            drop(RankGuard {
+                group: &group,
+                rank: 1,
+                finished: false,
+            });
+            assert!(waiter
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("rank 1"));
+        });
+        assert!(group.wait(2, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn timed_out_group_cannot_resume() {
+        let group = Rendezvous::default();
+        assert!(group.wait(2, Duration::ZERO).is_err());
+        assert!(group.wait(2, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn all_reduce_reuses_only_completed_rounds() {
+        let ep = EpAllReduce::new(2);
+        std::thread::scope(|scope| {
+            for rank in 0..2 {
+                let group = &ep;
+                scope.spawn(move || {
+                    for i in 0..64 {
+                        let mut data = [rank as f32, i as f32];
+                        group.sum_inplace(rank, &mut data).unwrap();
+                        assert_eq!(data, [1.0, 2.0 * i as f32]);
+                    }
+                });
+            }
+        });
+    }
 }

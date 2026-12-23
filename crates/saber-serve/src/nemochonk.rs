@@ -21,6 +21,58 @@ const THINK_CLOSE: &str = "[/THINK]";
 const TOOL_CALLS_TAG: &str = "[TOOL_CALLS]";
 const ARGS_TAG: &str = "[ARGS]";
 
+/// Start a required call immediately. Waiting for a closing THINK token would
+/// silently skip enforcement when the model answers without a reasoning block.
+pub(crate) fn forced_prefix(
+    choice: Option<&Value>,
+    tools: Option<&[Value]>,
+    codec: &dyn TextCodec,
+) -> Result<Option<crate::sampling::ForcedPrefix>, ApiError> {
+    use saber_model::nemochonk::special;
+    let invalid = || {
+        ApiError::bad_request(
+            "tool_choice requires a declared function with a valid name".to_owned(),
+            Some("tool_choice"),
+        )
+    };
+    let requested = match choice {
+        Some(Value::String(s)) if s == "required" => None,
+        Some(Value::Object(obj)) => Some(
+            obj.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .ok_or_else(invalid)?,
+        ),
+        _ => return Ok(None),
+    };
+    let tools = tools.filter(|ts| !ts.is_empty()).ok_or_else(invalid)?;
+    let names = tools
+        .iter()
+        .map(|t| {
+            t.pointer("/function/name")
+                .and_then(Value::as_str)
+                .filter(|name| {
+                    !name.is_empty()
+                        && !name.contains(['[', ']'])
+                        && !name.chars().any(char::is_whitespace)
+                })
+                .ok_or_else(invalid)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if requested.is_some_and(|name| !names.contains(&name)) {
+        return Err(invalid());
+    }
+    let mut tokens = vec![special::TOOL_CALLS];
+    if let Some(name) = requested.or_else(|| (names.len() == 1).then_some(names[0])) {
+        tokens.extend(codec.encode(name)?);
+        tokens.push(special::ARGS);
+    }
+    Ok(Some(crate::sampling::ForcedPrefix {
+        after_tokens: Vec::new(),
+        tokens,
+    }))
+}
+
 /// Tekken v15 tokenizer adapter for `saber-serve`.
 #[derive(Debug, Clone)]
 pub struct TekkenCodec {
@@ -352,6 +404,39 @@ fn split_tool_calls(text: &str) -> (String, Vec<(String, String)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forced_tools_use_native_tokens_and_declared_names() {
+        use crate::detok::ByteCodec;
+        use saber_model::nemochonk::special;
+        use serde_json::json;
+        let tools = [
+            json!({"function":{"name":"a"}}),
+            json!({"function":{"name":"b"}}),
+        ];
+        let prefix =
+            |choice: Value, ts: &[Value]| forced_prefix(Some(&choice), Some(ts), &ByteCodec);
+        let required = json!("required");
+        let one = prefix(required.clone(), &tools[..1]).unwrap().unwrap();
+        assert!(one.after_tokens.is_empty());
+        assert_eq!(
+            one.tokens,
+            [special::TOOL_CALLS, b'a' as u32, special::ARGS]
+        );
+        assert_eq!(
+            prefix(required.clone(), &tools).unwrap().unwrap().tokens,
+            [special::TOOL_CALLS]
+        );
+        let named = json!({"type":"function","function":{"name":"b"}});
+        assert_eq!(
+            prefix(named.clone(), &tools).unwrap().unwrap().tokens,
+            [special::TOOL_CALLS, b'b' as u32, special::ARGS]
+        );
+        assert!(prefix(named, &tools[..1]).is_err());
+        assert!(prefix(required, &[]).is_err());
+        assert!(prefix(json!("auto"), &tools).unwrap().is_none());
+        assert!(prefix(json!("none"), &tools).unwrap().is_none());
+    }
 
     const SAMPLE: &str =
         "[THINK]step 1\nstep 2[/THINK]Sure![TOOL_CALLS]get_weather[ARGS]{\"city\":\"Berlin\"}[TOOL_CALLS]get_time[ARGS]{\"tz\":\"CET\"}";

@@ -490,6 +490,9 @@ fn forced_prefix_for(
     if !spec.profile.tool_parsing() {
         return Ok(None);
     }
+    if spec.profile.tool == Some(crate::state::ToolParserKind::Mistral5) {
+        return crate::nemochonk::forced_prefix(req.tool_choice.as_ref(), req.tools.as_deref(), codec);
+    }
     let prefix_text = match req.tool_choice.as_ref() {
         Some(Value::String(s)) if s == "required" => {
             // When a single tool is declared, force its full `<function=NAME>\n` header;
