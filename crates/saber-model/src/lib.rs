@@ -25,6 +25,7 @@ pub mod draft;
 pub mod graph;
 pub mod inkling2;
 pub mod kolibri;
+pub mod nemochonk;
 pub mod qwen3_5_moe;
 pub mod qwen4_exp;
 pub mod qwen4_moe;

@@ -4561,6 +4561,224 @@ pub const SIG_KOLIBRI_ATTN_PREFILL: &[SigArg] = &[
     a("q_head_offset", I32),
 ];
 
+pub const SIG_NC_WIDE_INIT: &[SigArg] = &[
+    p("embed", 2),
+    p("streams", 2),
+    a("m", I32),
+    a("d", I32),
+];
+pub const SIG_NC_WIDE_READ_RMS: &[SigArg] = &[
+    p("streams", 2),
+    a("w0", F32),
+    a("w1", F32),
+    a("w2", F32),
+    p("norm_w", 2),
+    p("out", 2),
+    a("m", I32),
+    a("d", I32),
+    a("eps", F32),
+];
+pub const SIG_NC_WIDE_WRITE: &[SigArg] = &[
+    p("streams", 2),
+    p("update", 2),
+    a("r0", F32),
+    a("r1", F32),
+    a("r2", F32),
+    a("w0", F32),
+    a("w1", F32),
+    a("w2", F32),
+    a("m", I32),
+    a("d", I32),
+];
+pub const SIG_NC_RMSNORM_F32_BF16: &[SigArg] = &[
+    p("x", 4),
+    p("norm_w", 2),
+    p("out", 2),
+    a("m", I32),
+    a("d", I32),
+    a("eps", F32),
+];
+pub const SIG_NC_LAYERNORM_BF16: &[SigArg] = &[
+    p("x", 2),
+    p("w", 2),
+    p("b", 2),
+    p("out", 2),
+    a("m", I32),
+    a("d", I32),
+    a("eps", F32),
+];
+pub const SIG_NC_BF16_ADD: &[SigArg] = &[p("a", 2), p("b", 2), p("out", 2), a("n", I32)];
+pub const SIG_NC_F32_ADD_INPLACE: &[SigArg] = &[p("dst", 4), p("src", 4), a("n", I32)];
+pub const SIG_NC_HAD_SIGN_IN: &[SigArg] = &[
+    p("x_bf16", 2),
+    p("in_signs", 1),
+    p("out_f32", 4),
+    a("m", I32),
+    a("k", I32),
+    a("rot_in", I32),
+];
+pub const SIG_NC_HAD_SIGN_OUT: &[SigArg] = &[
+    p("y_f32", 4),
+    p("out_signs", 1),
+    p("out_bf16", 2),
+    a("m", I32),
+    a("n", I32),
+    a("rot_out", I32),
+    a("act_clamp", F32),
+];
+pub const SIG_NC_PLAIN8_GEMM: &[SigArg] = &[
+    p("x_f32", 4),
+    p("w_u8", 1),
+    p("s_row", 2),
+    p("y_f32", 4),
+    a("m", I32),
+    a("n", I32),
+    a("k", I32),
+];
+pub const SIG_NC_BF16_GEMM_BF16: &[SigArg] = &[
+    p("x_bf16", 2),
+    p("w_bf16", 2),
+    p("y_bf16", 2),
+    a("m", I32),
+    a("n", I32),
+    a("k", I32),
+];
+pub const SIG_NC_BF16_GEMM_F32: &[SigArg] = &[
+    p("x_bf16", 2),
+    p("w_bf16", 2),
+    p("y_f32", 4),
+    a("m", I32),
+    a("n", I32),
+    a("k", I32),
+    a("scale", F32),
+];
+pub const SIG_NC_GDP_CONV_SILU: &[SigArg] = &[
+    p("x", 2),
+    p("conv_state", 2),
+    p("conv_w", 2),
+    p("out", 2),
+    a("m", I32),
+    a("c", I32),
+];
+pub const SIG_NC_GDP_RECUR: &[SigArg] = &[
+    p("q", 2),
+    p("k", 2),
+    p("v", 2),
+    p("gate", 2),
+    p("decay_raw", 4),
+    p("beta_raw", 4),
+    p("a_neg_exp", 4),
+    p("dt_bias", 4),
+    p("o_norm", 2),
+    p("state", 4),
+    p("out", 2),
+    a("m", I32),
+    a("decay_min", F32),
+    a("rms_eps", F32),
+];
+pub const SIG_NC_DSA_KV_APPEND: &[SigArg] = &[
+    p("k", 2),
+    p("v", 2),
+    p("k_idx", 2),
+    p("k_cache", 2),
+    p("v_cache", 2),
+    p("k_idx_cache", 2),
+    a("pos0", I32),
+    a("m", I32),
+];
+pub const SIG_NC_DSA_INDEX_SCORES: &[SigArg] = &[
+    p("q_idx", 4),
+    p("k_idx_cache", 2),
+    p("w_idx", 4),
+    p("scores", 4),
+    a("pos0", I32),
+    a("m", I32),
+    a("kv_len", I32),
+];
+pub const SIG_NC_DSA_TOPK: &[SigArg] = &[
+    p("scores", 4),
+    p("topk_idx", 4),
+    a("pos0", I32),
+    a("m", I32),
+    a("kv_len", I32),
+    a("topk", I32),
+];
+pub const SIG_NC_DSA_MQA_ATTN: &[SigArg] = &[
+    p("q", 2),
+    p("k_cache", 2),
+    p("v_cache", 2),
+    p("topk_idx", 4),
+    p("out", 2),
+    a("pos0", I32),
+    a("m", I32),
+    a("kv_len", I32),
+    a("use_sparse", I32),
+    a("topk", I32),
+];
+pub const SIG_NC_MOE_ROUTER: &[SigArg] = &[
+    p("logits", 4),
+    p("biases", 4),
+    p("top_ids", 4),
+    p("top_weights", 4),
+    a("m", I32),
+    a("num_experts", I32),
+    a("top_k", I32),
+    a("routed_scale", F32),
+    a("renorm", I32),
+    a("bias_on_logits", I32),
+];
+pub const SIG_NC_MOE_FILTER: &[SigArg] = &[
+    p("top_ids", 4),
+    p("top_weights", 4),
+    a("m", I32),
+    a("top_k", I32),
+    a("rank_e0", I32),
+    a("rank_e1", I32),
+    p("act_tok", 4),
+    p("act_exp", 4),
+    p("act_w", 4),
+    p("act_cnt", 4),
+];
+pub const SIG_NC_FITQ_GATE_UP: &[SigArg] = &[
+    p("x_rot_f32", 4),
+    p("streams_ptrs", 8),
+    p("srow_ptrs", 8),
+    p("units", 4),
+    p("codes", 4),
+    p("act_tok", 4),
+    p("act_exp", 4),
+    p("act_cnt", 4),
+    p("y_rot_f32", 4),
+];
+pub const SIG_NC_MOE_MID_HAD: &[SigArg] = &[
+    p("y_rot_f32", 4),
+    p("gu_out_signs_ptrs", 8),
+    p("dn_in_signs_ptrs", 8),
+    p("act_exp", 4),
+    p("act_cnt", 4),
+    p("mid_rot_f32", 4),
+    a("clamp_limit", F32),
+];
+pub const SIG_NC_FITQ_DOWN: &[SigArg] = &[
+    p("mid_rot_f32", 4),
+    p("streams_ptrs", 8),
+    p("srow_ptrs", 8),
+    p("units", 4),
+    p("codes", 4),
+    p("act_exp", 4),
+    p("act_cnt", 4),
+    p("dn_rot_f32", 4),
+];
+pub const SIG_NC_MOE_DOWN_ACCUM: &[SigArg] = &[
+    p("dn_rot_f32", 4),
+    p("dn_out_signs_ptrs", 8),
+    p("act_tok", 4),
+    p("act_exp", 4),
+    p("act_w", 4),
+    p("act_cnt", 4),
+    p("latent_sum_f32", 4),
+];
+
 pub const SIG_RIPPLE_RMSNORM: &[SigArg] = &[
     p("input", 2),
     p("weight", 2),
@@ -7298,6 +7516,54 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_DFLASH_SELECTOR
     } else if kernel == "ripple_aux_capture_bf16" {
         SIG_RIPPLE_AUX_CAPTURE
+    } else if kernel == "nc_wide_init_bf16" {
+        SIG_NC_WIDE_INIT
+    } else if kernel == "nc_wide_read_rms_bf16" {
+        SIG_NC_WIDE_READ_RMS
+    } else if kernel == "nc_wide_write_bf16" {
+        SIG_NC_WIDE_WRITE
+    } else if kernel == "nc_rmsnorm_f32_to_bf16" {
+        SIG_NC_RMSNORM_F32_BF16
+    } else if kernel == "nc_layernorm_bf16" {
+        SIG_NC_LAYERNORM_BF16
+    } else if kernel == "nc_bf16_add_bf16" {
+        SIG_NC_BF16_ADD
+    } else if kernel == "nc_f32_add_inplace" {
+        SIG_NC_F32_ADD_INPLACE
+    } else if kernel == "nc_had_sign_in_f32" {
+        SIG_NC_HAD_SIGN_IN
+    } else if kernel == "nc_had_sign_out_bf16" {
+        SIG_NC_HAD_SIGN_OUT
+    } else if kernel == "nc_plain8_gemm_f32" {
+        SIG_NC_PLAIN8_GEMM
+    } else if kernel == "nc_bf16_gemm_bf16" {
+        SIG_NC_BF16_GEMM_BF16
+    } else if kernel == "nc_bf16_gemm_f32" {
+        SIG_NC_BF16_GEMM_F32
+    } else if kernel == "nc_gdp_conv_silu_bf16" {
+        SIG_NC_GDP_CONV_SILU
+    } else if kernel == "nc_gdp_recur_bf16" {
+        SIG_NC_GDP_RECUR
+    } else if kernel == "nc_dsa_kv_append_bf16" {
+        SIG_NC_DSA_KV_APPEND
+    } else if kernel == "nc_dsa_index_scores_f32" {
+        SIG_NC_DSA_INDEX_SCORES
+    } else if kernel == "nc_dsa_topk_2048" {
+        SIG_NC_DSA_TOPK
+    } else if kernel == "nc_dsa_mqa_attn_bf16" {
+        SIG_NC_DSA_MQA_ATTN
+    } else if kernel == "nc_moe_router_f32" {
+        SIG_NC_MOE_ROUTER
+    } else if kernel == "nc_moe_filter_local" {
+        SIG_NC_MOE_FILTER
+    } else if kernel == "nc_fitq_expert_gate_up_f32" {
+        SIG_NC_FITQ_GATE_UP
+    } else if kernel == "nc_moe_mid_had_act_had_f32" {
+        SIG_NC_MOE_MID_HAD
+    } else if kernel == "nc_fitq_expert_down_f32" {
+        SIG_NC_FITQ_DOWN
+    } else if kernel == "nc_moe_down_had_accum_f32" {
+        SIG_NC_MOE_DOWN_ACCUM
     } else if kernel.starts_with("dflash_gemm_a8w8") {
         SIG_DFLASH_GEMM
     } else if kernel.starts_with("dflash_selector_walk") {

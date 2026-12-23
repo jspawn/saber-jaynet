@@ -169,6 +169,8 @@ pub struct ServeParser {
     /// QW4-WP5: the Qwen4-35B-A3B plane's parser; when set it answers every call (the qwen3
     /// adapters above are not constructed).
     qwen4: Option<crate::qwen4::Qwen4Parse>,
+    /// Mistral 5 / NemoChonk parser (`[THINK]...[/THINK]` + `[TOOL_CALLS]name[ARGS]{...}`).
+    mistral5: Option<crate::nemochonk::Mistral5Parse>,
 }
 
 impl ServeParser {
@@ -194,6 +196,7 @@ impl ServeParser {
                 tools,
                 strip_calls,
             )),
+            mistral5: None,
         })
     }
 
@@ -201,6 +204,25 @@ impl ServeParser {
     pub fn new(profile: &ParserProfile, shape: &RequestShape<'_>) -> Option<Self> {
         if !profile.any() {
             return None;
+        }
+        if profile.reasoning == Some(ReasoningParserKind::Mistral5)
+            || profile.tool == Some(ToolParserKind::Mistral5)
+        {
+            let strip_calls = shape.strips_tool_calls();
+            return Some(Self {
+                single: None,
+                reasoning: None,
+                tool: None,
+                ended: true,
+                tool_started: true,
+                strip_calls,
+                qwen4: None,
+                mistral5: Some(crate::nemochonk::Mistral5Parse::new(
+                    profile.reasoning == Some(ReasoningParserKind::Mistral5),
+                    profile.tool == Some(ToolParserKind::Mistral5),
+                    strip_calls,
+                )),
+            });
         }
         let tools: Vec<Value> = shape.tools.map(<[Value]>::to_vec).unwrap_or_default();
         let choice = if shape.choice_is_none() {
@@ -229,7 +251,9 @@ impl ServeParser {
             };
             match kind {
                 ReasoningParserKind::Qwen3 => Qwen3Parser::new(options),
-                ReasoningParserKind::Inkling => Qwen3Parser::inkling(options),
+                ReasoningParserKind::Inkling | ReasoningParserKind::Mistral5 => {
+                    Qwen3Parser::inkling(options)
+                }
             }
         });
         let tool = profile.tool.map(|kind| {
@@ -242,7 +266,9 @@ impl ServeParser {
             };
             match kind {
                 ToolParserKind::Qwen3Coder => Qwen3Parser::new(options),
-                ToolParserKind::Inkling => Qwen3Parser::inkling(options),
+                ToolParserKind::Inkling | ToolParserKind::Mistral5 => {
+                    Qwen3Parser::inkling(options)
+                }
             }
         });
         Some(Self {
@@ -255,6 +281,7 @@ impl ServeParser {
             tool_started: false,
             strip_calls: shape.strips_tool_calls(),
             qwen4: None,
+            mistral5: None,
         })
     }
 
@@ -263,6 +290,9 @@ impl ServeParser {
     pub fn parse(&mut self, text: &str) -> (Option<String>, Option<String>, Vec<ToolCall>) {
         if let Some(q) = self.qwen4.as_mut() {
             return q.parse(text);
+        }
+        if let Some(m) = self.mistral5.as_mut() {
+            return m.parse(text);
         }
         if let Some(single) = self.single.as_mut() {
             let (reasoning, content, calls) = single.parse(text);
@@ -295,6 +325,9 @@ impl ServeParser {
     pub fn parse_delta(&mut self, delta_text: &str, finished: bool) -> Option<DeltaMessage> {
         if let Some(q) = self.qwen4.as_mut() {
             return q.parse_delta(delta_text, finished);
+        }
+        if let Some(m) = self.mistral5.as_mut() {
+            return m.parse_delta(delta_text, finished);
         }
         let mut delta: Option<DeltaMessage> = None;
         let mut transitioned = false;

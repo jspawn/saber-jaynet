@@ -42,7 +42,7 @@ case "$TP" in
     [[ "$DEVICE" =~ ^[0-9]+$ ]] || { echo "DEVICE=$DEVICE: TP=1 serves on ONE HIP device index" >&2; exit 2; }
     MAX_CTX=${MAX_CTX:-65536}
     TIER=${TIER:-qwen38-27b-nvfp4-devfinal-tp1-fp8head}
-    DRAFT=${DRAFT:-qwen38-dflash2-drafter-tp1-fp8head}
+    DRAFT=${DRAFT-qwen38-dflash2-drafter-tp1-fp8head}
     HIP_DEVICES=$DEVICE
     BATCHES=${BATCHES:-1,2,4}
     MAX_SEQS=${MAX_SEQS:-4}
@@ -55,7 +55,7 @@ case "$TP" in
     [[ "$HIP_DEVICES" =~ ^[0-9]+,[0-9]+$ ]] || { echo "HIP_DEVICES=$HIP_DEVICES: TP=2 needs exactly two HIP device indices" >&2; exit 2; }
     MAX_CTX=${MAX_CTX:-262144}
     TIER=${TIER:-qwen38-27b-nvfp4-devfinal-fp8head}
-    DRAFT=${DRAFT:-qwen38-dflash2-drafter-fp8head}
+    DRAFT=${DRAFT-qwen38-dflash2-drafter-fp8head}
     BATCHES=${BATCHES:-1,2,3,4,8}
     MAX_SEQS=${MAX_SEQS:-8}
     FETCH=27b
@@ -68,13 +68,39 @@ esac
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8080}
 PACKS=${SABER_PACKS:-/mnt/nvme/saber-packs}
+TARGET_PACK=${PACK:-$PACKS/$TIER}
+IS_FITQ_TARGET=0
+if [ -f "$TARGET_PACK" ] && [[ "$TARGET_PACK" == *.fitq ]]; then
+  IS_FITQ_TARGET=1
+elif [ -d "$TARGET_PACK" ] && [ ! -f "$TARGET_PACK/manifest.json" ] && compgen -G "$TARGET_PACK/*.fitq" >/dev/null; then
+  IS_FITQ_TARGET=1
+fi
+DRAFT_PACK=""
+IS_FITQ_DRAFT=0
+if [ -n "$DRAFT" ]; then
+  if [[ "$DRAFT" == /* ]]; then
+    DRAFT_PACK=$DRAFT
+  else
+    DRAFT_PACK="$PACKS/$DRAFT"
+  fi
+  if [ -f "$DRAFT_PACK" ] && [[ "$DRAFT_PACK" == *.fitq ]]; then
+    IS_FITQ_DRAFT=1
+  elif [ -d "$DRAFT_PACK" ] && [ ! -f "$DRAFT_PACK/manifest.json" ] && compgen -G "$DRAFT_PACK/*.fitq" >/dev/null; then
+    IS_FITQ_DRAFT=1
+  fi
+fi
 MODEL=${MODEL:-Qwen3.8}
 ROCM=${ROCM_PATH:-/opt/rocm}
 HIP_LIB=${HIP_LIB:-$ROCM/lib/libamdhip64.so.7}
 HSA_LIB=${HSA_LIB:-$ROCM/lib/libhsa-runtime64.so.1}
 PREBUILT=${PREBUILT:-$REPO/prebuilt/gfx1201}
-TOKENIZER=${TOKENIZER:-$REPO/.cache/template_corpus.tokenizer.json}
-CHAT_TEMPLATE=${CHAT_TEMPLATE:-$REPO/.cache/template_corpus.jinja}
+if [ "$IS_FITQ_TARGET" = 1 ] && [ -d "$TARGET_PACK" ]; then
+  TOKENIZER=${TOKENIZER:-$TARGET_PACK/tokenizer.json}
+  CHAT_TEMPLATE=${CHAT_TEMPLATE:-$TARGET_PACK/chat_template.jinja}
+else
+  TOKENIZER=${TOKENIZER:-$REPO/.cache/template_corpus.tokenizer.json}
+  CHAT_TEMPLATE=${CHAT_TEMPLATE:-$REPO/.cache/template_corpus.jinja}
+fi
 SABER=${SABER_BIN:-$REPO/target/release/saber}
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet qwen_prod_nvfp4; then
@@ -89,14 +115,19 @@ for f in "$HIP_LIB" "$HSA_LIB" "$TOKENIZER" "$CHAT_TEMPLATE"; do
   [ -f "$f" ] || { echo "missing $f (for packs/tokenizer, run tools/fetch_packs.sh $FETCH)" >&2; exit 1; }
 done
 [ -d "$PREBUILT" ] || { echo "missing prebuilt kernel directory $PREBUILT" >&2; exit 1; }
-for rank in "${RANKS[@]}"; do
-  for pack in "$PACKS/$TIER/rank$rank.pack" "$PACKS/$DRAFT/rank$rank.pack"; do
-    [ -f "$pack" ] || { echo "missing $pack (run tools/fetch_packs.sh $FETCH)" >&2; exit 1; }
+if [ "$IS_FITQ_TARGET" = 0 ]; then
+  for rank in "${RANKS[@]}"; do
+    [ -f "$TARGET_PACK/rank$rank.pack" ] || { echo "missing $TARGET_PACK/rank$rank.pack (run tools/fetch_packs.sh $FETCH)" >&2; exit 1; }
   done
-done
-if [ "$TP" = 1 ] && [ -e "$PACKS/$TIER/rank1.pack" ]; then
-  echo "$PACKS/$TIER is a TP=2 pack; TP=1 needs the packs from tools/fetch_packs.sh 27b-tp1" >&2
-  exit 1
+  if [ "$TP" = 1 ] && [ -e "$TARGET_PACK/rank1.pack" ]; then
+    echo "$TARGET_PACK is a TP=2 pack; TP=1 needs the packs from tools/fetch_packs.sh 27b-tp1" >&2
+    exit 1
+  fi
+fi
+if [ -n "$DRAFT_PACK" ] && [ "$IS_FITQ_DRAFT" = 0 ]; then
+  for rank in "${RANKS[@]}"; do
+    [ -f "$DRAFT_PACK/rank$rank.pack" ] || { echo "missing $DRAFT_PACK/rank$rank.pack (run tools/fetch_packs.sh $FETCH)" >&2; exit 1; }
+  done
 fi
 
 if [ "$BUILD" = 1 ]; then
@@ -104,20 +135,29 @@ if [ "$BUILD" = 1 ]; then
 fi
 [ -x "$SABER" ] || { echo "no executable release binary at $SABER" >&2; exit 1; }
 
+DRAFT_ARGS=()
+if [ -n "$DRAFT_PACK" ]; then
+  DRAFT_ARGS=(
+    --engine-decode-widths "${WIDTHS:-1,8}"
+    --engine-draft-block "${DRAFT_BLOCK:-8}"
+    --engine-draft-pack "$DRAFT_PACK"
+  )
+else
+  DRAFT_ARGS=(--engine-decode-widths "${WIDTHS:-1}")
+fi
+
 CMD=(
   "$SABER" serve --engine real "${TP_ARGS[@]}"
   --hip-lib "$HIP_LIB"
-  --pack "$PACKS/$TIER"
+  --pack "$TARGET_PACK"
   --prebuilt "$PREBUILT"
   --tokenizer "$TOKENIZER"
   --chat-template "$CHAT_TEMPLATE"
   --engine-max-ctx "$MAX_CTX"
   --engine-prefill-rows '96,128,192,256,320,384,512,768,1024,1536,2048'
   --engine-decode-batches "$BATCHES"
-  --engine-decode-widths "${WIDTHS:-1,8}"
+  "${DRAFT_ARGS[@]}"
   --engine-max-seqs "$MAX_SEQS"
-  --engine-draft-block "${DRAFT_BLOCK:-8}"
-  --engine-draft-pack "$PACKS/$DRAFT"
   --engine-budget-mib "${BUDGET_MIB:-30500}"
   --engine-rectangular-widths
   --served-model-name "$MODEL"
@@ -131,6 +171,7 @@ echo "== starting native Saber on $HOST:$PORT (TP=$TP, HIP_VISIBLE_DEVICES=$HIP_
 exec env \
   HIP_VISIBLE_DEVICES="$HIP_DEVICES" \
   GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" \
+  SABER_IU8_KS_TARGET="${SABER_IU8_KS_TARGET:-32}" \
   CUDA_VISIBLE_DEVICES= \
   TOKENIZERS_PARALLELISM=false \
   LD_LIBRARY_PATH="$ROCM/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \

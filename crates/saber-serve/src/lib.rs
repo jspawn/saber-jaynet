@@ -29,6 +29,7 @@ pub mod hist;
 pub mod ids;
 pub mod images;
 pub mod metrics;
+pub mod nemochonk;
 pub mod parse;
 pub mod prompt_logprobs;
 pub mod protocol;

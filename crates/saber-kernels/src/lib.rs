@@ -461,7 +461,7 @@ pub fn rule_table_for_plugin(plugin: &str) -> Option<&'static str> {
         "occamy_attn" | "occamy_moe" => "occamy_gfx1201.toml",
         "qwen4_hc" | "qwen4_ple" | "qwen4_qsa_attn" | "qwen4_dflash" => "noop_gfx1201.toml",
         "kolibri_attn" | "kolibri_attn_t32" | "kolibri_spike" | "ripple_draft"
-        | "ripple_spike" => "noop_gfx1201.toml",
+        | "ripple_spike" | "nemochonk_ops" => "noop_gfx1201.toml",
         "saber_attn_ragged" => "saber_ragged_gfx1201.toml",
         // Q27-WAVE2: the DMA-wire halves of the wht6 one-shot (named by `saber::ar_dw6_form`).
         "saber_ar_dw6s" => "noop_gfx1201.toml",
@@ -1214,6 +1214,7 @@ pub mod prebuilt {
         ("kolibri_spike.hsaco", "kolibri_accumulate_bf16"),
         ("ripple_draft.hsaco", "ripple_act_quant_bf16"),
         ("ripple_spike.hsaco", "ripple_attn_h128_bf16"),
+        ("nemochonk_ops.hsaco", "nc_wide_read_rms_bf16"),
     ];
 
     pub const ARCH: &str = "gfx1201";

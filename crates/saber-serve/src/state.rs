@@ -202,6 +202,8 @@ pub enum ReasoningParserKind {
     /// The reference server's `Qwen3ParserReasoningAdapter`, registered as `qwen3` AND `mimo`.
     Qwen3,
     Inkling,
+    /// Mistral 5 / NemoChonk (`[THINK]...[/THINK]`).
+    Mistral5,
 }
 
 impl ReasoningParserKind {
@@ -211,6 +213,7 @@ impl ReasoningParserKind {
         match name {
             "qwen3" | "mimo" => Some(Self::Qwen3),
             "inkling" => Some(Self::Inkling),
+            "mistral5" | "nemochonk" => Some(Self::Mistral5),
             _ => None,
         }
     }
@@ -220,6 +223,7 @@ impl ReasoningParserKind {
         match self {
             Self::Qwen3 => "Qwen3ParserReasoningAdapter",
             Self::Inkling => "InklingParser",
+            Self::Mistral5 => "Mistral5ReasoningParser",
         }
     }
 }
@@ -230,6 +234,8 @@ impl ReasoningParserKind {
 pub enum ToolParserKind {
     Qwen3Coder,
     Inkling,
+    /// Mistral 5 / NemoChonk (`[TOOL_CALLS]name[ARGS]{...}`).
+    Mistral5,
 }
 
 impl ToolParserKind {
@@ -237,6 +243,7 @@ impl ToolParserKind {
         match name {
             "qwen3_coder" | "qwen3_xml" | "mimo" => Some(Self::Qwen3Coder),
             "inkling" => Some(Self::Inkling),
+            "mistral5" | "nemochonk" => Some(Self::Mistral5),
             _ => None,
         }
     }
@@ -245,6 +252,7 @@ impl ToolParserKind {
         match self {
             Self::Qwen3Coder => "Qwen3EngineToolParser",
             Self::Inkling => "InklingParser",
+            Self::Mistral5 => "Mistral5ToolParser",
         }
     }
 }

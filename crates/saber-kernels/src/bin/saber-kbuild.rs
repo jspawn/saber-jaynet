@@ -99,6 +99,8 @@ const EXTRA_FLAGS: &[(&str, &str)] = &[
     ("exl3_k4", "-ffp-contract=off"),
     // Multi-rot_in FITQ expert glue (rot_in in {128, 512} cross-rank H512 butterfly).
     ("tqd_rot", "-ffp-contract=off"),
+    // NemoChonk-Nano-95B-A7B-Preview native FITQ kernels.
+    ("nemochonk_", "-ffp-contract=off"),
     // FN5: the HC kernels' host reference (tools/capture/fn5/hc_ref.py) reproduces every fp32
     // multiply and add as its own IEEE op; a contraction would fuse one across that. The one
     // function that must contract like `mxfp4_quant` (the bf16 gdn-norm twin) says so by pragma.

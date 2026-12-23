@@ -399,6 +399,10 @@ pub const SEPARATELY_PLANNED: &[(&str, &str)] = &[
         "JayNet Ripple-65B port: target kernels planned by the Ripple executor",
     ),
     (
+        "nemochonk_ops",
+        "JayNet NemoChonk-Nano-95B-A7B FITQ port: custom wide-residual/GDP/DSA/FITQ-MoE kernels planned by the NemoChonk executor",
+    ),
+    (
         "flashnext_couple",
         "Flash-Next (LR-N): coupled drafting -- the MTP chain tail drafts a sampled row with the \
          target's own noise at the draft's verify position (the target's tokens unchanged) -- \
