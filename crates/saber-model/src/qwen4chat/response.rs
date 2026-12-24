@@ -221,6 +221,16 @@ fn decode_value(raw: &str, schema: Option<&Value>) -> PyJ {
         return raw_v();
     }
     let Some(v) = pyjson::loads(raw) else {
+        // Qwen4 sometimes emits bare Python booleans in XML parameters.
+        // Only accept them for an explicit boolean, never an inferred union
+        // branch. Quoted strings and other non-JSON values stay untouched.
+        if schema.and_then(|s| s.get("type")?.as_str()) == Some("boolean") {
+            match raw.trim() {
+                "True" => return PyJ::Bool(true),
+                "False" => return PyJ::Bool(false),
+                _ => {}
+            }
+        }
         return raw_v();
     };
     let keep = match kind.as_deref() {

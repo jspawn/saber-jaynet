@@ -383,6 +383,52 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_boolean_arguments_require_explicit_boolean_schema() {
+        let tools = vec![json!({"type": "function", "function": {
+            "name": "bfcl.github_star",
+            "parameters": {"type": "object", "properties": {
+                "aligned": {"type": "boolean"},
+                "text": {"type": "string"},
+                "union": {"type": ["boolean", "string"]},
+                "choice": {"anyOf": [{"type": "boolean"}, {"type": "string"}]},
+                "enum_only": {"enum": [true, false]}
+            }}
+        }})];
+        for (name, raw, expected) in [
+            ("aligned", "True", json!(true)),
+            ("aligned", "False", json!(false)),
+            ("aligned", "true", json!(true)),
+            ("aligned", "false", json!(false)),
+            ("aligned", r#""True""#, json!(r#""True""#)),
+            ("aligned", "1", json!("1")),
+            ("aligned", "TRUE", json!("TRUE")),
+            ("text", "True", json!("True")),
+            ("union", "False", json!("False")),
+            ("choice", "True", json!("True")),
+            ("enum_only", "True", json!("True")),
+            ("unknown", "True", json!("True")),
+        ] {
+            let reply = format!(
+                "<tool_call>\n<function=bfcl.github_star>\n<parameter={name}>\n{raw}\n</parameter>\n</function>\n</tool_call>"
+            );
+            let mut parser = Qwen4Parse::new(false, true, tools.clone(), false);
+            let (_, _, calls) = parser.parse(&reply);
+            assert_eq!(calls.len(), 1);
+            let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+            assert_eq!(args[name], expected, "{name}={raw}");
+            let mut stream = Qwen4Parse::new(false, true, tools.clone(), false);
+            let mut emitted = Vec::new();
+            for (i, ch) in reply.chars().enumerate() {
+                if let Some(delta) = stream.parse_delta(&ch.to_string(), i + 1 == reply.len()) {
+                    emitted.extend(delta.tool_calls);
+                }
+            }
+            assert_eq!(emitted.len(), 1);
+            assert_eq!(emitted[0].arguments.as_ref(), Some(&calls[0].arguments));
+        }
+    }
+
+    #[test]
     fn the_plane_defaults_follow_the_effort() {
         let p = Qwen4Plane::card(DefaultSampling {
             temperature: 1.0,
