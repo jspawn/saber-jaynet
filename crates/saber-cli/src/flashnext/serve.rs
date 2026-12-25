@@ -288,22 +288,40 @@ struct Pending {
     hashes: Vec<u64>,
 }
 
-/// FN125: each image's content hash (`ImageBatch::content_hash_of`, the prefix key's law), the
-/// images hashed on their own threads (a request's ~5 screenshots are ~100 MB of pixels).
+/// FN125: hash screenshots concurrently without letting the image count dictate the
+/// number of OS threads. Preserve prompt order even if a worker cannot be started.
 #[must_use]
 pub fn image_hashes(images: &saber_serve::engine::ImageBatch) -> Vec<u64> {
     let n = images.grids.len();
     if n <= 1 {
         return images.content_hashes();
     }
-    std::thread::scope(|s| {
-        let hs: Vec<_> = (0..n)
-            .map(|k| s.spawn(move || images.content_hash_of(k)))
-            .collect();
-        hs.into_iter()
-            .map(|h| h.join().expect("an image hash thread"))
-            .collect()
-    })
+    const MAX_WORKERS: usize = 8;
+    let mut hashes = vec![0; n];
+    let width = n.div_ceil(MAX_WORKERS);
+    let fill = |start: usize, out: &mut [u64]| {
+        for (j, hash) in out.iter_mut().enumerate() {
+            *hash = images.content_hash_of(start + j);
+        }
+    };
+    let completed = std::thread::scope(|scope| {
+        for (i, out) in hashes.chunks_mut(width).enumerate() {
+            let start = i * width;
+            if start + out.len() == n {
+                // Run the last partition while the other workers are busy.
+                fill(start, out);
+            } else if std::thread::Builder::new()
+                .spawn_scoped(scope, move || fill(start, out))
+                .is_err()
+            {
+                return start;
+            }
+        }
+        n
+    });
+    // If thread creation failed, finish the unassigned suffix on the caller.
+    fill(completed, &mut hashes[completed..]);
+    hashes
 }
 
 /// The scheduler's executor: a channel to the engine thread (which owns every HIP handle).
@@ -325,7 +343,8 @@ pub struct FnExec {
     /// FN178 (`--fn-pf-pipe on`): each admitted sequence's prompt (its chunks' lookahead) and the
     /// lookahead's rows (the widest chunk); 0 = off (no prompt is kept).
     ahead_rows: u32,
-    prompts: std::collections::BTreeMap<SeqId, Arc<Vec<TokenId>>>,
+    // Presence tracks a queued admission, including when lookahead is off.
+    admitted: std::collections::BTreeMap<SeqId, Option<Vec<TokenId>>>,
 }
 
 /// FN178: a non-last chunk's lookahead -- the prompt's ids after it, at most `rows`.
@@ -359,8 +378,9 @@ impl FnExec {
                     sampling: s.sampling.clone(),
                     verify_width: s.verify_width,
                     ahead: self
-                        .prompts
+                        .admitted
                         .get(&s.seq_id)
+                        .and_then(Option::as_ref)
                         .map(|p| lookahead(p, s.chunk, self.ahead_rows))
                         .unwrap_or_default(),
                 })
@@ -369,13 +389,21 @@ impl FnExec {
     }
 }
 
+fn failed_step(reason: &str) -> StepResult {
+    StepResult {
+        seqs: Vec::new(),
+        error: Some(format!("engine aborted the request: {reason}")),
+    }
+}
+
 impl StepExecutor for FnExec {
     fn execute(&mut self, batch: &StepBatch<'_>) -> StepResult {
         let (rtx, rrx) = channel();
         if self.tx.send(Job::Step(self.own(batch), rtx)).is_err() {
-            return StepResult::default();
+            return failed_step("engine thread unavailable");
         }
-        rrx.recv().unwrap_or_default()
+        rrx.recv()
+            .unwrap_or_else(|_| failed_step("step reply lost"))
     }
     fn execute_mixed(
         &mut self,
@@ -383,7 +411,7 @@ impl StepExecutor for FnExec {
         chunk: &StepBatch<'_>,
     ) -> (StepResult, StepResult) {
         let (d, mut c) = self.execute_packed(decode, std::slice::from_ref(chunk));
-        (d, c.pop().unwrap_or_default())
+        (d, c.pop().expect("one result per chunk"))
     }
     fn execute_packed(
         &mut self,
@@ -391,10 +419,10 @@ impl StepExecutor for FnExec {
         chunks: &[StepBatch<'_>],
     ) -> (StepResult, Vec<StepResult>) {
         let (rtx, rrx) = channel();
-        let empty = || {
+        let failed = |reason: &str| {
             (
-                StepResult::default(),
-                chunks.iter().map(|_| StepResult::default()).collect(),
+                failed_step(reason),
+                chunks.iter().map(|_| failed_step(reason)).collect(),
             )
         };
         if self
@@ -406,30 +434,41 @@ impl StepExecutor for FnExec {
             ))
             .is_err()
         {
-            return empty();
+            return failed("engine thread unavailable");
         }
-        rrx.recv().unwrap_or_else(|_| empty())
+        match rrx.recv() {
+            Ok((d, cs)) if cs.len() == chunks.len() => (d, cs),
+            Ok(_) => failed("wrong number of chunk replies"),
+            Err(_) => failed("packed step reply lost"),
+        }
     }
     fn admit(&mut self, seq: &saber_sched::AdmittedSeq) {
-        if self.ahead_rows > 0 {
-            self.prompts
-                .insert(seq.seq_id, Arc::new(seq.prompt_tokens.clone()));
-        }
         let tokens = u32::try_from(seq.kv_blocks.len() * 16).unwrap_or(u32::MAX);
-        // FN55b: an image request's facts from its EXPANDED prompt and its grids (a layout the
-        // grids do not account for is admitted as nothing: its first step finds no sequence and
-        // the scheduler aborts it -- loud, never an image served as text)
-        if let Some(p) = self.pending.get(&seq.request_id) {
-            let ids: Vec<u32> = seq.prompt_tokens.clone();
-            match super::vision::ImgFacts::keyed(&ids, &p.grids, p.epoch, &p.hashes, p.defer) {
-                Ok(f) => {
-                    let _ = self.tx.send(Job::AdmitImg(seq.seq_id, tokens, f));
+        // Reject malformed layouts before prefill. An unknown sequence is fatal to the worker.
+        let job = if let Some(p) = self.pending.get(&seq.request_id) {
+            match super::vision::ImgFacts::keyed(
+                &seq.prompt_tokens,
+                &p.grids,
+                p.epoch,
+                &p.hashes,
+                p.defer,
+            ) {
+                Ok(f) => Job::AdmitImg(seq.seq_id, tokens, f),
+                Err(e) => {
+                    eprintln!("fnserve: {} refused: {e}", seq.seq_id);
+                    return;
                 }
-                Err(e) => eprintln!("fnserve: {} refused: {e}", seq.seq_id),
             }
-            return;
+        } else {
+            Job::Admit(seq.seq_id, tokens)
+        };
+        if self.tx.send(job).is_ok() {
+            let prompt = (self.ahead_rows > 0).then(|| seq.prompt_tokens.clone());
+            self.admitted.insert(seq.seq_id, prompt);
         }
-        let _ = self.tx.send(Job::Admit(seq.seq_id, tokens));
+    }
+    fn is_admitted(&self, seq: SeqId) -> bool {
+        self.admitted.contains_key(&seq)
     }
     fn serves_images(&self) -> bool {
         self.vision
@@ -486,8 +525,9 @@ impl StepExecutor for FnExec {
         Ok(())
     }
     fn release(&mut self, seq: SeqId) {
-        self.prompts.remove(&seq);
-        let _ = self.tx.send(Job::Release(seq));
+        if self.admitted.remove(&seq).is_some() {
+            let _ = self.tx.send(Job::Release(seq));
+        }
     }
     fn memory_plane(&self) -> Option<Arc<Mutex<String>>> {
         Some(Arc::clone(&self.plane))
@@ -825,7 +865,7 @@ pub fn start(
         pending: std::collections::BTreeMap::new(),
         ledger: Arc::clone(&steps75),
         ahead_rows,
-        prompts: std::collections::BTreeMap::new(),
+        admitted: std::collections::BTreeMap::new(),
     };
     let scheduler = Arc::new(Scheduler::new(config, exec, model, ledger)?);
     let parsers = saber_serve::state::ParserFlags::default()
@@ -1124,6 +1164,98 @@ pub fn dec(b: &[u8]) -> anyhow::Result<Cmd> {
 mod tests {
     use super::*;
 
+    fn test_executor() -> (FnExec, Receiver<Job>) {
+        let (tx, rx) = channel();
+        let exec = FnExec {
+            tx,
+            plane: Default::default(),
+            vision: true,
+            image_keys: false,
+            hash125: Default::default(),
+            pending: Default::default(),
+            ledger: Arc::new(Mutex::new(
+                super::super::stepledger::StepLedger::new(None).unwrap(),
+            )),
+            ahead_rows: 0,
+            admitted: Default::default(),
+        };
+        (exec, rx)
+    }
+
+    #[test]
+    fn rejected_admissions_never_reach_the_worker_or_keep_prompts() {
+        let (mut exec, rx) = test_executor();
+        let mut seq = saber_sched::AdmittedSeq {
+            request_id: saber_serve::engine::RequestId(1),
+            choice_index: 0,
+            seq_id: SeqId(1),
+            prompt_tokens: vec![42],
+            kv_blocks: vec![0],
+            shared_prefix_blocks: 0,
+            cow_source: None,
+            gdn_set: 0,
+            gdn_slots: 1,
+        };
+        exec.admit(&seq);
+        assert!(exec.is_admitted(SeqId(1)));
+        assert!(matches!(rx.try_recv(), Ok(Job::Admit(SeqId(1), 16))));
+        exec.ahead_rows = 16;
+        seq.request_id = saber_serve::engine::RequestId(2);
+        seq.seq_id = SeqId(2);
+        exec.pending.insert(
+            seq.request_id,
+            Pending {
+                grids: vec![[1, 4, 4]],
+                epoch: 1,
+                defer: 0,
+                hashes: vec![],
+            },
+        );
+        exec.admit(&seq);
+        assert!(!exec.is_admitted(seq.seq_id));
+        exec.release(seq.seq_id);
+        assert!(rx.try_recv().is_err());
+        assert!(exec.is_admitted(SeqId(1)));
+        exec.release(SeqId(1));
+        assert!(matches!(rx.try_recv(), Ok(Job::Release(SeqId(1)))));
+        drop(rx);
+        seq.request_id = saber_serve::engine::RequestId(3);
+        seq.seq_id = SeqId(3);
+        exec.admit(&seq);
+        assert!(!exec.is_admitted(seq.seq_id));
+        assert!(exec.admitted.is_empty());
+    }
+
+    #[test]
+    fn worker_loss_fails_every_half_of_the_step() {
+        let (mut exec, rx) = test_executor();
+        let batch = StepBatch {
+            phase: Phase::Decode,
+            bucket: Bucket::decode(1, 1, 4096, false),
+            step_index: 0,
+            slots: &[],
+            padded_slots: 1,
+        };
+        let worker = std::thread::spawn(move || {
+            drop(rx.recv().unwrap());
+            if let Job::Mixed(_, _, reply) = rx.recv().unwrap() {
+                reply.send((StepResult::default(), vec![])).unwrap();
+            }
+            drop(rx.recv().unwrap());
+        });
+        assert!(exec.execute(&batch).error.unwrap().contains("reply lost"));
+        let (d, c) = exec.execute_mixed(&batch, &batch);
+        assert!(d.error.is_some() && c.error.is_some());
+        let (d, cs) = exec.execute_packed(&batch, &[batch.clone(), batch.clone()]);
+        assert!(d.error.is_some());
+        assert_eq!(cs.len(), 2);
+        assert!(cs.iter().all(|c| c.error.is_some()));
+        worker.join().unwrap();
+        assert!(exec.execute(&batch).error.is_some());
+        let (d, c) = exec.execute_mixed(&batch, &batch);
+        assert!(d.error.is_some() && c.error.is_some());
+    }
+
     /// FN125: the threaded hashes are the plane's own (`content_hashes`), one per image, and two
     /// images differing in one pixel differ.
     #[test]
@@ -1141,6 +1273,15 @@ mod tests {
         assert_eq!(h0[0], h1[0]);
         assert_ne!(h0[1], h1[1]);
         assert_eq!(h0[2], h1[2]);
+    }
+
+    #[test]
+    fn image_hashes_preserve_order_across_uneven_partitions() {
+        let images = saber_serve::engine::ImageBatch {
+            grids: vec![[1, 2, 2]; 19],
+            pixel_values: (0..19 * 4 * 1536).map(|i| i as f32).collect(),
+        };
+        assert_eq!(image_hashes(&images), images.content_hashes());
     }
 
     #[test]

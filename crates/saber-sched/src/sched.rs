@@ -2061,7 +2061,8 @@ impl Core {
             let w = self.waiting.pop_front().expect("non-empty");
             let arrived = w.arrived;
             match self.start_group(exec, w, kvs, gdns, plan, lazy) {
-                Ok(()) => {
+                Ok(false) => continue,
+                Ok(true) => {
                     admitted += n;
                     self.admit_arrivals.extend(arrived);
                 }
@@ -2574,8 +2575,35 @@ impl Core {
         }
     }
 
-    /// Turns an admitted queue entry into a running sequence. On a failed restore both allocations
-    /// go straight back and the session returns to the parked set.
+    /// Reservations are made for the entire group before its first admission. On failure
+    /// unwind earlier branches, the failed branch and the still-unvisited reservations.
+    fn rollback_admission<E: StepExecutor>(
+        &mut self,
+        exec: &mut E,
+        w: &Waiting,
+        seqs: Vec<Seq>,
+        failed: SeqId,
+        reservations: impl Iterator<Item = (KvAllocation, GdnAllocation)>,
+        reason: &str,
+    ) {
+        exec.release(failed);
+        for seq in seqs {
+            if seq.pending_fork.is_none() {
+                exec.release(seq.seq_id);
+            }
+            self.arenas.free(seq.kv, seq.gdn);
+        }
+        for (kv, gdn) in reservations {
+            self.arenas.free(kv, gdn);
+        }
+        if let Some(parked) = &w.resume {
+            self.discard_group(parked);
+        }
+        for choice in 0..w.n {
+            emit_error(&w.events, w.request_id, choice, 0, reason);
+        }
+    }
+
     /// Turns an admitted queue entry into a running **sequence group**: `n` branches over one
     /// prompt, sharing its whole KV blocks and each holding its own GDN state slot set.
     ///
@@ -2593,7 +2621,7 @@ impl Core {
         gdns: Vec<GdnAllocation>,
         prefix: PrefixPlan,
         lazy: bool,
-    ) -> Result<(), ParkError> {
+    ) -> Result<bool, ParkError> {
         if prefix.looked {
             self.prefix.counters.lookups += 1;
         }
@@ -2606,7 +2634,9 @@ impl Core {
         let mut seqs: Vec<Seq> = Vec::with_capacity(n);
         let mut admitted: Vec<AdmittedSeq> = Vec::with_capacity(n);
 
-        for (choice_index, (kv, gdn)) in kvs.into_iter().zip(gdns).enumerate() {
+        let mut remaining = kvs.into_iter().zip(gdns);
+        while let Some((kv, gdn)) = remaining.next() {
+            let choice_index = seqs.len();
             let seq_id = SeqId(self.next_seq);
             self.next_seq += 1;
             let seq_admitted = AdmittedSeq {
@@ -2636,16 +2666,15 @@ impl Core {
                         seq = %seq_id,
                         "executor admission failed; refusing request without evicting prefix cache"
                     );
-                    exec.release(seq_id);
-                    self.arenas.free(kv, gdn);
-                    emit_error(
-                        &w.events,
-                        w.request_id,
-                        0,
-                        0,
+                    self.rollback_admission(
+                        exec,
+                        &w,
+                        seqs,
+                        seq_id,
+                        std::iter::once((kv, gdn)).chain(remaining),
                         "engine could not admit sequence",
                     );
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             // FN52: the adopted prefix's state, into this sequence's own slots.
@@ -2661,16 +2690,15 @@ impl Core {
                         exec.prefix_drop(e.id);
                         self.arenas.release_kv(&e.blocks);
                     }
-                    exec.release(seq_id);
-                    self.arenas.free(kv, gdn);
-                    emit_error(
-                        &w.events,
-                        w.request_id,
-                        0,
-                        0,
+                    self.rollback_admission(
+                        exec,
+                        &w,
+                        seqs,
+                        seq_id,
+                        std::iter::once((kv, gdn)).chain(remaining),
                         &format!("prefix cache restore failed: {why}"),
                     );
-                    return Ok(());
+                    return Ok(false);
                 }
                 self.prefix.counters.hits += 1;
                 self.prefix.counters.adopted += 1;
@@ -2820,7 +2848,7 @@ impl Core {
         }
 
         self.running.extend(seqs);
-        Ok(())
+        Ok(true)
     }
 
     /// A parked group whose restore just FAILED (its `restore_failures` already counts this one):

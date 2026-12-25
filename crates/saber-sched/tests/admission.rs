@@ -271,3 +271,36 @@ fn a_kv_refusal_is_counted_once_per_request_and_the_gauges_read_the_reservations
     assert_eq!(get("saber:kv_reserved_tokens"), Some(7 * (16_384 + 64)));
     assert_eq!(get("saber:admission_refused_kv_requests_total"), Some(1));
 }
+
+#[tokio::test]
+async fn failed_leader_admission_returns_every_branch_reservation() {
+    use saber_sched::{SeqId, StepBatch, StepExecutor, StepResult};
+
+    #[derive(Debug)]
+    struct Reject;
+    impl StepExecutor for Reject {
+        fn can_fork(&self) -> bool {
+            true
+        }
+        fn is_admitted(&self, _: SeqId) -> bool {
+            false
+        }
+        fn execute(&mut self, _: &StepBatch<'_>) -> StepResult {
+            panic!("refused group cannot execute")
+        }
+    }
+    let sched = scheduler_with(&wide_batch_buckets(), 2, equal_arenas(), Reject);
+    let before = sched.arena_free();
+    let mut req = request(&[5; 33], 64);
+    req.params.n = 3;
+    let submission = sched.submit(req).unwrap();
+    sched.step();
+    assert_eq!(sched.arena_free(), before);
+    assert!(!sched.has_work());
+    let events = common::drain(submission).await;
+    assert_eq!(events.len(), 3);
+    for (i, event) in events.iter().enumerate() {
+        assert_eq!(event.choice_index, i as u32);
+        assert!(event.error.is_some() && event.finished.is_some());
+    }
+}

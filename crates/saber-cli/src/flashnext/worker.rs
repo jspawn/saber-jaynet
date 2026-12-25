@@ -24769,6 +24769,35 @@ fn applied(
     };
     let t0 = Instant::now();
     let r = apply(rk, em, ple, ph, recs, cfg, f, gr, dp, st, cmd);
+    if r.is_err() {
+        // A fatal HIP error can terminate the process before the scheduler sees a reply.
+        // Record the command where it surfaced, without logging token IDs or image data.
+        let phase = match cmd {
+            Cmd::Zero { slot, .. } => format!("zero slot={slot}"),
+            Cmd::Encode { .. } => "encode".into(),
+            Cmd::Prefill {
+                slot, ids, last, ..
+            } => {
+                format!("prefill slot={slot} rows={} last={last}", ids.len())
+            }
+            Cmd::PrefillBatch { items } => format!("packed prefill items={}", items.len()),
+            Cmd::Ready { slot, to } => format!("ready slot={slot} to={to}"),
+            Cmd::Leave { from } => format!("leave from={from}"),
+            Cmd::Free { slot } => format!("free slot={slot}"),
+            Cmd::Decode { toks, w, .. } => format!("decode batch={} width={w}", toks.len()),
+            Cmd::Commit { .. } => "commit".into(),
+            Cmd::First { slot, .. } => format!("first slot={slot}"),
+            Cmd::Dense { .. } => "dense".into(),
+            Cmd::Valve { .. } => "valve".into(),
+            Cmd::Noop => "noop".into(),
+            Cmd::VisionRelease => "vision release".into(),
+            Cmd::Stop => "stop".into(),
+        };
+        eprintln!(
+            "fnserve rank{}: error during {phase}, ready={}",
+            rk.rank, st.ready
+        );
+    }
     if watch {
         slow_note(rk, cmd, &rd0, t0.elapsed().as_secs_f64() * 1e3);
     }
