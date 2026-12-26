@@ -14673,6 +14673,13 @@ fn mtp_kv_rows(
         );
         rk.dev.exec(&rk.table, em)?;
         rk.hip.record_event(&ev.1, &rk.dev.stream)?;
+        // `kv_consts` stages each piece's tables into a single reusable host pinned buffer
+        // (`rk.pf_const_pin`) via async H2D. When another piece follows, wait for this piece's
+        // event before looping so the next `kv_consts` cannot overwrite `pf_const_pin` while
+        // the GPU DMA is still reading it.
+        if a + mc < m {
+            rk.hip.sync_event(&ev.1)?;
+        }
         pass_done(rk, ev, t_l, false)?;
         rk.f116_front += 1;
     }
@@ -26512,6 +26519,10 @@ fn serve_rank(
         } else {
             0
         },
+        // Batched ragged prefill only runs on non-MTP GQA=8 targets (matches `can_ragged` in
+        // `prefill_batch`); MTP needs single-item prefill so `Cmd::First` consumes `last_chunk`
+        // and `rk.mtp.hid` before the next prompt overwrites them.
+        rk.mtp.is_none() && em.dims.gqa() == 8,
     )?;
     if let Some(l) = &st.law {
         println!(

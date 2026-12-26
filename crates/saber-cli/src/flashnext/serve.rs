@@ -752,6 +752,15 @@ pub const IMPLICIT_HEADROOM: usize = 16_384;
 /// (+ the decode rows) in one mixed step (the law packs while they sit below `LARGE_MIN_M`).
 pub const MIXED_PACK_RUNG: u32 = 1024;
 
+/// Clamp prefill batching to a single item whenever the worker cannot run ragged batched prefill
+/// (MTP targets share `last_chunk` + `rk.mtp.hid` across `Cmd::Prefill` -> `Cmd::First`, so
+/// batching two prefills back-to-back clobbers the first slot's state).
+fn apply_prefill_batch_policy(config: &mut SchedulerConfig, allow_prefill_batch: bool) {
+    if !allow_prefill_batch {
+        config.prefill = config.prefill.clone().with_batch_max(1);
+    }
+}
+
 /// Rank 0: build the scheduler + the HTTP plane on their own threads and hand back the job
 /// channel the engine thread serves.
 #[allow(clippy::too_many_arguments)]
@@ -779,6 +788,7 @@ pub fn start(
     )>,
     step_trace: Option<&Path>,
     ahead_rows: u32,
+    allow_prefill_batch: bool,
 ) -> anyhow::Result<Started> {
     // QW4-WP5: the plane is the CHECKPOINT's -- Qwen4-35B-A3B (`model_type: qwen4_moe`) encodes
     // its prompts itself (segment ids, `tiktoken.model`, no Jinja, no NFC); every other checkpoint
@@ -830,6 +840,7 @@ pub fn start(
     let mut config = scheduler_config(max_ctx, width, mixed, wide, busy, kv_tokens)?;
     // LR-B (`--fn-prefill-yield`, an arm): decode steps between two prefill chunks
     config.prefill = config.prefill.clone().with_yield_steps(yield_steps);
+    apply_prefill_batch_policy(&mut config, allow_prefill_batch);
     // LR-G (`--fn-kv-lazy`, an arm): reserve prompt + min(max_tokens, N), grow, preempt; a lazy
     // admission leaves N tokens free for the running sequences' growth
     config.admit.lazy_headroom = kv_lazy;
@@ -1502,5 +1513,17 @@ mod tests {
         assert_eq!(step.tokens, vec![42]);
         assert_eq!(step.cached_tokens, Some(1536));
         assert_eq!(seq_step(SeqId(1), Some(42), None).cached_tokens, None);
+    }
+
+    #[test]
+    fn prefill_batch_policy_clamps_mtp_or_non_gqa8_targets_to_one() {
+        let mut allowed = scheduler_config(16384, 1, false, MAX_ROWS, 0, None).unwrap();
+        let default_batch = allowed.prefill.batch_max;
+        apply_prefill_batch_policy(&mut allowed, true);
+        assert_eq!(allowed.prefill.batch_max, default_batch);
+
+        let mut disallowed = scheduler_config(16384, 1, false, MAX_ROWS, 0, None).unwrap();
+        apply_prefill_batch_policy(&mut disallowed, false);
+        assert_eq!(disallowed.prefill.batch_max, 1);
     }
 }
