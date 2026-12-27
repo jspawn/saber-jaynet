@@ -33,7 +33,7 @@ is_exl3_src() {
 
 usage() {
   cat <<'EOF'
-Usage: serve_qwen4_native.sh [--tp 1|2] [--no-dflash2] [--no-capture] [--no-build] [--dry-run] [-- extra args]
+Usage: serve_qwen4_native.sh [--tp 1|2] [--no-dflash2] [--no-build] [--dry-run] [-- extra args]
 
 Automatically selects:
   - Upstream native FITQ / EXL3 engine (`saber engine`, TP=1 or TP=2, 1M ctx, D-Flash 2, vision)
@@ -57,7 +57,8 @@ EOF
 USE_DFLASH2=${USE_DFLASH2:-1}
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --tp) TP_ARG="${2:-}"; shift 2 ;;
+    --tp) TP_ARG="${2:?--tp needs 1 or 2}"; shift 2 ;;
+    --tp=) echo "--tp needs 1 or 2" >&2; exit 2 ;;
     --tp=*) TP_ARG="${1#*=}"; shift ;;
     --no-dflash2) USE_DFLASH2=0; shift ;;
     --no-build) BUILD=0; shift ;;
@@ -90,6 +91,10 @@ else
 fi
 
 if is_fitq_src "$PACK" || is_exl3_src "$PACK"; then
+  if has_extra_flag --no-capture; then
+    echo "--no-capture is unsupported on the FlashNext backend" >&2
+    exit 2
+  fi
   # ------------------------------------------------------------------ Upstream FITQ / EXL3 engine
   TP="${TP_ARG:-${TP:-}}"
   if [[ -z "$TP" ]]; then
@@ -326,7 +331,15 @@ if [[ "$DRY_RUN" == "1" ]]; then
   exit 0
 fi
 
+if [[ "$BUILD" == "1" ]]; then
+  (cd "$ROOT" && cargo build --release -p saber-cli)
+fi
+[[ -x "$SABER" ]] || { echo "no executable release binary at $SABER" >&2; exit 1; }
+[[ -f "$HIP_LIB" ]] || { echo "missing $HIP_LIB" >&2; exit 1; }
+[[ -d "$PREBUILT" ]] || { echo "missing prebuilt kernel directory $PREBUILT" >&2; exit 1; }
+
 ulimit -c 0
+ulimit -Sn 65536 2>/dev/null || true
 exec env \
   HIP_VISIBLE_DEVICES="$HIP_DEVICES" \
   GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" \

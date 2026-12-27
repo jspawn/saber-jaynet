@@ -27,6 +27,32 @@ HIP_LIB=${HIP_LIB:-$ROCM/lib/libamdhip64.so.7}
 PREBUILT=${PREBUILT:-$REPO/prebuilt/gfx1201}
 BIN=${NEMOCHONK_BIN:-$REPO/target/release/nemochonk-serve}
 
+[[ "$HIP_DEVICES" =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]] || {
+  echo "HIP_DEVICES must list numeric device indices" >&2; exit 2
+}
+IFS=',' read -r -a _devs <<< "$HIP_DEVICES"
+declare -A seen=()
+for device in "$@"; do
+  case "$device" in
+    --host|--host=*|--port|--port=*|--devices|--devices=*)
+      echo "Use HOST, PORT and HIP_DEVICES for network and device settings" >&2; exit 2 ;;
+  esac
+done
+for device in "${_devs[@]}"; do
+  [[ -z "${seen[$device]:-}" ]] || { echo "duplicate HIP device $device" >&2; exit 2; }
+  seen[$device]=1
+done
+python3 - "$HOST" "$PORT" <<'PYPORT'
+import socket, sys
+host, port = sys.argv[1:]
+if not port.isdecimal() or not 1 <= int(port) <= 65535:
+    sys.exit("invalid PORT")
+family, kind, proto, _, addr = socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM)[0]
+with socket.socket(family, kind, proto) as sock:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(addr)
+PYPORT
+
 for f in "$MODEL_DIR/model.fitq" "$MODEL_DIR/tekken.json" "$HIP_LIB"; do
   [ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
 done
@@ -38,10 +64,12 @@ fi
 [ -x "$BIN" ] || { echo "no executable nemochonk-serve binary at $BIN" >&2; exit 1; }
 
 # Map HIP_VISIBLE_DEVICES count to local device indices 0,1,...
-IFS=',' read -r -a _devs <<< "$HIP_DEVICES"
 LOCAL_DEVS=$(seq -s, 0 $((${#_devs[@]} - 1)))
 
 ulimit -c 0
+ulimit -Sn 65536 2>/dev/null || true
+export LD_LIBRARY_PATH="$ROCM/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-3}" CUDA_VISIBLE_DEVICES= TOKENIZERS_PARALLELISM=false
 echo "== starting native NemoChonk FITQ on $HOST:$PORT (EP=${#_devs[@]}, HIP_VISIBLE_DEVICES=$HIP_DEVICES, max ctx $MAX_CTX)" >&2
 exec env \
   HIP_VISIBLE_DEVICES="$HIP_DEVICES" \

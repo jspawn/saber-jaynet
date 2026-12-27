@@ -1736,6 +1736,8 @@ impl SamplingSpec {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GenerateRequest {
+    #[serde(default)]
+    pub forced_prefix: Option<saber_serve::sampling::ForcedPrefix>,
     pub id: u64,
     pub tokens: Vec<u32>,
     pub decode: usize,
@@ -1831,6 +1833,11 @@ fn generate(
         }
     }
     let mut position = request.tokens.len();
+    if let Some(prefix) = &request.forced_prefix {
+        prefix
+            .step_for(&output)
+            .apply(&mut next, output_logprobs.get_mut(output.len()));
+    }
     output.push(next);
     let prefill_elapsed = started.elapsed();
     let mut step_index = 0u32;
@@ -1870,6 +1877,11 @@ fn generate(
             output_logprobs.extend(sampled.1);
         }
         position += 1;
+        if let Some(prefix) = &request.forced_prefix {
+            prefix
+                .step_for(&output)
+                .apply(&mut next, output_logprobs.get_mut(output.len()));
+        }
         output.push(next);
         finish = if !request.ignore_eos
             && [model.config.eos_token_id, model.config.pad_token_id].contains(&next)
@@ -1892,7 +1904,9 @@ fn generate(
         }
     }
     let decode_elapsed = started.elapsed() - prefill_elapsed;
-    model.prefix_cache.record(&request.tokens, &output);
+    model
+        .prefix_cache
+        .record(&request.tokens, &output[..output.len().saturating_sub(1)]);
     Ok(GenerationStats {
         output,
         finish: finish.unwrap(),
@@ -1995,6 +2009,7 @@ pub fn run(hip: &HipThread, args: &ExecArgs) -> anyhow::Result<Vec<u32>> {
         args,
         |stream, ctx, launcher, model, collective, peer, bf16_rules| {
             let request = GenerateRequest {
+                forced_prefix: None,
                 id: 0,
                 tokens: args.tokens.clone(),
                 decode: args.decode as usize,

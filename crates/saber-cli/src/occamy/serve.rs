@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,7 +25,7 @@ use super::exec::{Collective, ExecArgs, Model, SpecSample};
 struct Job {
     id: RequestId,
     request: EngineRequest,
-    events: tokio::sync::mpsc::Sender<StepEvent>,
+    events: tokio::sync::mpsc::UnboundedSender<StepEvent>,
 }
 
 #[derive(Debug)]
@@ -34,7 +34,7 @@ struct OccamyEngine {
     model: ModelInfo,
     next_id: AtomicU64,
     running: Arc<AtomicU64>,
-    aborted: Arc<Mutex<BTreeSet<RequestId>>>,
+    aborted: Arc<Mutex<BTreeMap<RequestId, bool>>>,
 }
 
 impl OccamyEngine {
@@ -42,7 +42,7 @@ impl OccamyEngine {
         tx: std::sync::mpsc::Sender<Job>,
         model: ModelInfo,
         running: Arc<AtomicU64>,
-        aborted: Arc<Mutex<BTreeSet<RequestId>>>,
+        aborted: Arc<Mutex<BTreeMap<RequestId, bool>>>,
     ) -> Self {
         Self {
             tx,
@@ -78,15 +78,28 @@ impl Engine for OccamyEngine {
             });
         }
         let id = RequestId(self.next_id.fetch_add(1, Ordering::Relaxed));
-        let (events, receiver) = tokio::sync::mpsc::channel(16);
-        self.tx
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.aborted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, false);
+        self.running.fetch_add(1, Ordering::AcqRel);
+        if self
+            .tx
             .send(Job {
                 id,
                 request: request.clone(),
                 events,
             })
-            .map_err(|_| EngineError::ShuttingDown)?;
-        self.running.fetch_add(1, Ordering::AcqRel);
+            .is_err()
+        {
+            self.running.fetch_sub(1, Ordering::AcqRel);
+            self.aborted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+            return Err(EngineError::ShuttingDown);
+        }
         let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
             receiver.recv().await.map(|event| (event, receiver))
         });
@@ -97,10 +110,14 @@ impl Engine for OccamyEngine {
     }
 
     fn abort(&self, id: RequestId) {
-        self.aborted
+        if let Some(value) = self
+            .aborted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id);
+            .get_mut(&id)
+        {
+            *value = true;
+        }
     }
 
     fn stats(&self) -> EngineStats {
@@ -127,7 +144,7 @@ struct Leader<'a, 'h> {
     max_ctx: usize,
     eos_token_ids: Vec<u32>,
     running: Arc<AtomicU64>,
-    aborted: Arc<Mutex<BTreeSet<RequestId>>>,
+    aborted: Arc<Mutex<BTreeMap<RequestId, bool>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -193,7 +210,7 @@ struct RequestState {
     slot: usize,
     prompt: Vec<u32>,
     params: saber_serve::sampling::SamplingParams,
-    events: tokio::sync::mpsc::Sender<StepEvent>,
+    events: tokio::sync::mpsc::UnboundedSender<StepEvent>,
     prefilled: usize,
     capture_cuts: Vec<usize>,
     next_cut: usize,
@@ -630,8 +647,8 @@ impl Leader<'_, '_> {
         Ok(())
     }
 
-    fn use_mtp(&self, _params: &saber_serve::sampling::SamplingParams) -> bool {
-        self.model.mtp
+    fn use_mtp(&self, params: &saber_serve::sampling::SamplingParams) -> bool {
+        self.model.mtp && params.forced_prefix.is_none()
     }
 
     fn sample_at(
@@ -675,15 +692,9 @@ impl Leader<'_, '_> {
         self.aborted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&id)
-    }
-
-    fn emitted_tokens(next: Option<u32>, stop: bool) -> Vec<u32> {
-        if stop {
-            Vec::new()
-        } else {
-            next.into_iter().collect()
-        }
+            .get(&id)
+            .copied()
+            .unwrap_or(false)
     }
 
     fn emit(&self, state: &mut RequestState, aborted: bool) -> anyhow::Result<bool> {
@@ -691,7 +702,7 @@ impl Leader<'_, '_> {
             (!state.params.ignore_eos && self.eos_token_ids.contains(&token))
                 || state.params.stop_token_ids.contains(&token)
         });
-        let new_tokens = Self::emitted_tokens(state.next, stop);
+        let new_tokens = state.next.into_iter().collect();
         let finished = if aborted {
             Some(FinishReason::Abort)
         } else if stop {
@@ -701,7 +712,7 @@ impl Leader<'_, '_> {
         } else {
             None
         };
-        let send = state.events.blocking_send(StepEvent {
+        let send = state.events.send(StepEvent {
             request_id: state.id,
             choice_index: 0,
             step_index: state.generated.len().saturating_sub(1) as u32,
@@ -733,6 +744,12 @@ impl Leader<'_, '_> {
                 let (token, logprobs) =
                     self.forward_and_sample(state, &state.prompt[start..end], start, false)?;
                 state.prefilled = end;
+                let (mut token, mut logprobs) = (token, logprobs);
+                if let Some(prefix) = &state.params.forced_prefix {
+                    prefix
+                        .step_for(&state.generated)
+                        .apply(&mut token, logprobs.as_mut());
+                }
                 state.next = Some(token);
                 state.logprobs = logprobs;
                 state.generated.push(token);
@@ -764,7 +781,7 @@ impl Leader<'_, '_> {
         }
         let token = state.next.context("decode has no input token")?;
         let position = state.prompt.len() + state.generated.len() - 1;
-        if self.use_mtp(&state.params) && position + 4 <= self.max_ctx {
+        if self.use_mtp(&state.params) && position + 2 * self.model.spec_depth <= self.max_ctx {
             let committed = self.speculative(state)?;
             let pending = committed.len() - 1;
             for (index, decision) in committed.into_iter().enumerate() {
@@ -777,6 +794,12 @@ impl Leader<'_, '_> {
             }
         } else {
             let (token, logprobs) = self.forward_and_sample(state, &[token], position, true)?;
+            let (mut token, mut logprobs) = (token, logprobs);
+            if let Some(prefix) = &state.params.forced_prefix {
+                prefix
+                    .step_for(&state.generated)
+                    .apply(&mut token, logprobs.as_mut());
+            }
             state.next = Some(token);
             state.logprobs = logprobs;
             state.generated.push(token);
@@ -981,7 +1004,14 @@ fn spawn_http(
                     listener.local_addr()?
                 );
                 saber_serve::server::serve_with_shutdown(state, listener, async {
-                    let _ = tokio::signal::ctrl_c().await;
+                    let mut term =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .expect("install SIGTERM handler");
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => (),
+                        _ = term.recv() => (),
+                        _ = saber_serve::fatal::wait() => (),
+                    }
                 })
                 .await
                 .context("serving")
@@ -1028,7 +1058,7 @@ pub(super) fn run(
     let eos_token_ids = vec![model.config.eos_token_id, im_end];
     let (tx, rx) = std::sync::mpsc::channel::<Job>();
     let running = Arc::new(AtomicU64::new(0));
-    let aborted = Arc::new(Mutex::new(BTreeSet::new()));
+    let aborted = Arc::new(Mutex::new(BTreeMap::new()));
     let info = ModelInfo {
         served_model_name: args.served_name.clone(),
         aliases: vec!["occamy".into()],
@@ -1147,15 +1177,6 @@ fn chat_template(checkpoint: &Path, override_path: Option<&Path>) -> std::path::
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stop_tokens_are_not_emitted_as_answer_text() {
-        assert_eq!(
-            Leader::emitted_tokens(Some(248044), true),
-            Vec::<u32>::new()
-        );
-        assert_eq!(Leader::emitted_tokens(Some(42), false), vec![42]);
-    }
 
     #[test]
     fn target_first_sampling_reuses_ordinary_positions_histories_and_logprobs() {

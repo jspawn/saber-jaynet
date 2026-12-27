@@ -208,7 +208,7 @@ impl RequestRing {
             usize::try_from(after - oldest + 1).unwrap_or(usize::MAX)
         };
         let requests: Vec<RequestRecord> = g.ring.iter().skip(start).take(limit).cloned().collect();
-        let dropped = if oldest > 0 && after + 1 < oldest {
+        let dropped = if oldest > 0 && after.saturating_add(1) < oldest {
             oldest - after - 1
         } else {
             0

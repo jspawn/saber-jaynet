@@ -2693,6 +2693,11 @@ async fn stop_string_aborts_engine_and_stops_streaming_immediately() {
                 .filter(|d| *d != "[DONE]")
                 .map(|d| serde_json::from_str(d).unwrap())
                 .collect();
+            let visible: String = chunks
+                .iter()
+                .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+                .collect();
+            assert_eq!(visible, "hello ");
             let finish_chunks: Vec<_> = chunks
                 .iter()
                 .filter(|c| c["choices"][0]["finish_reason"].is_string())

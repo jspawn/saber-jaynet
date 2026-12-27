@@ -830,9 +830,8 @@ struct SharedBootRecs {
 /// 0's GPU DMA is already in flight (cuts prefill CPU PLE/embed work and DDR5 contention in half).
 struct SharedStage {
     flags: [std::sync::atomic::AtomicBool; 2],
-    agree_bar: std::sync::Barrier,
-    ready: std::sync::Barrier,
-    done: std::sync::Barrier,
+    gate: std::sync::Mutex<(u64, bool, bool)>, // generation, waiting, closed
+    changed: std::sync::Condvar,
     meta: std::sync::Mutex<Option<(usize, usize, usize, usize, saber_mem::ple_tier::PleCounts)>>,
 }
 
@@ -843,18 +842,63 @@ impl SharedStage {
                 std::sync::atomic::AtomicBool::new(false),
                 std::sync::atomic::AtomicBool::new(false),
             ],
-            agree_bar: std::sync::Barrier::new(2),
-            ready: std::sync::Barrier::new(2),
-            done: std::sync::Barrier::new(2),
+            gate: std::sync::Mutex::new((0, false, false)),
+            changed: std::sync::Condvar::new(),
             meta: std::sync::Mutex::new(None),
         }
     }
 
-    fn agree(&self, rank: u32, ok: bool) -> bool {
-        self.flags[rank as usize].store(ok, std::sync::atomic::Ordering::Release);
-        self.agree_bar.wait();
-        self.flags[0].load(std::sync::atomic::Ordering::Acquire)
-            && self.flags[1].load(std::sync::atomic::Ordering::Acquire)
+    fn wait(&self) -> anyhow::Result<()> {
+        let mut state = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        anyhow::ensure!(!state.2, "prefill peer exited");
+        if state.1 {
+            state.1 = false;
+            state.0 = state.0.wrapping_add(1);
+            self.changed.notify_all();
+        } else {
+            let generation = state.0;
+            state.1 = true;
+            while state.0 == generation && !state.2 {
+                state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            anyhow::ensure!(state.0 != generation, "prefill peer exited");
+        }
+        Ok(())
+    }
+
+    fn agree(&self, rank: u32, ok: bool) -> anyhow::Result<bool> {
+        use std::sync::atomic::Ordering;
+        self.flags[rank as usize].store(ok, Ordering::Release);
+        self.wait()?;
+        let both = self.flags[0].load(Ordering::Acquire) && self.flags[1].load(Ordering::Acquire);
+        self.wait()?; // neither rank may overwrite its vote until both have read it
+        Ok(both)
+    }
+}
+
+// The rank guard outlives run_rank and thus every outstanding pinned-buffer read.
+struct StageExit(Arc<SharedStage>);
+impl Drop for StageExit {
+    fn drop(&mut self) {
+        self.0.gate.lock().unwrap_or_else(|e| e.into_inner()).2 = true;
+        self.0.changed.notify_all();
+    }
+}
+
+// Declared after the pins. On unwind keep both allocations alive until the
+// reader has finished copying or has left run_rank.
+struct StageHold(Option<Arc<SharedStage>>);
+impl StageHold {
+    fn finish(&mut self) -> anyhow::Result<()> {
+        if let Some(stage) = self.0.take() {
+            stage.wait()?;
+        }
+        Ok(())
+    }
+}
+impl Drop for StageHold {
+    fn drop(&mut self) {
+        let _ = self.finish();
     }
 }
 
@@ -2763,6 +2807,7 @@ pub fn engine_worker(
             let h1 = std::thread::Builder::new()
                 .name("fn-rank1".to_string())
                 .spawn_scoped(sc, || -> anyhow::Result<()> {
+                    let _exit = StageExit(shared_stage1.clone());
                     let hip1 = crate::open_hip_named(hip_lib, "saber-hip-1")?;
                     let res = run_rank(
                         &hip1,
@@ -2787,7 +2832,10 @@ pub fn engine_worker(
                     }
                     res
                 });
+            let h1 = h1.map_err(|e| anyhow::anyhow!("spawning rank 1 thread: {e}"));
             let r0 = (|| -> anyhow::Result<()> {
+                let _exit = StageExit(shared_stage.clone());
+                anyhow::ensure!(h1.is_ok(), "rank 1 failed to start");
                 let hip0 = crate::open_hip_named(hip_lib, "saber-hip-0")?;
                 let res = run_rank(
                     &hip0,
@@ -10113,7 +10161,7 @@ fn prefill_with(
         let emb_rb = super::store::embed_row_bytes() as usize;
         let use_pin = pre.is_none() && n_rows >= 256;
         let use_shared = match rk.shared_stage.as_ref() {
-            Some(sh) if n_rows >= 256 => sh.agree(rk.rank, use_pin),
+            Some(sh) if n_rows >= 256 => sh.agree(rk.rank, use_pin)?,
             _ => false,
         };
         let (mut ple_pin, mut emb_pin) = if use_pin {
@@ -10139,7 +10187,7 @@ fn prefill_with(
         };
         l[0] = ms(t0);
         let g0 = Instant::now();
-        let mut shared_r0_hold = false;
+        let mut shared_r0_hold = StageHold(None);
         let (c, e) = if let (Some(pp), Some(ep)) = (ple_pin.as_mut(), emb_pin.as_mut()) {
             let ple_len = n_rows * ple_rb;
             let emb_len = n_rows * emb_rb;
@@ -10161,11 +10209,11 @@ fn prefill_with(
                         ple_len,
                         counts,
                     ));
-                    sh.ready.wait();
-                    shared_r0_hold = true;
+                    sh.wait()?;
+                    shared_r0_hold.0 = Some(sh.clone());
                     (counts, Vec::new())
                 } else {
-                    sh.ready.wait();
+                    sh.wait()?;
                     let (src_emb, elen, src_ple, plen, counts) = sh
                         .meta
                         .lock()
@@ -10173,7 +10221,7 @@ fn prefill_with(
                         .expect("rank0 shared_stage meta");
                     debug_assert_eq!(elen, emb_len);
                     debug_assert_eq!(plen, ple_len);
-                    // SAFETY: rank 0 keeps `ep` and `pp` alive and immutable until `sh.done.wait()`.
+                    // SAFETY: rank 0 keeps `ep` and `pp` alive and immutable until the copy rendezvous.
                     let emb_src = unsafe { std::slice::from_raw_parts(src_emb as *const u8, elen) };
                     let ple_src = unsafe { std::slice::from_raw_parts(src_ple as *const u8, plen) };
                     let chunk_e = elen.div_ceil(rk.cpu_pool.threads()).max(65536);
@@ -10194,7 +10242,7 @@ fn prefill_with(
                             dst.copy_from_slice(&ple_src[off..off + dst.len()]);
                         },
                     );
-                    sh.done.wait();
+                    sh.wait()?;
                     (counts, Vec::new())
                 }
             } else {
@@ -10334,11 +10382,7 @@ fn prefill_with(
             buf_h2d(rk, BufK::Rows, staged_slice)?;
             l[4] = ms(t0);
         }
-        if shared_r0_hold {
-            if let Some(sh) = rk.shared_stage.as_ref() {
-                sh.done.wait();
-            }
-        }
+        shared_r0_hold.finish()?;
         if let Some(pp) = ple_pin {
             rk.pf_ple_pin = Some(pp);
         }
@@ -20151,7 +20195,7 @@ fn prefill_batch(
     let emb_rb = super::store::embed_row_bytes() as usize;
     let use_pin = n_rows >= 256;
     let use_shared = match rk.shared_stage.as_ref() {
-        Some(sh) if n_rows >= 256 => sh.agree(rk.rank, use_pin),
+        Some(sh) if n_rows >= 256 => sh.agree(rk.rank, use_pin)?,
         _ => false,
     };
     let mut stat = StepStat::default();
@@ -20168,7 +20212,7 @@ fn prefill_batch(
             Some(buf) if buf.len() >= emb_len => buf,
             _ => rk.hip.host_malloc((cap_rows * emb_rb) as u64)?,
         };
-        let mut shared_r0_hold = false;
+        let mut shared_r0_hold = StageHold(None);
         let counts = if use_shared {
             let sh = rk.shared_stage.as_ref().expect("shared_stage");
             if rk.rank == 0 {
@@ -20188,11 +20232,11 @@ fn prefill_batch(
                     ple_len,
                     counts,
                 ));
-                sh.ready.wait();
-                shared_r0_hold = true;
+                sh.wait()?;
+                shared_r0_hold.0 = Some(sh.clone());
                 counts
             } else {
-                sh.ready.wait();
+                sh.wait()?;
                 let (src_emb, elen, src_ple, plen, counts) = sh
                     .meta
                     .lock()
@@ -20218,7 +20262,7 @@ fn prefill_batch(
                         dst.copy_from_slice(&ple_src[off..off + dst.len()]);
                     },
                 );
-                sh.done.wait();
+                sh.wait()?;
                 counts
             }
         } else {
@@ -20256,11 +20300,7 @@ fn prefill_batch(
                 stream: &rk.dev.stream,
             },
         ]);
-        if shared_r0_hold {
-            if let Some(sh) = rk.shared_stage.as_ref() {
-                sh.done.wait();
-            }
-        }
+        shared_r0_hold.finish()?;
         rk.pf_ple_pin = Some(pp);
         rk.pf_emb_pin = Some(ep);
         res?;
@@ -28216,4 +28256,36 @@ fn served_name(flag: &str, ckpt: &std::path::Path) -> String {
         }
     }
     flag.to_owned()
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::{SharedStage, StageExit, StageHold};
+    use std::sync::Arc;
+
+    #[test]
+    fn peer_exit_breaks_a_pending_or_future_wait() {
+        let stage = Arc::new(SharedStage::new());
+        let peer = StageExit(stage.clone());
+        let waiter = std::thread::spawn(move || stage.wait());
+        drop(peer);
+        assert!(waiter.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn hold_drop_rendezvous_with_reader_after_successive_votes() {
+        let stage = Arc::new(SharedStage::new());
+        let reader = stage.clone();
+        let worker = std::thread::spawn(move || {
+            let _exit = StageExit(reader.clone());
+            assert!(!reader.agree(1, false).unwrap());
+            assert!(reader.agree(1, true).unwrap());
+            reader.wait().unwrap();
+        });
+        let _exit = StageExit(stage.clone());
+        assert!(!stage.agree(0, true).unwrap());
+        assert!(stage.agree(0, true).unwrap());
+        drop(StageHold(Some(stage)));
+        worker.join().unwrap();
+    }
 }

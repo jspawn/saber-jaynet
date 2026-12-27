@@ -10,7 +10,7 @@ use crate::protocol::ApiError;
 /// Forces a deterministic token prefix once generation passes an optional trigger sequence
 /// (used by `tool_choice: "required"` and named function `tool_choice` to guarantee a tool
 /// call after `</think>`, or immediately at position 0 when thinking is disabled).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ForcedPrefix {
     /// Token sequence that must appear in the committed output before forcing starts
     /// (e.g. `</think>` when thinking is enabled). Empty means force from output position 0.
@@ -33,6 +33,23 @@ pub enum ForcedStep {
 }
 
 impl ForcedStep {
+    /// Apply a one-token constraint consistently to the token and reported distribution.
+    pub fn apply(self, token: &mut TokenId, logprobs: Option<&mut crate::engine::SampledLogprobs>) {
+        if let Self::Force(id) = self {
+            *token = id;
+            if let Some(lp) = logprobs {
+                lp.sampled = crate::engine::TokenLogprob {
+                    token_id: id,
+                    logprob: 0.0,
+                    rank: Some(1),
+                };
+                if !lp.top.is_empty() {
+                    lp.top = vec![lp.sampled.clone()];
+                }
+            }
+        }
+    }
+
     /// Whether this step must stay single-token (no speculative drafting).
     #[must_use]
     pub const fn is_active(self) -> bool {

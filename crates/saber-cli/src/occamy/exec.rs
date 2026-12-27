@@ -3272,6 +3272,9 @@ impl Model {
         step: u32,
     ) -> anyhow::Result<()> {
         for index in 1..self.spec_depth {
+            if position.saturating_add(index) >= self.max_ctx {
+                break;
+            }
             let token = self.drafts[&slot][index - 1];
             let row = if index == 1 { hidden_rows - 1 } else { 0 };
             let hidden = format!("mtp.{slot}.hidden@{}", row * H * 2);
@@ -3778,6 +3781,9 @@ impl Model {
         }
         let naccept = if decode { self.slot_naccept[slot] } else { 1 };
         self.stage_step(hip, stream, tokens, position, decode, naccept)?;
+        if decode && rows == 1 {
+            self.slot_naccept[slot] = 1;
+        }
         if decode
             && rows == 1
             && with_head
@@ -4474,10 +4480,16 @@ impl Model {
     }
 }
 
-struct Child(Option<std::process::Child>);
+struct Child(
+    Option<std::process::Child>,
+    Option<saber_serve::fatal::RankWatch>,
+);
 
 impl Drop for Child {
     fn drop(&mut self) {
+        if let Some(watch) = self.1.take() {
+            watch.disarm();
+        }
         if let Some(mut child) = self.0.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -4510,7 +4522,7 @@ fn forwarded_rank_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
 
 pub fn run(hip: &HipThread, args: &ExecArgs) -> anyhow::Result<Vec<u32>> {
     ensure!(args.rank < 2, "--rank must be 0 or 1");
-    let mut child = Child(None);
+    let mut child = Child(None, None);
     let exchange: Arc<TcpExchange> = if args.rank == 0 {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
@@ -4524,7 +4536,13 @@ pub fn run(hip: &HipThread, args: &ExecArgs) -> anyhow::Result<Vec<u32>> {
             .arg((args.device + 1).to_string())
             .arg("--peer-port")
             .arg(port.to_string());
-        child.0 = Some(command.spawn().context("spawning Occamy rank 1")?);
+        let rank = command.spawn().context("spawning Occamy rank 1")?;
+        child.1 = Some(saber_serve::fatal::RankWatch::start(
+            rank.id(),
+            1,
+            None::<std::process::ChildStderr>,
+        ));
+        child.0 = Some(rank);
         Arc::new(TcpExchange::accept(&listener, Duration::from_secs(300))?)
     } else {
         Arc::new(TcpExchange::connect(

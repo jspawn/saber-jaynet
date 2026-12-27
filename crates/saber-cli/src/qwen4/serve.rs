@@ -2,7 +2,7 @@
 //! with DFlash2 block-8 speculative decoding, boundary-cut prefix caching, `cached_tokens`
 //! telemetry, Qwen3 reasoning + XML tool-call parsing, and coordinated TP2 shutdown.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -71,7 +71,7 @@ struct Job {
     id: RequestId,
     request: EngineRequest,
     images: Option<(ImageBatch, Qwen4ImgFacts)>,
-    events: tokio::sync::mpsc::Sender<StepEvent>,
+    events: tokio::sync::mpsc::UnboundedSender<StepEvent>,
 }
 
 #[derive(Debug)]
@@ -80,7 +80,7 @@ struct Qwen4Engine {
     model: ModelInfo,
     next_id: AtomicU64,
     running: Arc<AtomicU64>,
-    aborted: Arc<Mutex<BTreeSet<RequestId>>>,
+    aborted: Arc<Mutex<BTreeMap<RequestId, bool>>>,
     has_vision: bool,
     vision_max_patches: u32,
 }
@@ -90,7 +90,7 @@ impl Qwen4Engine {
         tx: std::sync::mpsc::Sender<Job>,
         model: ModelInfo,
         running: Arc<AtomicU64>,
-        aborted: Arc<Mutex<BTreeSet<RequestId>>>,
+        aborted: Arc<Mutex<BTreeMap<RequestId, bool>>>,
         has_vision: bool,
         vision_max_patches: u32,
     ) -> Self {
@@ -136,16 +136,29 @@ impl Qwen4Engine {
         images: Option<(ImageBatch, Qwen4ImgFacts)>,
     ) -> Result<Submission, EngineError> {
         let id = RequestId(self.next_id.fetch_add(1, Ordering::Relaxed));
-        let (events, receiver) = tokio::sync::mpsc::channel(16);
-        self.tx
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.aborted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, false);
+        self.running.fetch_add(1, Ordering::AcqRel);
+        if self
+            .tx
             .send(Job {
                 id,
                 request,
                 images,
                 events,
             })
-            .map_err(|_| EngineError::ShuttingDown)?;
-        self.running.fetch_add(1, Ordering::AcqRel);
+            .is_err()
+        {
+            self.running.fetch_sub(1, Ordering::AcqRel);
+            self.aborted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+            return Err(EngineError::ShuttingDown);
+        }
         let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
             receiver.recv().await.map(|ev| (ev, receiver))
         });
@@ -182,10 +195,14 @@ impl Engine for Qwen4Engine {
     }
 
     fn abort(&self, id: RequestId) {
-        self.aborted
+        if let Some(value) = self
+            .aborted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id);
+            .get_mut(&id)
+        {
+            *value = true;
+        }
     }
 
     fn stats(&self) -> EngineStats {
@@ -262,7 +279,7 @@ struct RequestState {
     /// else a fresh random u64 per request so unseeded requests stay independent while enabling
     /// lossless coupled speculative drafting).
     sample_seed: u64,
-    events: tokio::sync::mpsc::Sender<StepEvent>,
+    events: tokio::sync::mpsc::UnboundedSender<StepEvent>,
     max_tokens: usize,
     prefilled: usize,
     initial_cached: usize,
@@ -503,7 +520,14 @@ fn spawn_http(
                     listener.local_addr()?
                 );
                 saber_serve::server::serve_with_shutdown(state, listener, async {
-                    let _ = tokio::signal::ctrl_c().await;
+                    let mut term =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .expect("install SIGTERM handler");
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => (),
+                        _ = term.recv() => (),
+                        _ = saber_serve::fatal::wait() => (),
+                    }
                 })
                 .await
                 .context("serving")
@@ -695,7 +719,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
 
     let (tx, rx) = std::sync::mpsc::channel::<Job>();
     let running = Arc::new(AtomicU64::new(0));
-    let aborted = Arc::new(Mutex::new(BTreeSet::<RequestId>::new()));
+    let aborted = Arc::new(Mutex::new(BTreeMap::<RequestId, bool>::new()));
     let mut aliases = vec!["qwen4".to_string()];
     if args.served_name != "qwen4-35b-a3b" {
         aliases.push("qwen4-35b-a3b".to_string());
@@ -734,6 +758,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
     drop(tx);
 
     let mut active = BTreeMap::<RequestId, RequestState>::new();
+    let mut vision_owner: Option<RequestId> = None;
     let mut pending = VecDeque::<Job>::new();
     let mut free_slots: Vec<usize> = (0..args.exec.max_requests).rev().collect();
     let mut closed = false;
@@ -754,7 +779,14 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
             }
         }
         while !free_slots.is_empty() && !pending.is_empty() {
-            let mut job = pending.pop_front().unwrap();
+            // The tower output belongs to one request until its last image scatter.
+            let busy = vision_owner
+                .and_then(|id| active.get(&id))
+                .is_some_and(|s| s.prefilled < s.prompt.len());
+            let Some(index) = pending.iter().position(|j| !busy || j.images.is_none()) else {
+                break;
+            };
+            let mut job = pending.remove(index).unwrap();
             let slot = free_slots.pop().unwrap();
             let job_images = job.images.take();
             let has_job_images = job_images.is_some();
@@ -795,6 +827,9 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                 st.capture_cuts = prefix_capture_points(&st.prompt, prefilled, &prefix_markers);
                 st.cached_tokens = Some(prefilled as u32);
             }
+            if has_job_images {
+                vision_owner = Some(id);
+            }
             active.insert(id, st);
         }
         if active.is_empty() {
@@ -813,11 +848,13 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
             let is_aborted = aborted
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&id);
+                .get(&id)
+                .copied()
+                .unwrap_or(false);
             let finished = {
                 let st = active.get_mut(&id).unwrap();
                 if is_aborted {
-                    let _ = st.events.blocking_send(StepEvent {
+                    let _ = st.events.send(StepEvent {
                         request_id: st.id,
                         choice_index: 0,
                         step_index: st.generated.len().saturating_sub(1) as u32,
@@ -887,7 +924,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                     }
                     if is_last {
                         rt.head_rows(hip, &stream, &ctx, &mut launcher, slice.len() - 1, 1)?;
-                        let (tok, lp) = if greedy {
+                        let (mut tok, mut lp) = if greedy {
                             let t = rt.pick_greedy_rows(hip, &stream, &mut peer, 1)?[0];
                             (t, None)
                         } else if seam {
@@ -920,6 +957,9 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                                 0,
                             )?
                         };
+                        if let Some(prefix) = &st.params.forced_prefix {
+                            prefix.step_for(&st.generated).apply(&mut tok, lp.as_mut());
+                        }
                         st.generated.push(tok);
                         st.decode_started = Some(std::time::Instant::now());
                         let stop = is_stop(tok, &st.params);
@@ -931,11 +971,11 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                             st.pending_tok = Some(tok);
                             None
                         };
-                        let send = st.events.blocking_send(StepEvent {
+                        let send = st.events.send(StepEvent {
                             request_id: st.id,
                             choice_index: 0,
                             step_index: 0,
-                            new_tokens: if stop { Vec::new() } else { vec![tok] },
+                            new_tokens: vec![tok],
                             finished: done_reason,
                             logprobs: lp.map(|l| vec![l]),
                             prompt_logprobs: None,
@@ -965,7 +1005,14 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                         let base_w = env_w.unwrap_or(configured).clamp(2, DFLASH_BLOCK);
                         base_w.min(args.exec.max_ctx.saturating_sub(cur_pos))
                     };
-                    let use_spec = rt.dflash2.is_some() && remaining >= 2 && verify_w >= 2;
+                    let use_spec = rt.dflash2.is_some()
+                        && remaining >= 2
+                        && verify_w >= 2
+                        && !st
+                            .params
+                            .forced_prefix
+                            .as_ref()
+                            .is_some_and(|p| p.step_for(&st.generated).is_active());
 
                     if use_spec {
                         let t_s0 = if profile_steps {
@@ -1139,11 +1186,11 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                             } else {
                                 None
                             };
-                            let send = st.events.blocking_send(StepEvent {
+                            let send = st.events.send(StepEvent {
                                 request_id: st.id,
                                 choice_index: 0,
                                 step_index: (st.generated.len() - 1) as u32,
-                                new_tokens: if stop { Vec::new() } else { vec![tok] },
+                                new_tokens: vec![tok],
                                 finished: done_reason,
                                 logprobs: lp.map(|l| vec![l]),
                                 prompt_logprobs: None,
@@ -1186,7 +1233,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                             None,
                         )?;
                         rt.slots[st.slot].gdn_naccept = 1;
-                        let (tok, lp) = if greedy {
+                        let (mut tok, mut lp) = if greedy {
                             (rt.pick_greedy_rows(hip, &stream, &mut peer, 1)?[0], None)
                         } else if seam {
                             let (toks, lps) = sample_rows_seam(
@@ -1218,6 +1265,9 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                                 st.generated.len() as u64,
                             )?
                         };
+                        if let Some(prefix) = &st.params.forced_prefix {
+                            prefix.step_for(&st.generated).apply(&mut tok, lp.as_mut());
+                        }
                         st.generated.push(tok);
                         let stop = is_stop(tok, &st.params);
                         let done_reason = if stop {
@@ -1228,11 +1278,11 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                             st.pending_tok = Some(tok);
                             None
                         };
-                        let send = st.events.blocking_send(StepEvent {
+                        let send = st.events.send(StepEvent {
                             request_id: st.id,
                             choice_index: 0,
                             step_index: (st.generated.len() - 1) as u32,
-                            new_tokens: if stop { Vec::new() } else { vec![tok] },
+                            new_tokens: vec![tok],
                             finished: done_reason,
                             logprobs: lp.map(|l| vec![l]),
                             prompt_logprobs: None,

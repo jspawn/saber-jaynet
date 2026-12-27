@@ -183,6 +183,7 @@ struct OwnedBatch {
 }
 
 struct InkExec {
+    admitted: std::collections::HashSet<SeqId>,
     tx: Sender<Job>,
 }
 
@@ -209,18 +210,30 @@ impl StepExecutor for InkExec {
                 })
                 .collect(),
         };
+        let lost = || StepResult {
+            error: Some("Inkling worker disconnected".into()),
+            ..Default::default()
+        };
         if self.tx.send(Job::Step(own, rtx)).is_err() {
-            return StepResult::default();
+            return lost();
         }
-        rrx.recv().unwrap_or_default()
+        rrx.recv().unwrap_or_else(|_| lost())
     }
     fn admit(&mut self, seq: &saber_sched::AdmittedSeq) {
-        let _ = self.tx.send(Job::Admit(seq.seq_id));
-        let _ = self
-            .tx
-            .send(Job::Prompt(seq.seq_id, seq.prompt_tokens.clone()));
+        if self.tx.send(Job::Admit(seq.seq_id)).is_ok()
+            && self
+                .tx
+                .send(Job::Prompt(seq.seq_id, seq.prompt_tokens.clone()))
+                .is_ok()
+        {
+            self.admitted.insert(seq.seq_id);
+        }
+    }
+    fn is_admitted(&self, seq: SeqId) -> bool {
+        self.admitted.contains(&seq)
     }
     fn release(&mut self, seq: SeqId) {
+        self.admitted.remove(&seq);
         let _ = self.tx.send(Job::Release(seq));
     }
 }
@@ -633,7 +646,15 @@ fn start(
     ledger.declare(Pool::HostPageable, 48 << 30)?;
     ledger.declare(Pool::Nvme, 64 << 30)?;
     let (tx, jobs) = channel();
-    let scheduler = Arc::new(Scheduler::new(config, InkExec { tx }, model, ledger)?);
+    let scheduler = Arc::new(Scheduler::new(
+        config,
+        InkExec {
+            tx,
+            admitted: Default::default(),
+        },
+        model,
+        ledger,
+    )?);
     let parsers = saber_serve::state::ParserFlags {
         enable_auto_tool_choice: Some(true),
         tool_call_parser: Some("inkling".into()),
@@ -2092,12 +2113,18 @@ pub(super) fn rank_serve(
                             if let Some((ids_all, pl)) = pc_prompt.get_mut(&sl.seq) {
                                 if let Some((nd, p)) = pl.load {
                                     if pos == 0 {
-                                        let has = pcx.nodes[nd as usize]
-                                            .as_ref()
-                                            .is_some_and(|m| m.draft);
-                                        if eng.tap && !has {
-                                            // the drafter would hold this sequence: a node
-                                            // without its rows is not reloaded (cold)
+                                        // The node can be reused after admission, before chunk zero.
+                                        let valid = pcx
+                                            .nodes
+                                            .get(nd as usize)
+                                            .and_then(Option::as_ref)
+                                            .is_some_and(|m| {
+                                                (!eng.tap || m.draft)
+                                                    && m.ids.len() as u64 == p
+                                                    && ids_all.get(..m.ids.len())
+                                                        == Some(m.ids.as_slice())
+                                            });
+                                        if !valid {
                                             pcx.skipped_nodraft += 1;
                                             pl.load = None;
                                         } else {

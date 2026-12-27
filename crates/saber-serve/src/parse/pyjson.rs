@@ -252,6 +252,7 @@ impl std::fmt::Display for PyJsonError {
 pub fn loads_err(text: &str) -> Result<PyVal, PyJsonError> {
     let chars: Vec<char> = text.chars().collect();
     let mut p = Parser {
+        depth: 0,
         s: &chars,
         i: 0,
         fail: None,
@@ -296,6 +297,7 @@ fn error_at(s: &[char], msg: &str, pos: usize) -> PyJsonError {
 }
 
 struct Parser<'a> {
+    depth: usize,
     s: &'a [char],
     i: usize,
     /// The FIRST failure recorded, which is the deepest one: CPython raises from where the
@@ -341,7 +343,12 @@ impl Parser<'_> {
 
     fn value(&mut self) -> Option<PyVal> {
         let start = self.i;
+        if self.depth >= 128 {
+            return self.bail("JSON nesting limit exceeded", start);
+        }
+        self.depth += 1;
         let v = self.value_inner();
+        self.depth -= 1;
         if v.is_none() {
             // The scanner's own message, and only when nothing deeper already spoke: CPython's
             // `_scan_once` raises `StopIteration(idx)` at the position the value should start at,
@@ -774,4 +781,9 @@ mod tests {
         assert!(loads("{broken").is_none());
         assert!(loads("").is_none());
     }
+}
+
+#[test]
+fn nested_arguments_are_bounded() {
+    assert!(loads_err(&format!("{}0{}", "[".repeat(256), "]".repeat(256))).is_err());
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -25,7 +25,7 @@ pub struct HostJob {
     pub request: GenerateRequest,
     pub events: tokio::sync::mpsc::UnboundedSender<StepEvent>,
     counters: Arc<Mutex<Counters>>,
-    aborted: Arc<Mutex<BTreeSet<u64>>>,
+    aborted: Arc<Mutex<BTreeMap<u64, bool>>>,
     submitted: Instant,
     last_step: Mutex<Instant>,
 }
@@ -44,7 +44,12 @@ impl HostJob {
     }
 
     pub fn is_aborted(&self) -> bool {
-        self.aborted.lock().unwrap().contains(&self.request.id)
+        self.aborted
+            .lock()
+            .unwrap()
+            .get(&self.request.id)
+            .copied()
+            .unwrap_or(false)
     }
 
     pub fn emit(
@@ -117,7 +122,7 @@ struct SingleEngine {
     model: ModelInfo,
     next_id: AtomicU64,
     counters: Arc<Mutex<Counters>>,
-    aborted: Arc<Mutex<BTreeSet<u64>>>,
+    aborted: Arc<Mutex<BTreeMap<u64, bool>>>,
 }
 
 impl SingleEngine {
@@ -163,6 +168,7 @@ impl Engine for SingleEngine {
             .unwrap_or(self.model.max_model_len - prompt)
             .min(self.model.max_model_len - prompt);
         let request = GenerateRequest {
+            forced_prefix: params.forced_prefix.clone(),
             id,
             tokens: request.prompt_token_ids,
             decode,
@@ -180,6 +186,7 @@ impl Engine for SingleEngine {
                 logprobs: params.logprobs,
             },
         };
+        self.aborted.lock().unwrap().insert(id, false);
         let job = HostJob {
             request,
             events,
@@ -203,7 +210,9 @@ impl Engine for SingleEngine {
     }
 
     fn abort(&self, id: RequestId) {
-        self.aborted.lock().unwrap().insert(id.0);
+        if let Some(value) = self.aborted.lock().unwrap().get_mut(&id.0) {
+            *value = true;
+        }
     }
 
     fn stats(&self) -> EngineStats {
@@ -266,7 +275,7 @@ pub fn start(
         },
         next_id: AtomicU64::new(1),
         counters: Arc::new(Mutex::new(Counters::default())),
-        aborted: Arc::new(Mutex::new(BTreeSet::new())),
+        aborted: Arc::new(Mutex::new(BTreeMap::new())),
     });
     let state = saber_serve::state::ServerState::builder(
         engine,

@@ -3009,9 +3009,9 @@ impl Core {
         let mut stateless: Vec<SessionImage> = Vec::with_capacity(images.len());
         // Branches whose restore waits for a sibling's to free the one staging slot (ws-f38).
         let mut queued: Vec<bool> = Vec::with_capacity(images.len());
-        for (branch, ((seq, admitted), mut image)) in
-            seqs.iter().zip(admitted).zip(images).enumerate()
-        {
+        let mut remaining = images.into_iter();
+        for (branch, (seq, admitted)) in seqs.iter().zip(admitted).enumerate() {
+            let mut image = remaining.next().expect("one image per parked branch");
             if async_restore && queued.last() == Some(&true) {
                 // Once one branch queued, the rest queue behind it, image and state kept.
                 self.restore_admitted.insert(seq.seq_id, admitted.clone());
@@ -3028,7 +3028,11 @@ impl Core {
                     }
                     // A SIBLING's restore holds the slot (ws-f38): queue this one rather than
                     // re-parking a group whose first branch is already being written.
-                    RestoreStart::Busy(state) if branch > 0 => {
+                    RestoreStart::Busy(state)
+                    | RestoreStart::Blocking(state)
+                    | RestoreStart::Refused(_, Some(state))
+                        if branch > 0 =>
+                    {
                         image.state = state;
                         self.restore_admitted.insert(seq.seq_id, admitted.clone());
                         stateless.push(image);
@@ -3043,12 +3047,18 @@ impl Core {
                         // `NoSuchImage` — the TP=2 card run looped on "park tier host.pinned has no
                         // image 1" until the client gave up, and held SIGTERM past its deadline.
                         image.state = state;
-                        self.repark_branch(&mut parked, branch, image);
+                        stateless.push(image);
+                        for (index, held) in stateless.into_iter().chain(remaining).enumerate() {
+                            self.repark_branch(&mut parked, index, held);
+                        }
                         return Err((ParkError::TransferBusy(parked.request_id), parked));
                     }
                     RestoreStart::Blocking(state) | RestoreStart::Refused(_, Some(state)) => {
                         image.state = state;
-                        self.repark_branch(&mut parked, branch, image);
+                        stateless.push(image);
+                        for (index, held) in stateless.into_iter().chain(remaining).enumerate() {
+                            self.repark_branch(&mut parked, index, held);
+                        }
                         return Err((ParkError::ExecutorCannotRestore(seq.seq_id), parked));
                     }
                     RestoreStart::Refused(what, None) => {
@@ -3060,7 +3070,10 @@ impl Core {
                 stateless.push(image);
                 queued.push(false);
             } else {
-                self.repark_branch(&mut parked, branch, image);
+                stateless.push(image);
+                for (index, held) in stateless.into_iter().chain(remaining).enumerate() {
+                    self.repark_branch(&mut parked, index, held);
+                }
                 return Err((ParkError::ExecutorCannotRestore(seq.seq_id), parked));
             }
         }
@@ -5148,6 +5161,12 @@ impl<E: StepExecutor> Scheduler<E> {
         conversation_len: Option<usize>,
     ) -> Result<Submission, EngineError> {
         let prompt_len = request.prompt_token_ids.len();
+        if prompt_len == 0 {
+            return Err(EngineError::Unsupported {
+                param: "prompt",
+                message: "prompt must contain at least one token".into(),
+            });
+        }
         if prompt_len > self.model.max_model_len {
             return Err(EngineError::PromptTooLong {
                 got: prompt_len,

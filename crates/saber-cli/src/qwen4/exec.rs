@@ -4462,6 +4462,8 @@ impl Qwen4Runtime {
         slot: usize,
         prompt: &[u32],
     ) -> anyhow::Result<usize> {
+        self.slots[slot].mrope = None;
+        self.slots[slot].img_epoch = 0;
         let Some(idx) = self.prefix_cache.best_match(prompt) else {
             return Ok(0);
         };
@@ -4502,9 +4504,15 @@ impl Qwen4Runtime {
     }
 }
 
-pub(super) struct Child(Option<std::process::Child>);
+pub(super) struct Child(
+    Option<std::process::Child>,
+    Option<saber_serve::fatal::RankWatch>,
+);
 impl Drop for Child {
     fn drop(&mut self) {
+        if let Some(watch) = self.1.take() {
+            watch.disarm();
+        }
         if let Some(mut c) = self.0.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -4540,7 +4548,9 @@ pub(super) fn spawn_rank1(devices: [i32; 2]) -> anyhow::Result<(TcpListener, Chi
     forwarded.push("--device".into());
     forwarded.push(devices[1].to_string());
     let child = std::process::Command::new(exe).args(forwarded).spawn()?;
-    Ok((listener, Child(Some(child))))
+    let watch =
+        saber_serve::fatal::RankWatch::start(child.id(), 1, None::<std::process::ChildStderr>);
+    Ok((listener, Child(Some(child), Some(watch))))
 }
 
 pub(super) fn connect_peer(

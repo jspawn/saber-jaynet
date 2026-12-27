@@ -373,8 +373,13 @@ fn sampling_from_chat(
             &state.default_stop_token_ids,
         ),
         seed: req.seed.map(|s| s as u64),
-        logprobs: logprobs.map(|v| v as i32),
-        prompt_logprobs: req.prompt_logprobs.map(|v| v as i32),
+        logprobs: logprobs
+            .map(|v| checked_count(v, "top_logprobs"))
+            .transpose()?,
+        prompt_logprobs: req
+            .prompt_logprobs
+            .map(|v| checked_count(v, "prompt_logprobs"))
+            .transpose()?,
         presence_penalty: f64_to_f32(req.presence_penalty, presence_default),
         frequency_penalty: f64_to_f32(req.frequency_penalty, 0.0),
         repetition_penalty: f64_to_f32(req.repetition_penalty, defaults.repetition_penalty),
@@ -384,6 +389,11 @@ fn sampling_from_chat(
     };
     params.validate(state.limits)?;
     Ok(params)
+}
+
+fn checked_count(n: i64, param: &'static str) -> Result<i32, ApiError> {
+    i32::try_from(n)
+        .map_err(|_| ApiError::bad_request("Value exceeds signed 32-bit range.", Some(param)))
 }
 
 fn sampling_from_completion(
@@ -400,7 +410,7 @@ fn sampling_from_completion(
         n,
         temperature: f64_to_f32(req.temperature, defaults.temperature),
         top_p: f64_to_f32(req.top_p, defaults.top_p),
-        top_k: req.top_k.unwrap_or(i64::from(defaults.top_k)) as i32,
+        top_k: checked_count(req.top_k.unwrap_or(i64::from(defaults.top_k)), "top_k")?,
         min_p: f64_to_f32(req.min_p, defaults.min_p),
         max_tokens: req.max_tokens.map(|v| v.max(0) as usize),
         stop: req
@@ -413,8 +423,14 @@ fn sampling_from_completion(
             &state.default_stop_token_ids,
         ),
         seed: req.seed.map(|s| s as u64),
-        logprobs: req.logprobs.map(|v| v as i32),
-        prompt_logprobs: req.prompt_logprobs.map(|v| v as i32),
+        logprobs: req
+            .logprobs
+            .map(|v| checked_count(v, "logprobs"))
+            .transpose()?,
+        prompt_logprobs: req
+            .prompt_logprobs
+            .map(|v| checked_count(v, "prompt_logprobs"))
+            .transpose()?,
         ignore_eos: req.ignore_eos.unwrap_or(false),
         repetition_penalty: f64_to_f32(req.repetition_penalty, defaults.repetition_penalty),
         ..SamplingParams::default()
@@ -493,6 +509,17 @@ fn forced_prefix_for(
     if spec.profile.tool == Some(crate::state::ToolParserKind::Mistral5) {
         return crate::nemochonk::forced_prefix(req.tool_choice.as_ref(), req.tools.as_deref(), codec);
     }
+    let inkling = spec.profile.tool == Some(crate::state::ToolParserKind::Inkling);
+    let named = |name: &str| {
+        if inkling {
+            format!(
+                "<|message_model|>{name}<|content_invoke_tool_json|>{{\"name\":{},\"args\":",
+                Value::String(name.into())
+            )
+        } else {
+            format!("<tool_call>\n<function={name}>\n")
+        }
+    };
     let prefix_text = match req.tool_choice.as_ref() {
         Some(Value::String(s)) if s == "required" => {
             // When a single tool is declared, force its full `<function=NAME>\n` header;
@@ -510,7 +537,8 @@ fn forced_prefix_for(
                     .flatten()
             });
             match sole_name {
-                Some(name) => format!("<tool_call>\n<function={name}>\n"),
+                Some(name) => named(name),
+                None if inkling => "<|message_model|><|content_invoke_tool_json|>".to_owned(),
                 None => "<tool_call>\n<function".to_owned(),
             }
         }
@@ -523,7 +551,7 @@ fn forced_prefix_for(
             else {
                 return Ok(None);
             };
-            format!("<tool_call>\n<function={name}>\n")
+            named(name)
         }
         _ => return Ok(None),
     };
@@ -532,7 +560,11 @@ fn forced_prefix_for(
         return Ok(None);
     }
     let after_tokens = if spec.enable_thinking {
-        codec.encode("</think>")?
+        codec.encode(if inkling {
+            "<|end_message|>"
+        } else {
+            "</think>"
+        })?
     } else {
         Vec::new()
     };
@@ -580,6 +612,7 @@ struct ChoiceRunner {
     prompt_logprobs: Option<Vec<Option<Map<String, Value>>>>,
     max_tokens: usize,
     stop: Vec<String>,
+    pending_stop: String,
     stop_token_ids: HashSet<TokenId>,
     /// Of those, the ones the REQUEST asked for rather than the model's own end-of-turn.
     ///
@@ -635,6 +668,7 @@ impl ChoiceRunner {
             prompt_logprobs: None,
             max_tokens: params.effective_max_tokens(prompt_tokens, state.limits),
             stop: params.stop.clone(),
+            pending_stop: String::new(),
             stop_token_ids,
             user_stop_token_ids,
             include_stop_str: params.include_stop_str_in_output,
@@ -848,10 +882,13 @@ impl ChoiceRunner {
     /// The search starts far enough back that a stop string split across two steps is
     /// still found.
     fn apply_stop_strings(&mut self, delta: String, finished: &mut Option<FinishReason>) -> String {
-        if self.stop.is_empty() || delta.is_empty() {
+        if self.stop.is_empty() {
             self.text.push_str(&delta);
             return delta;
         }
+        let mut buffered = std::mem::take(&mut self.pending_stop);
+        buffered.push_str(&delta);
+        let delta = buffered;
         let longest = self.stop.iter().map(String::len).max().unwrap_or(0);
         let old_len = self.text.len();
         self.text.push_str(&delta);
@@ -876,7 +913,22 @@ impl ChoiceRunner {
             }
         }
         match hit {
-            None => delta,
+            None => {
+                if finished.is_some() {
+                    return delta;
+                }
+                let from = delta.len().saturating_sub(longest.saturating_sub(1));
+                let split = delta
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .find(|&i| {
+                        i >= from && self.stop.iter().any(|stop| stop.starts_with(&delta[i..]))
+                    })
+                    .unwrap_or(delta.len());
+                self.pending_stop.push_str(&delta[split..]);
+                self.text.truncate(old_len + split);
+                delta[..split].to_owned()
+            }
             Some((pos, idx)) => {
                 let stop = self.stop[idx].clone();
                 let end = if self.include_stop_str {
@@ -1615,8 +1667,25 @@ fn chat_stream(
         let mut engine_live = n;
 
         while live > 0 {
-            let Some(event) = events.next().await else {
-                break;
+            let event = match events.next().await {
+                Some(event) => event,
+                None => {
+                    let Some(index) = runners.iter().position(|r| r.finished.is_none()) else {
+                        break;
+                    };
+                    // Finalize detokenizer and parser buffers via the normal abort path.
+                    StepEvent {
+                        request_id: submission.id,
+                        choice_index: index as u32,
+                        step_index: 0,
+                        new_tokens: vec![],
+                        finished: Some(FinishReason::Abort),
+                        logprobs: None,
+                        prompt_logprobs: None,
+                        cached_tokens: None,
+                        error: Some("engine stream ended before completion".into()),
+                    }
+                }
             };
             let index = event.choice_index as usize;
             if index >= n {
@@ -1919,9 +1988,11 @@ async fn completions(
         Value::Array(items) if items.iter().all(Value::is_number) => {
             let ids: Vec<TokenId> = items
                 .iter()
-                .filter_map(|v| v.as_u64())
-                .map(|v| v as TokenId)
-                .collect();
+                .map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                .collect::<Option<_>>()
+                .ok_or_else(|| {
+                    ApiError::bad_request("Expected unsigned 32-bit token IDs.", Some("prompt"))
+                })?;
             (state.codec.decode(&ids, false), ids)
         }
         Value::Null => return Err(ApiError::bad_request("prompt is required.", Some("prompt"))),
@@ -1932,6 +2003,9 @@ async fn completions(
             ))
         }
     };
+    if prompt_ids.is_empty() {
+        return Err(ApiError::bad_request("Empty prompt.", Some("prompt")));
+    }
     let params = sampling_from_completion(&req, &state)?;
     params.check_context(prompt_ids.len(), state.limits)?;
     if req.stream {
@@ -2013,6 +2087,12 @@ async fn completions(
             )
         })
         .collect();
+    let prompt_chars = if req.echo.unwrap_or(false) {
+        prompt_text.chars().count()
+    } else {
+        0
+    };
+    let mut text_chars = vec![prompt_chars; n];
     let mut all_logprobs: Vec<CompletionLogprobs> =
         (0..n).map(|_| CompletionLogprobs::default()).collect();
     let (_guard, done) = blocking_guard(&state, submission.id);
@@ -2042,8 +2122,11 @@ async fn completions(
         let logprobs = &mut all_logprobs[index];
         let step = runner.on_step(&event);
         track.on_event(step.ids.len(), event.cached_tokens);
+        let mut offset = text_chars[index];
+        text_chars[index] += step.text.chars().count();
         for entry in step.logprobs {
-            logprobs.text_offset.push(runner.text.len());
+            logprobs.text_offset.push(offset);
+            offset += entry.token.chars().count();
             logprobs.token_logprobs.push(entry.logprob);
             logprobs.tokens.push(entry.token.clone());
             let mut top = Map::new();
@@ -2186,7 +2269,14 @@ fn completion_stream(
         let mut has_echoed = vec![false; n];
         let mut first_finish = None;
         let mut engine_error = false;
-        let mut text_chars = vec![0usize; n];
+        let mut text_chars = vec![
+            if opts.echo && !opts.want_ids {
+                prompt_text.chars().count()
+            } else {
+                0
+            };
+            n
+        ];
         let mut produced = vec![0usize; n];
         let chunk_of =
             |choice: CompletionStreamChoice, fingerprint: Option<String>| CompletionStreamChunk {
@@ -2203,8 +2293,25 @@ fn completion_stream(
         let mut live = n;
         let mut engine_live = n;
         while live > 0 {
-            let Some(event) = events.next().await else {
-                break;
+            let event = match events.next().await {
+                Some(event) => event,
+                None => {
+                    let Some(index) = runners.iter().position(|r| r.finished.is_none()) else {
+                        break;
+                    };
+                    // Finalize detokenizer and parser buffers via the normal abort path.
+                    StepEvent {
+                        request_id: submission.id,
+                        choice_index: index as u32,
+                        step_index: 0,
+                        new_tokens: vec![],
+                        finished: Some(FinishReason::Abort),
+                        logprobs: None,
+                        prompt_logprobs: None,
+                        cached_tokens: None,
+                        error: Some("engine stream ended before completion".into()),
+                    }
+                }
             };
             let index = event.choice_index as usize;
             if index >= n {
@@ -2238,10 +2345,12 @@ fn completion_stream(
                     prompt_back = Some(prompt_ids.clone());
                     has_echoed[index] = true;
                 }
-                if step.text.is_empty() && step.ids.is_empty() && produced[index] == 0 {
-                    if step.finished.is_some() {
-                        live = live.saturating_sub(1);
-                    }
+                if step.text.is_empty()
+                    && step.ids.is_empty()
+                    && produced[index] == 0
+                    && step.finished.is_none()
+                    && event.error.is_none()
+                {
                     continue; // the reference server: a chunked prefill's empty output is not a chunk
                 }
                 step.text.clone()

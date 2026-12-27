@@ -4,12 +4,15 @@ This guide covers the host-native launchers in `/srv/saber-jaynet-dev`:
 
 | Configuration | Model ID | GPUs | Default context | Startup command |
 |---|---|---|---|---|
+| Qwen4-35B-A3B FITQ (TP2 / TP1) | `qwen4-35b-a3b` / `qwen4` | GPUs 0+1 or 1 card | 1,048,576 *(FITQ)* / 262,144 *(legacy)* | `tools/serve_qwen4_native.sh` *(or `--tp 1`)* |
+| NemoChonk-Nano-95B FITQ EP=2/TP=2 | `NemoChonk-Nano-95B-A7B-Preview` | GPUs 0 and 1 | 131,072 | `tools/serve_nemochonk_native.sh` |
+| Dense 27B FITQ TP2 (target-only) | `Qwen3.8` *(override `MODEL`)* | GPUs 0 and 1 | 262,144 | `SABER_DENSE_FITQ=1 PACK=... DRAFT= tools/serve_27b_native.sh --tp 2` |
 | Qwen3.8-27B TP1 | `Qwen3.8` | GPU 0 | 65,536 | `tools/serve_27b_native.sh --tp 1` |
 | Qwen3.8 Flash-Next TP2 | `Qwen3.8-Flash-Next` | GPUs 0 and 1 | 262,144 | `tools/serve_flashnext_native.sh` |
 | Inkling 2 Mini TP2 | `Inkling-2-Mini` | GPUs 0 and 1 | 262,144 | `tools/serve_inkling_native.sh` |
 | DaisyRose-27B TP2 | `DaisyRose-27B` | GPUs 0 and 1 | 262,144 | `tools/serve_daisyrose_native.sh --dflash` |
 | Occamy 1.0 TP2 (W4A8 + MTP) | `occamy-1.0` / `occamy` | GPUs 0 and 1 | 262,144 | `tools/serve_occamy_native.sh` |
-| Qwen4-35B-A3B TP2 (W4A8 + DFlash2) | `qwen4-35b-a3b` / `qwen4` | GPUs 0 and 1 | 262,144 | `tools/serve_qwen4_native.sh` |
+| Kolibri-1 TP2 | `Kolibri-1` | GPUs 0 and 1 | 262,144 | `tools/kolibri_serve_native.sh` |
 | Ripple-65B Preview TP2 | `Ripple-65B-Preview` / `ripple` | GPUs 0 and 1 | 131,072 | `tools/ripple_serve_native.sh` |
 
 The 27B, Flash-Next, and Inkling servers:
@@ -394,7 +397,7 @@ Useful pass-through serving options:
 | `--fn-thinking on\|off` | `on` | Default thinking behavior; requests can override it |
 | `--fn-prefix-tree off` | On in the agent-default boot | Disable the tiered prefix tree |
 | `--fn-vision off\|lazy\|on` | Lazy where supported | Vision mode; text-only is `off` |
-| `--fn-loop-adapter FILE` | None | Load a `Looped-Qwen3.8-Flash-Next` recurrent-depth adapter (auto-disables prefix tree/pcache) |
+| `--fn-loop-adapter FILE` | None | Load a `Looped-Qwen3.8-Flash-Next` recurrent-depth adapter (prefix tree and loop-aware FN43 ring are supported since `v0.14.1`) |
 | `--fn-loop-passes T` | `2` | Number of recurrent passes through layers `16..31` when `--fn-loop-adapter` is set |
 | `--fn-loop-cd-omega W` | `0.0` | Optional hidden-state contrastive-decoding scale between final and penultimate loop passes |
 | `--fn-image-cache on\|off` | `on` | Content-hash image prompts in the prefix cache |
@@ -514,27 +517,24 @@ packing.
 | `--no-capture` | Graph capture on | Pass-through flag to disable HIP-Graph capture/replay |
 | `--prefix-cache-mib N` | `4096` | Pass-through per-rank prefix-cache budget (`0` disables) |
 
-## Qwen4-35B-A3B TP2 (MXFP4 W4A8 + PLE + DFlash2)
+## Qwen4-35B-A3B (Native FITQ / EXL3 & Legacy W4A8 + DFlash2)
 
-Serves `Qwen/Qwen4-35B-A3B` (`qwen4_moe`: 40 layers, 4-stream Hyper-Connections,
-layer-1 host-streamed PLE n-gram table, GDN + sparse top-512 QSA GQA8, EP2
-256-expert MoE) from self-contained **MXFP4 W4A8 + PLE** target (`56.76 GiB` on
-disk: `18.67 GiB` GPU packs + `38.15 GiB` host PLE table) and **DFlash2** draft
-(`753.76 MiB`, `block_size=8`, taps `[19, 23, 27, 31, 35]`) packs via
-`tools/serve_qwen4_native.sh`:
+`tools/serve_qwen4_native.sh` automatically selects between:
+
+- **Upstream native FITQ / EXL3 (`saber engine`, preferred):** activated automatically when `QWEN4_PACK` / `PACK` points to a `.fitq` or EXL3 directory (or when `$SABER_NVME/models/fitq-qwen4/Qwen4-35B-A3B-FITQ` exists). Supports both **TP=2** (`SABER_ONE_PROC=1` single-process dual-GPU) and **1-GPU TP=1** (`--tp 1`), up to `1,048,576` context, anchored D-Flash 2 `t6` drafter, native vision (`--fn-vision lazy`), and batched ragged prefill.
+- **Legacy JayNet W4A8 / MACaQ (`saber qwen4-serve`, TP=2):** activated when `QWEN4_PACK` / `PACK` points to a legacy Saber pack (`manifest.json`), serving `Qwen/Qwen4-35B-A3B` (`qwen4_moe`: 40 layers, 4-stream Hyper-Connections, layer-1 host-streamed PLE n-gram table, GDN + sparse top-512 QSA GQA8, EP2 256-expert MoE) from self-contained **MXFP4 W4A8 + PLE** or **MACaQ W4A8-iu8** packs with DFlash2 (`block_size=8`, taps `[19, 23, 27, 31, 35]`).
 
 ```bash
 cd /srv/saber-jaynet-dev
-/opt/rocm/bin/rocm-smi --showpids  # confirm both cards are free first
-HOST=127.0.0.1 PORT=8090 tools/serve_qwen4_native.sh
+/opt/rocm/bin/rocm-smi --showpids  # confirm required cards are free first
+HOST=127.0.0.1 PORT=8090 tools/serve_qwen4_native.sh --no-build
+# Single-GPU FITQ/EXL3 (TP=1):
+DEVICE=0 HOST=127.0.0.1 PORT=8090 tools/serve_qwen4_native.sh --tp 1 --no-build
 ```
 
-Pass `--no-dflash2` (or `USE_DFLASH2=0`) to run target-only without the drafter,
-or `--no-capture` to disable HIP-Graph capture/replay.
-Rank 0 spawns rank 1 automatically. Wait for `qwen4 listening`, then check
-`/health` and `/v1/models` (default model ID `qwen4-35b-a3b`, alias `qwen4`).
-Stop once with `Ctrl-C` / SIGINT to the process group and confirm both GPUs are
-released.
+Pass `--no-dflash2` (or `USE_DFLASH2=0`) to run target-only without the drafter.
+`--no-capture` disables HIP-Graph capture/replay on the legacy `qwen4-serve` path only.
+Wait for `/v1/models` (default model ID `qwen4-35b-a3b`), and stop once with `Ctrl-C` / SIGINT to the process group and confirm GPUs are released.
 
 ### Building Qwen4 W4A8 + DFlash2 packs
 
@@ -630,6 +630,34 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 For JayNet, use the same endpoint and model ID with its normal OpenAI client, tool definitions, streaming setting, and coding prompts.
+
+## NemoChonk-Nano-95B-A7B-Preview TP2 (Native FITQ EP=2/TP=2)
+
+Single-process dual-GPU server (`nemochonk-serve`) for Mistral 5 Nano Preview
+(`40` blocks: 32 GDP linear-attention + 8 DSA sparse MQA layers, 3-stream wide
+residuals, 512-expert latent MoE top-10 active, Tekken v15 262K vocab) loading
+`.fitq` directly with zero disk repack (~26.0 GiB/card at 131K context on 2× R9700).
+
+```bash
+cd /srv/saber-jaynet-dev
+/opt/rocm/bin/rocm-smi --showpids  # confirm both cards are free first
+NEMOCHONK_MODEL=/srv/models/saber-models/models/nemochonk-nano-95b-fitq \
+  HOST=127.0.0.1 PORT=8090 tools/serve_nemochonk_native.sh --no-build
+```
+
+Build the binary once with `cargo build --release -p saber-cli --bin nemochonk-serve`
+(or omit `--no-build`). Check readiness on `GET /v1/models` and stop once with
+`Ctrl-C` / SIGINT to the process group.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `NEMOCHONK_MODEL` / `SABER_PACK` | `/srv/models/saber-models/models/nemochonk-nano-95b-fitq` | Directory containing `model.fitq` and `tekken.json` |
+| `NEMOCHONK_BIN` | `$SABER_REPO/target/release/nemochonk-serve` | Server binary path |
+| `HOST` / `PORT` | `127.0.0.1` / `8090` | HTTP bind address and port |
+| `HIP_DEVICES` | `0,1` | Two physical HIP device indices |
+| `MAX_CTX` | `131072` | Maximum context length |
+| `MAX_CHUNK` | `64` | Prefill chunk size |
+| `MODEL` | `NemoChonk-Nano-95B-A7B-Preview` | Served OpenAI model ID |
 
 ## Native dense FITQ on gfx1201
 

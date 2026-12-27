@@ -29,7 +29,7 @@ else
 fi
 MTP=${OCCAMY_MTP:-}
 HIP_DEVICES=${HIP_DEVICES:-0,1}
-DEVICE=${DEVICE:-0}
+DEVICE=${DEVICE:-${HIP_DEVICES%,*}}
 MAX_CTX=${MAX_CTX:-262144}
 MAX_ROWS=${MAX_ROWS:-64}
 MAX_REQUESTS=${MAX_REQUESTS:-1}
@@ -41,8 +41,8 @@ HIP_LIB=${HIP_LIB:-$ROCM/lib/libamdhip64.so.7}
 PREBUILT=${PREBUILT:-$REPO/prebuilt/gfx1201}
 SABER=${SABER_BIN:-$REPO/target/release/saber}
 
-[[ "$HIP_DEVICES" =~ ^[0-9]+,[0-9]+$ ]] \
-  || { echo "Occamy TP=2 needs exactly two consecutive HIP device indices" >&2; exit 2; }
+[[ "$HIP_DEVICES" =~ ^(0|[1-9][0-9]*),(0|[1-9][0-9]*)$ && "${HIP_DEVICES%,*}" != "${HIP_DEVICES#*,}" ]] \
+  || { echo "Occamy TP=2 needs exactly two distinct HIP device indices" >&2; exit 2; }
 [[ "$DEVICE" =~ ^[0-9]+$ ]] || { echo "Occamy rank-0 DEVICE must be numeric" >&2; exit 2; }
 [ "$DEVICE" = "${HIP_DEVICES%,*}" ] \
   || { echo "DEVICE must be the first HIP_DEVICES card" >&2; exit 2; }
@@ -97,7 +97,7 @@ fi
 CMD+=(
   --checkpoint "$CHECKPOINT"
   --prebuilt "$PREBUILT"
-  --device "$DEVICE"
+  --device 0  # HIP_VISIBLE_DEVICES maps the selected pair to logical 0,1
   --max-ctx "$MAX_CTX"
   --max-rows "$MAX_ROWS"
   --max-requests "$MAX_REQUESTS"

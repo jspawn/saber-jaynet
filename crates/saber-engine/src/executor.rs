@@ -2343,6 +2343,8 @@ impl<R: ForwardRunner> StepExecutor for RealExecutor<R> {
                             }
                             Err(e) => {
                                 self.counters.forward_errors += 1;
+                                self.live.remove(&seq.seq_id);
+                                self.forward.release(seq.seq_id);
                                 tracing::error!(seq = %seq.seq_id, error = %e, "the engine refused an image sequence's facts");
                             }
                         }
