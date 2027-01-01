@@ -211,6 +211,7 @@ impl Engine for SingleEngine {
         self.counters.lock().unwrap().waiting += 1;
         if self.tx.send(job).is_err() {
             self.counters.lock().unwrap().waiting -= 1;
+            self.aborted.lock().unwrap().remove(&id);
             return Err(EngineError::ShuttingDown);
         }
         let stream = futures_util::stream::unfold(rx, |mut rx| async {
@@ -438,5 +439,20 @@ mod tests {
             engine.submit(req).unwrap_err(),
             EngineError::Unsupported { param: "n", .. }
         ));
+    }
+
+    #[test]
+    fn failed_send_clears_aborted_registry_and_counters() {
+        let (engine, rx) = engine();
+        drop(rx);
+        for _ in 0..5 {
+            assert!(matches!(
+                engine.submit(request(0.0)).unwrap_err(),
+                EngineError::ShuttingDown
+            ));
+        }
+        let st = engine.stats();
+        assert_eq!((st.num_requests_running, st.num_requests_waiting), (0, 0));
+        assert!(engine.aborted.lock().unwrap().is_empty());
     }
 }

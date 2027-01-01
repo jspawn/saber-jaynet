@@ -253,3 +253,263 @@ async fn prompt_logprobs_on_a_stream_is_still_refused() {
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("`prompt_logprobs` are not available when `stream=True`."));
 }
+
+async fn spawn_with_max_logprobs(
+    scripts: Vec<MockScript>,
+    max_logprobs: i32,
+) -> (String, Arc<MockEngine>) {
+    let engine = Arc::new(MockEngine::new(model_info()));
+    for s in scripts {
+        engine.push_script(s);
+    }
+    let state = ServerState::builder(
+        engine.clone(),
+        Arc::new(ByteCodec),
+        Arc::new(MinimalChatRenderer),
+    )
+    .system_fingerprint("saber-test")
+    .max_logprobs(max_logprobs)
+    .vocab_size(256)
+    .build();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        saber_serve::server::serve(state, listener)
+            .await
+            .expect("serve")
+    });
+    (format!("http://{addr}"), engine)
+}
+
+/// S-01: partial stop prefix near miss, actual stop, and split UTF-8 character keep exact
+/// completion logprob `text_offset`s on both streaming and blocking endpoints.
+#[tokio::test]
+async fn completion_logprob_offsets_survive_stop_prefix_and_split_utf8() {
+    let lp = |id: u32| SampledLogprobs {
+        sampled: TokenLogprob {
+            token_id: id,
+            logprob: -0.25,
+            rank: Some(1),
+        },
+        top: vec![],
+    };
+    let make_script = |chunks: &[&[u32]]| {
+        let steps: Vec<MockStep> = chunks
+            .iter()
+            .enumerate()
+            .map(|(k, c)| {
+                let s = MockStep::new(c.iter().copied())
+                    .with_logprobs(c.iter().map(|&i| lp(i)).collect());
+                if k + 1 == chunks.len() {
+                    s.finish(FinishReason::Length)
+                } else {
+                    s
+                }
+            })
+            .collect();
+        MockScript::new(steps)
+    };
+
+    // 1. Near miss: "abc" then "def" with stop "cdZ"
+    let c1 = bytes_of("abc");
+    let c2 = bytes_of("def");
+    let (base, _e) = spawn(vec![make_script(&[&c1, &c2]), make_script(&[&c1, &c2])]).await;
+    let (status, body) = post(
+        &base,
+        json!({"prompt": "Hi", "max_tokens": 6, "stream": true, "logprobs": 0, "stop": ["cdZ"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let ev = events(&body);
+    let chunks: Vec<&Value> = ev.iter().flatten().collect();
+    assert_eq!(chunks[0]["choices"][0]["text"], json!("ab"));
+    assert_eq!(
+        chunks[0]["choices"][0]["logprobs"]["text_offset"],
+        json!([0, 1, 2])
+    );
+    assert_eq!(chunks[1]["choices"][0]["text"], json!("cdef"));
+    assert_eq!(
+        chunks[1]["choices"][0]["logprobs"]["text_offset"],
+        json!([3, 4, 5])
+    );
+
+    let (status, body) = post(
+        &base,
+        json!({"prompt": "Hi", "max_tokens": 6, "stream": false, "logprobs": 0, "stop": ["cdZ"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["choices"][0]["text"], json!("abcdef"));
+    assert_eq!(
+        v["choices"][0]["logprobs"]["text_offset"],
+        json!([0, 1, 2, 3, 4, 5])
+    );
+
+    // 2. Actual stop: "abc" then "dZ" with stop "cdZ"
+    let s1 = bytes_of("abc");
+    let s2 = bytes_of("dZ");
+    let (base, _e) = spawn(vec![make_script(&[&s1, &s2]), make_script(&[&s1, &s2])]).await;
+    let (status, body) = post(
+        &base,
+        json!({"prompt": "Hi", "max_tokens": 6, "stream": true, "logprobs": 0, "stop": ["cdZ"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let ev = events(&body);
+    let chunks: Vec<&Value> = ev.iter().flatten().collect();
+    assert_eq!(
+        chunks[0]["choices"][0]["logprobs"]["text_offset"],
+        json!([0, 1, 2])
+    );
+    assert_eq!(
+        chunks[1]["choices"][0]["logprobs"]["text_offset"],
+        json!([3, 4])
+    );
+    assert_eq!(chunks[1]["choices"][0]["finish_reason"], json!("stop"));
+
+    let (status, body) = post(
+        &base,
+        json!({"prompt": "Hi", "max_tokens": 6, "stream": false, "logprobs": 0, "stop": ["cdZ"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["choices"][0]["text"], json!("ab"));
+    assert_eq!(v["choices"][0]["finish_reason"], json!("stop"));
+    assert_eq!(
+        v["choices"][0]["logprobs"]["text_offset"],
+        json!([0, 1, 2, 3, 4])
+    );
+
+    // 3. Split UTF-8 character: "a", [0xC3], [0xA9] ("é"), "b"
+    let u1 = vec![u32::from(b'a'), 0xC3];
+    let u2 = vec![0xA9, u32::from(b'b')];
+    let (base, _e) = spawn(vec![make_script(&[&u1, &u2]), make_script(&[&u1, &u2])]).await;
+    let (status, body) = post(
+        &base,
+        json!({"prompt": "Hi", "max_tokens": 6, "stream": true, "logprobs": 0}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let ev = events(&body);
+    let chunks: Vec<&Value> = ev.iter().flatten().collect();
+    assert_eq!(
+        chunks[0]["choices"][0]["logprobs"]["text_offset"],
+        json!([0, 1])
+    );
+    assert_eq!(
+        chunks[1]["choices"][0]["logprobs"]["text_offset"],
+        json!([1, 2])
+    );
+
+    let (status, body) = post(
+        &base,
+        json!({"prompt": "Hi", "max_tokens": 6, "stream": false, "logprobs": 0}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["choices"][0]["text"], json!("aéb"));
+    assert_eq!(
+        v["choices"][0]["logprobs"]["text_offset"],
+        json!([0, 1, 1, 2])
+    );
+}
+
+/// S-02: full-vocabulary logprobs (`-1`) return all distinct alternatives on both
+/// `/v1/completions` and `/v1/chat/completions`, while `0` and positive counts retain exact shapes.
+#[tokio::test]
+async fn full_vocab_logprobs_sentinel_preserved_on_both_endpoints() {
+    let make_script = || {
+        let lp = SampledLogprobs {
+            sampled: TokenLogprob {
+                token_id: u32::from(b'A'),
+                logprob: -0.1,
+                rank: Some(1),
+            },
+            top: vec![
+                TokenLogprob {
+                    token_id: u32::from(b'A'),
+                    logprob: -0.1,
+                    rank: Some(1),
+                },
+                TokenLogprob {
+                    token_id: u32::from(b'Z'),
+                    logprob: -1.5,
+                    rank: Some(2),
+                },
+                TokenLogprob {
+                    token_id: u32::from(b'Y'),
+                    logprob: -2.0,
+                    rank: Some(3),
+                },
+            ],
+        };
+        MockScript::new(vec![
+            MockStep::new([u32::from(b'A')])
+                .with_logprobs(vec![lp])
+                .finish(FinishReason::Length),
+        ])
+    };
+    let (base, _e) = spawn_with_max_logprobs(
+        vec![
+            make_script(),
+            make_script(),
+            make_script(),
+            make_script(),
+            make_script(),
+            make_script(),
+        ],
+        -1,
+    )
+    .await;
+
+    for (req_lp, expected_keys) in [(-1, 3usize), (0, 1usize), (1, 2usize)] {
+        let (status, body) = post(
+            &base,
+            json!({"prompt": "Hi", "max_tokens": 1, "logprobs": req_lp}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let top = v["choices"][0]["logprobs"]["top_logprobs"][0]
+            .as_object()
+            .expect("top_logprobs object");
+        assert_eq!(top.len(), expected_keys, "req_lp={req_lp} top={top:?}");
+        assert!(top.contains_key("A"));
+        if req_lp != 0 {
+            assert!(top.contains_key("Z"));
+        }
+    }
+
+    let client = reqwest::Client::new();
+    for (req_top, expected_len) in [(-1, 3usize), (0, 0usize), (2, 2usize)] {
+        let r = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({
+                "model": "Qwen3.8-Flash-Next",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "max_tokens": 1,
+                "logprobs": true,
+                "top_logprobs": req_top
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let body = r.text().await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let top = v["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
+            .as_array()
+            .expect("chat top_logprobs array");
+        assert_eq!(top.len(), expected_len, "req_top={req_top} top={top:?}");
+        if req_top == -1 {
+            let tokens: Vec<&str> = top.iter().filter_map(|e| e["token"].as_str()).collect();
+            assert_eq!(tokens, vec!["A", "Z", "Y"]);
+        }
+    }
+}

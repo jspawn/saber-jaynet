@@ -581,6 +581,7 @@ fn forced_prefix_for(
 struct StepDelta {
     text: String,
     logprobs: Vec<LogprobEntry>,
+    logprob_offsets: Vec<usize>,
     finished: Option<FinishReason>,
     /// The ids this step EMITTED, prod's law (D5): after the budget, up to and including a stop
     /// token (the reference server's detokenizer skips the stop id for the text and appends it back to the ids).
@@ -606,6 +607,10 @@ enum LogprobShape {
 struct ChoiceRunner {
     detok: IncrementalDetokenizer,
     text: String,
+    /// Total decoded Unicode scalar values emitted by `detok` before stop-string buffering,
+    /// so completion logprob `text_offset`s stay monotonic across held stop prefixes and
+    /// split multi-byte UTF-8 tokens.
+    decoded_chars: usize,
     completion_tokens: u64,
     finished: Option<FinishReason>,
     stop_reason: Option<String>,
@@ -662,6 +667,7 @@ impl ChoiceRunner {
             // detokenizer's (V9).
             detok: IncrementalDetokenizer::new(Arc::clone(&state.codec), skip_special_tokens),
             text: String::new(),
+            decoded_chars: 0,
             completion_tokens: 0,
             finished: None,
             stop_reason: None,
@@ -673,7 +679,10 @@ impl ChoiceRunner {
             user_stop_token_ids,
             include_stop_str: params.include_stop_str_in_output,
             want_logprobs: params.logprobs.is_some(),
-            top_logprobs: params.logprobs.unwrap_or(0).max(0) as usize,
+            top_logprobs: params
+                .logprobs
+                .map(|k| state.limits.resolve(k).max(0) as usize)
+                .unwrap_or(0),
             token_ids: Vec::new(),
             shape,
             lp_context: Vec::new(),
@@ -719,6 +728,7 @@ impl ChoiceRunner {
                 );
                 out.text.push_str(&step.text);
                 out.logprobs.extend(step.logprobs);
+                out.logprob_offsets.extend(step.logprob_offsets);
                 out.ids.extend(step.ids);
                 out.finished = step.finished;
                 if self.finished.is_some() {
@@ -785,20 +795,43 @@ impl ChoiceRunner {
         } else if finished.is_none() && self.completion_tokens as usize >= self.max_tokens {
             finished = Some(FinishReason::Length);
         }
-        let visible: Vec<TokenId> = tokens
-            .iter()
-            .copied()
-            .filter(|id| !self.stop_token_ids.contains(id))
-            .collect();
-        let mut text = self.detok.push(&visible);
-        if finished.is_some() {
-            text.push_str(&self.detok.finish());
+        let mut text = String::new();
+        let mut logprob_offsets = Vec::new();
+        if self.want_logprobs && self.shape == LogprobShape::Completion {
+            logprob_offsets.reserve(logprobs.len());
+            for (i, &id) in emitted.iter().enumerate() {
+                if i < logprobs.len() {
+                    logprob_offsets.push(self.decoded_chars);
+                }
+                if !self.stop_token_ids.contains(&id) {
+                    let piece = self.detok.push(&[id]);
+                    self.decoded_chars += piece.chars().count();
+                    text.push_str(&piece);
+                }
+            }
+            if finished.is_some() {
+                let tail = self.detok.finish();
+                self.decoded_chars += tail.chars().count();
+                text.push_str(&tail);
+            }
+        } else {
+            let visible: Vec<TokenId> = tokens
+                .iter()
+                .copied()
+                .filter(|id| !self.stop_token_ids.contains(id))
+                .collect();
+            text = self.detok.push(&visible);
+            if finished.is_some() {
+                text.push_str(&self.detok.finish());
+            }
+            self.decoded_chars += text.chars().count();
         }
         let text = self.apply_stop_strings(text, &mut finished);
         self.finished = finished;
         StepDelta {
             text,
             logprobs,
+            logprob_offsets,
             finished,
             ids: emitted,
         }
@@ -851,7 +884,7 @@ impl ChoiceRunner {
         // its first slot), read by the endpoint's own rule (`LogprobShape`).
         let take = match self.shape {
             LogprobShape::Chat => self.top_logprobs,
-            LogprobShape::Completion => self.top_logprobs + 1,
+            LogprobShape::Completion => self.top_logprobs.saturating_add(1),
         };
         let top = std::iter::once(&lp.sampled)
             .chain(
@@ -2092,7 +2125,6 @@ async fn completions(
     } else {
         0
     };
-    let mut text_chars = vec![prompt_chars; n];
     let mut all_logprobs: Vec<CompletionLogprobs> =
         (0..n).map(|_| CompletionLogprobs::default()).collect();
     let (_guard, done) = blocking_guard(&state, submission.id);
@@ -2122,11 +2154,9 @@ async fn completions(
         let logprobs = &mut all_logprobs[index];
         let step = runner.on_step(&event);
         track.on_event(step.ids.len(), event.cached_tokens);
-        let mut offset = text_chars[index];
-        text_chars[index] += step.text.chars().count();
-        for entry in step.logprobs {
+        for (k, entry) in step.logprobs.into_iter().enumerate() {
+            let offset = prompt_chars + step.logprob_offsets.get(k).copied().unwrap_or(0);
             logprobs.text_offset.push(offset);
-            offset += entry.token.chars().count();
             logprobs.token_logprobs.push(entry.logprob);
             logprobs.tokens.push(entry.token.clone());
             let mut top = Map::new();
@@ -2269,14 +2299,11 @@ fn completion_stream(
         let mut has_echoed = vec![false; n];
         let mut first_finish = None;
         let mut engine_error = false;
-        let mut text_chars = vec![
-            if opts.echo && !opts.want_ids {
-                prompt_text.chars().count()
-            } else {
-                0
-            };
-            n
-        ];
+        let echo_chars = if opts.echo && !opts.want_ids {
+            prompt_text.chars().count()
+        } else {
+            0
+        };
         let mut produced = vec![0usize; n];
         let chunk_of =
             |choice: CompletionStreamChoice, fingerprint: Option<String>| CompletionStreamChunk {
@@ -2357,11 +2384,8 @@ fn completion_stream(
             };
             let logprobs = opts.logprobs.then(|| {
                 let mut lp = CompletionLogprobs::default();
-                let mut offset = text_chars[index];
                 for (k, entry) in step.logprobs.iter().enumerate() {
-                    if k > 0 {
-                        offset += step.logprobs[k - 1].token.chars().count();
-                    }
+                    let offset = echo_chars + step.logprob_offsets.get(k).copied().unwrap_or(0);
                     lp.text_offset.push(offset);
                     lp.token_logprobs.push(entry.logprob);
                     lp.tokens.push(entry.token.clone());
@@ -2376,7 +2400,6 @@ fn completion_stream(
                 }
                 lp
             });
-            text_chars[index] += step.text.chars().count();
             produced[index] += step.ids.len();
             let finish_reason = step.finished.map(|reason| {
                 live = live.saturating_sub(1);

@@ -198,6 +198,7 @@ impl Engine for SingleEngine {
         self.counters.lock().unwrap().waiting += 1;
         if self.tx.send(job).is_err() {
             self.counters.lock().unwrap().waiting -= 1;
+            self.aborted.lock().unwrap().remove(&id);
             return Err(EngineError::ShuttingDown);
         }
         let stream = futures_util::stream::unfold(rx, |mut rx| async {
@@ -330,5 +331,43 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use saber_serve::sampling::SamplingParams;
+
+    #[test]
+    fn failed_send_clears_aborted_registry_and_counters() {
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        let engine = SingleEngine {
+            tx,
+            model: ModelInfo {
+                served_model_name: "kolibri-test".into(),
+                aliases: vec![],
+                max_model_len: 1024,
+                root: "/tmp".into(),
+                eos_token_ids: vec![1],
+            },
+            next_id: AtomicU64::new(1),
+            counters: Arc::new(Mutex::new(Counters::default())),
+            aborted: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        for _ in 0..5 {
+            let req = EngineRequest {
+                prompt_token_ids: vec![1, 2],
+                params: SamplingParams::default(),
+            };
+            assert!(matches!(
+                engine.submit(req).unwrap_err(),
+                EngineError::ShuttingDown
+            ));
+        }
+        let st = engine.stats();
+        assert_eq!((st.num_requests_running, st.num_requests_waiting), (0, 0));
+        assert!(engine.aborted.lock().unwrap().is_empty());
     }
 }

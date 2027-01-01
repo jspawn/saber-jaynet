@@ -80,6 +80,7 @@ struct Qwen4Engine {
     model: ModelInfo,
     next_id: AtomicU64,
     running: Arc<AtomicU64>,
+    waiting: Arc<AtomicU64>,
     aborted: Arc<Mutex<BTreeMap<RequestId, bool>>>,
     has_vision: bool,
     vision_max_patches: u32,
@@ -90,6 +91,7 @@ impl Qwen4Engine {
         tx: std::sync::mpsc::Sender<Job>,
         model: ModelInfo,
         running: Arc<AtomicU64>,
+        waiting: Arc<AtomicU64>,
         aborted: Arc<Mutex<BTreeMap<RequestId, bool>>>,
         has_vision: bool,
         vision_max_patches: u32,
@@ -99,6 +101,7 @@ impl Qwen4Engine {
             model,
             next_id: AtomicU64::new(1),
             running,
+            waiting,
             aborted,
             has_vision,
             vision_max_patches,
@@ -141,7 +144,7 @@ impl Qwen4Engine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, false);
-        self.running.fetch_add(1, Ordering::AcqRel);
+        self.waiting.fetch_add(1, Ordering::AcqRel);
         if self
             .tx
             .send(Job {
@@ -152,7 +155,7 @@ impl Qwen4Engine {
             })
             .is_err()
         {
-            self.running.fetch_sub(1, Ordering::AcqRel);
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
             self.aborted
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -208,12 +211,105 @@ impl Engine for Qwen4Engine {
     fn stats(&self) -> EngineStats {
         EngineStats {
             num_requests_running: self.running.load(Ordering::Acquire),
+            num_requests_waiting: self.waiting.load(Ordering::Acquire),
             ..EngineStats::default()
         }
     }
 
     fn model(&self) -> &ModelInfo {
         &self.model
+    }
+}
+
+/// Retire any pending jobs that were cancelled before admission: decrement
+/// `waiting`, drop their cancellation entry once, and send an `Abort` event
+/// without allocating a slot or issuing rank/vision commands.
+fn retire_aborted_pending(
+    pending: &mut VecDeque<Job>,
+    aborted: &Mutex<BTreeMap<RequestId, bool>>,
+    waiting: &AtomicU64,
+) -> usize {
+    let mut retired = 0usize;
+    let mut keep = VecDeque::with_capacity(pending.len());
+    while let Some(job) = pending.pop_front() {
+        let is_aborted = {
+            let mut map = aborted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.get(&job.id).copied().unwrap_or(false) {
+                map.remove(&job.id);
+                true
+            } else {
+                false
+            }
+        };
+        if is_aborted {
+            waiting.fetch_sub(1, Ordering::AcqRel);
+            let _ = job.events.send(StepEvent {
+                request_id: job.id,
+                choice_index: 0,
+                step_index: 0,
+                new_tokens: Vec::new(),
+                finished: Some(FinishReason::Abort),
+                logprobs: None,
+                prompt_logprobs: None,
+                error: None,
+                cached_tokens: None,
+            });
+            retired += 1;
+        } else {
+            keep.push_back(job);
+        }
+    }
+    *pending = keep;
+    retired
+}
+
+/// Select and pop the next admissible non-aborted job from `pending`,
+/// retiring any cancelled jobs encountered before taking a slot or moving
+/// `waiting` -> `running`.
+fn pop_next_admissible(
+    pending: &mut VecDeque<Job>,
+    vision_busy: bool,
+    aborted: &Mutex<BTreeMap<RequestId, bool>>,
+    waiting: &AtomicU64,
+    running: &AtomicU64,
+) -> Option<Job> {
+    retire_aborted_pending(pending, aborted, waiting);
+    loop {
+        let index = pending
+            .iter()
+            .position(|j| !vision_busy || j.images.is_none())?;
+        let job = pending.remove(index).unwrap();
+        let is_aborted = {
+            let mut map = aborted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.get(&job.id).copied().unwrap_or(false) {
+                map.remove(&job.id);
+                true
+            } else {
+                false
+            }
+        };
+        if is_aborted {
+            waiting.fetch_sub(1, Ordering::AcqRel);
+            let _ = job.events.send(StepEvent {
+                request_id: job.id,
+                choice_index: 0,
+                step_index: 0,
+                new_tokens: Vec::new(),
+                finished: Some(FinishReason::Abort),
+                logprobs: None,
+                prompt_logprobs: None,
+                error: None,
+                cached_tokens: None,
+            });
+            continue;
+        }
+        waiting.fetch_sub(1, Ordering::AcqRel);
+        running.fetch_add(1, Ordering::AcqRel);
+        return Some(job);
     }
 }
 
@@ -719,6 +815,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
 
     let (tx, rx) = std::sync::mpsc::channel::<Job>();
     let running = Arc::new(AtomicU64::new(0));
+    let waiting = Arc::new(AtomicU64::new(0));
     let aborted = Arc::new(Mutex::new(BTreeMap::<RequestId, bool>::new()));
     let mut aliases = vec!["qwen4".to_string()];
     if args.served_name != "qwen4-35b-a3b" {
@@ -736,6 +833,7 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
         tx.clone(),
         info,
         Arc::clone(&running),
+        Arc::clone(&waiting),
         Arc::clone(&aborted),
         has_vision,
         args.vision_max_patches,
@@ -778,15 +876,17 @@ pub fn run(hip: &HipThread, args: &ServeArgs) -> anyhow::Result<()> {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => closed = true,
             }
         }
+        retire_aborted_pending(&mut pending, &aborted, &waiting);
         while !free_slots.is_empty() && !pending.is_empty() {
             // The tower output belongs to one request until its last image scatter.
             let busy = vision_owner
                 .and_then(|id| active.get(&id))
                 .is_some_and(|s| s.prefilled < s.prompt.len());
-            let Some(index) = pending.iter().position(|j| !busy || j.images.is_none()) else {
+            let Some(mut job) =
+                pop_next_admissible(&mut pending, busy, &aborted, &waiting, &running)
+            else {
                 break;
             };
-            let mut job = pending.remove(index).unwrap();
             let slot = free_slots.pop().unwrap();
             let job_images = job.images.take();
             let has_job_images = job_images.is_some();
@@ -1362,5 +1462,102 @@ mod tests {
         assert_eq!(pos, 8192);
         assert!((temp - 0.95).abs() < 1e-6);
         assert_eq!(toks, vec![42, 100, 999]);
+    }
+
+    fn test_engine() -> (
+        Qwen4Engine,
+        std::sync::mpsc::Receiver<Job>,
+        Arc<AtomicU64>,
+        Arc<AtomicU64>,
+        Arc<Mutex<BTreeMap<RequestId, bool>>>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let running = Arc::new(AtomicU64::new(0));
+        let waiting = Arc::new(AtomicU64::new(0));
+        let aborted = Arc::new(Mutex::new(BTreeMap::new()));
+        let info = ModelInfo {
+            served_model_name: "qwen4-test".into(),
+            aliases: vec![],
+            max_model_len: 4096,
+            root: "/tmp".into(),
+            eos_token_ids: vec![1],
+        };
+        let eng = Qwen4Engine::new(
+            tx,
+            info,
+            Arc::clone(&running),
+            Arc::clone(&waiting),
+            Arc::clone(&aborted),
+            true,
+            1024,
+        );
+        (eng, rx, running, waiting, aborted)
+    }
+
+    fn text_req() -> EngineRequest {
+        EngineRequest {
+            prompt_token_ids: vec![10, 11, 12],
+            params: SamplingParams::default(),
+        }
+    }
+
+    #[test]
+    fn queued_cancellation_and_running_vs_waiting_accounting() {
+        let (eng, rx, running, waiting, aborted) = test_engine();
+        let mut pending = VecDeque::new();
+
+        // Submit 3 requests: 1 active, 1 queued image-carrying job (cancelled before admission),
+        // and 1 following text job.
+        let sub1 = eng.submit(text_req()).expect("sub1");
+        let mut img_job = rx.recv().unwrap();
+        pending.push_back(img_job);
+        let sub2 = eng.submit(text_req()).expect("sub2");
+        img_job = rx.recv().unwrap();
+        // Attach synthetic image metadata to represent a queued image job.
+        img_job.images = Some((
+            ImageBatch {
+                grids: vec![[1, 2, 2]],
+                pixel_values: vec![0.0f32; 16],
+            },
+            Qwen4ImgFacts {
+                prompt_len: 3,
+                spans: vec![[1, 1, 2, 2, 0]],
+            },
+        ));
+        pending.push_back(img_job);
+        let sub3 = eng.submit(text_req()).expect("sub3");
+        pending.push_back(rx.recv().unwrap());
+
+        // Before admission: all 3 are waiting, 0 running.
+        let s = eng.stats();
+        assert_eq!((s.num_requests_running, s.num_requests_waiting), (0, 3));
+
+        // Admit first job into the single busy slot.
+        let first = pop_next_admissible(&mut pending, false, &aborted, &waiting, &running)
+            .expect("first admitted");
+        assert_eq!(first.id, sub1.id);
+        let s = eng.stats();
+        assert_eq!((s.num_requests_running, s.num_requests_waiting), (1, 2));
+
+        // Cancel the queued image job while slot 0 is busy.
+        eng.abort(sub2.id);
+        let retired = retire_aborted_pending(&mut pending, &aborted, &waiting);
+        assert_eq!(retired, 1);
+        let s = eng.stats();
+        assert_eq!((s.num_requests_running, s.num_requests_waiting), (1, 1));
+        assert!(!aborted.lock().unwrap().contains_key(&sub2.id));
+
+        // When slot frees, the following text job is admitted with zero image jobs admitted.
+        let next = pop_next_admissible(&mut pending, false, &aborted, &waiting, &running)
+            .expect("third admitted");
+        assert_eq!(next.id, sub3.id);
+        assert!(next.images.is_none());
+        let s = eng.stats();
+        assert_eq!((s.num_requests_running, s.num_requests_waiting), (2, 0));
+
+        // Complete both active jobs.
+        running.fetch_sub(2, Ordering::AcqRel);
+        let s = eng.stats();
+        assert_eq!((s.num_requests_running, s.num_requests_waiting), (0, 0));
     }
 }

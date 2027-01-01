@@ -4263,6 +4263,28 @@ fn p2p_defaults_and_overrides() {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(debug_assertions)]
+    {
+        // Unoptimized debug builds give clap's 70-variant Cmd parser and
+        // dispatch() multi-megabyte stack frames that overflow the default
+        // 8 MiB Linux process stack. Run on a 64 MiB thread in debug builds
+        // so `cargo test --test models_cli` and debug invocations work under
+        // the default ulimit; release builds run directly on the main thread.
+        let handle = std::thread::Builder::new()
+            .name("saber-main".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(run_main)
+            .expect("spawn debug main thread");
+        return match handle.join() {
+            Ok(res) => res,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+    }
+    #[cfg(not(debug_assertions))]
+    run_main()
+}
+
+fn run_main() -> anyhow::Result<()> {
     // The model front door (`saber serve --model <name>`, or a bare `saber serve`): it composes
     // an explicit engine command line, checked by this CLI's own parser, and runs that.
     let raw: Vec<String> = std::env::args().collect();
