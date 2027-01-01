@@ -82,7 +82,10 @@ __device__ __forceinline__ void fwht_smem(float* sm, int len, int tid, int nthre
   }
 }
 
-// Exact FITQ split-trellis decode constants (FORMAT.md §6.3, bit-identical to fitq.rs).
+// Exact FITQ 1.0 + FITQ 2.0 trellis decode constants (FORMAT.md 1.0 §6, 2.0 §2, bit-identical to fitq.rs).
+__device__ __forceinline__ u32 sy_k(int ph) {
+  return ph == 0 ? 0x229C08B7u : ph == 1 ? 0x1721C301u : ph == 2 ? 0x1CBE79B1u : 0xEF93FDEDu;
+}
 __device__ __forceinline__ u32 sp_k0(int ph) {
   return ph == 0 ? 0xA4B0A0D3u : ph == 1 ? 0x56A38BFBu : ph == 2 ? 0x67BC822Du : 0xED744423u;
 }
@@ -90,7 +93,63 @@ __device__ __forceinline__ u32 sp_k1(int ph) {
   return ph == 0 ? 0xCA260199u : ph == 1 ? 0xE0A3BAE7u : ph == 2 ? 0x30541CA5u : 0x6764AA37u;
 }
 
-// Decode 4 quantized bytes at step t in 0..64 of a 256-value FITQ t4 ring (32 u32 words).
+__device__ __forceinline__ int fitq_tile_words(int code) {
+  switch (code) {
+    case 0: return 16;   // t2
+    case 1: return 20;   // t2p5
+    case 2: return 24;   // t3
+    case 3: return 28;   // t3p5
+    case 4: return 32;   // t4
+    case 5: return 40;   // t5
+    case 6: return 48;   // t6
+    case 10: return 4;   // fq0p5
+    case 11: return 6;   // fq0p75
+    case 12: return 8;   // fq1
+    case 13: return 10;  // fq1p25
+    case 14: return 12;  // fq1p5
+    case 15: return 14;  // fq1p75
+    case 16: return 16;  // fq2
+    case 17: return 20;  // fq2p5
+    case 18: return 24;  // fq3
+    case 19: return 28;  // fq3p5
+    case 20: return 32;  // fq4
+    case 21: return 36;  // fq4p5
+    case 22: return 40;  // fq5
+    case 23: return 44;  // fq5p5
+    case 24: return 48;  // fq6
+    default: return 32;
+  }
+}
+
+__device__ __forceinline__ float fitq_centre(int code) {
+  switch (code) {
+    case 0:
+    case 1:
+    case 2: return 32347.0f / 256.0f;
+    case 3:
+    case 19: return 21.0f;
+    case 4:
+    case 20:
+    case 21: return 28.5f;
+    case 5:
+    case 22: return 114.5f;
+    case 6: return 112.5f;
+    case 10: return 1.5f;
+    case 11: return 1.0f;
+    case 12: return 7.5f;
+    case 13:
+    case 14:
+    case 15: return 15.0f;
+    case 16:
+    case 17: return 22.5f;
+    case 18: return 19.0f;
+    case 23: return 97.5f;
+    case 24: return 120.0f;
+    default: return 28.5f;
+  }
+}
+
+// Fast-path decoders for the most common 4.0 / 3.5 bpw codes.
 __device__ __forceinline__ u32 decode_t4_step(const u32* __restrict__ words, int t) {
   const int start = ((t + 1) * 8 + 512 - 32) & 511;
   const int wi = start >> 5;
@@ -106,19 +165,117 @@ __device__ __forceinline__ u32 decode_t4_step(const u32* __restrict__ words, int
   return cc + (f << 2);
 }
 
-// Decode 4 quantized bytes at step t in 0..64 of a 256-value FITQ t3p5 ring (28 u32 words).
 __device__ __forceinline__ u32 decode_t3p5_step(const u32* __restrict__ words, int t) {
   const int start = ((t + 1) * 6 + 384 - 24) % 384;
   const int wi = start >> 5;
   const int bi = start & 31;
   const u64 hi = (u64)words[wi];
-  const u64 lo = (u64)words[(wi + 1) % 12];
+  const u64 lo = (u64)words[(wi + 1 == 12) ? 0 : (wi + 1)];
   const u32 x = (u32)(((hi << 32) | lo) >> (40 - bi)) & 0x00FFFFFFu;
   const int ph = t & 3;
   const u32 a = x * sp_k0(ph);
   const u32 cc = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu);
   const u32 f = (words[12 + (t >> 2)] >> (2 * ph)) & 0x03030303u;
   return cc + (f << 2);
+}
+
+// Universal 4-byte decoder for ALL 7 FITQ 1.0 + 15 FITQ 2.0 codes (t in 0..64 -> 4 values).
+__device__ __forceinline__ u32 decode_fitq_step(const u32* __restrict__ words, int code, int t) {
+  if (code == 4 || code == 20) return decode_t4_step(words, t);
+  if (code == 3 || code == 19) return decode_t3p5_step(words, t);
+
+  int step = t;
+  int qi = 0;
+  int ns = 64;
+  int ks = 8;
+  int L = 32;
+  int wc = 16;
+  int fam = 2;  // 0=SYAV, 1=Q2, 2=Q3, 3=Q4, 4=V16_LIN, 5=V16_TERN, 6=U4_V8
+  int fine = 0;
+  u32 sc = 1u;
+  u32 delta = 0u;
+
+  switch (code) {
+    case 0:  ks = 8;  wc = 16; fam = 0; break;
+    case 1:  ks = 10; wc = 20; fam = 0; break;
+    case 2:  ks = 12; wc = 24; fam = 0; break;
+    case 5:
+    case 22: ks = 8;  wc = 16; fam = 2; fine = 3; sc = 4u; delta = 7u; break;
+    case 6:  ks = 8;  wc = 16; fam = 2; fine = 4; sc = 4u; delta = 3u; break;
+    case 10: step = t >> 2; qi = t & 3; ns = 16; ks = 8;  wc = 4;  fam = 4; break;
+    case 11: step = t >> 2; qi = t & 3; ns = 16; ks = 12; wc = 6;  fam = 5; break;
+    case 12: step = t >> 1; qi = t & 1; ns = 32; ks = 8;  wc = 8;  fam = 6; break;
+    case 13: step = t >> 1; qi = t & 1; ns = 32; ks = 10; wc = 10; fam = 1; break;
+    case 14: step = t >> 1; qi = t & 1; ns = 32; ks = 12; wc = 12; fam = 1; break;
+    case 15: ks = 7;  wc = 14; fam = 1; break;
+    case 16: ks = 8;  wc = 16; fam = 2; break;
+    case 17: ks = 10; wc = 20; fam = 2; break;
+    case 18: ks = 8;  wc = 16; fam = 1; fine = 1; sc = 1u; delta = 8u; break;
+    case 21: ks = 10; wc = 20; fam = 2; fine = 2; sc = 1u; delta = 4u; break;
+    case 23: ks = 6;  L = 24;  wc = 12; fam = 2; fine = 4; sc = 3u; delta = 4u; break;
+    case 24: ks = 8;  wc = 16; fam = 3; fine = 4; sc = 3u; delta = 4u; break;
+    default: break;
+  }
+
+  const int b_bits = ns * ks;
+  const int start = ((step + 1) * ks + b_bits - L) % b_bits;
+  const int wi = start >> 5;
+  const int bi = start & 31;
+  const u64 comb = ((u64)words[wi] << 32) | (u64)words[(wi + 1 == wc) ? 0 : (wi + 1)];
+  const u32 x = (u32)(comb >> (64 - bi - L)) & ((L == 32) ? 0xFFFFFFFFu : 0x00FFFFFFu);
+  const int ph = step & 3;
+
+  if (fam == 0) {
+    const u32 r1 = x * sy_k(ph);
+    return (r1 & 0x87878787u) * 0x11u + r1;
+  }
+
+  const u32 m = 0x0F0F0F0Fu;
+  const u32 a = x * sp_k0(ph);
+  const u32 b = x * sp_k1(ph);
+  u32 cc = 0u;
+  if (fam == 1) {
+    const u32 src = (qi == 0) ? a : b;
+    cc = (src & m) + ((src >> 4) & m);
+  } else if (fam == 2) {
+    cc = (a & m) + ((a >> 4) & m) + (b & m);
+  } else if (fam == 3) {
+    cc = (a & m) + ((a >> 4) & m) + (b & m) + ((b >> 4) & m);
+  } else if (fam == 4) {
+    cc = (a >> (2 * qi)) & 0x03030303u;
+  } else if (fam == 5) {
+    const u32 s = a - ((a >> 1) & 0x55555555u);
+    cc = (s >> (2 * qi)) & 0x03030303u;
+  } else if (fam == 6) {
+    cc = (qi == 0) ? (a & m) : ((a >> 4) & m);
+  }
+
+  if (fine == 0) return cc;
+
+  const u32* wf = words + wc;
+  u32 f = 0u;
+  if (fine == 1) {
+    f = (wf[step >> 3] >> (step & 7)) & 0x01010101u;
+  } else if (fine == 2) {
+    f = (wf[step >> 2] >> (2 * (step & 3))) & 0x03030303u;
+  } else if (fine == 4) {
+    f = (wf[step >> 1] >> (4 * (step & 1))) & 0x0F0F0F0Fu;
+  } else if (fine == 3) {
+    const int g = step >> 3;
+    const u32 u0 = wf[3 * g];
+    const u32 u1 = wf[3 * g + 1];
+    const u32 u2 = wf[3 * g + 2];
+    const int s3 = step & 7;
+    if (s3 == 0) f = u0 & 0x07070707u;
+    else if (s3 == 1) f = (u0 >> 3) & 0x07070707u;
+    else if (s3 == 2) f = u1 & 0x07070707u;
+    else if (s3 == 3) f = (u1 >> 3) & 0x07070707u;
+    else if (s3 == 4) f = u2 & 0x07070707u;
+    else if (s3 == 5) f = (u2 >> 3) & 0x07070707u;
+    else if (s3 == 6) f = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+    else f = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+  }
+  return sc * cc + delta * f;
 }
 
 __device__ __forceinline__ u32 float_to_sortable_u32(float f) {
@@ -304,17 +461,26 @@ extern "C" __global__ __launch_bounds__(256) void nc_f32_add_inplace(
 // 2. FITQ Hadamard transforms & native plain8 / BF16 GEMMs
 // -----------------------------------------------------------------------------
 
-// Input transform: out_f32 = H_{rot_in}(s_in * x_bf16), rot_in in {128, 256, 512, 1024}.
-// Grid: (K / rot_in, M, 1), Block: 256.
+// Input transform: out_f32 = (rot_in == 1) ? float(x_bf16) : H_{rot_in}(s_in * x_bf16).
+// rot_in in {1, 16, 32, 64, 128, 256, 512, 1024}.
+// When rot_in == 1: Grid: (ceil(K / 256), M, 1), Block: 256 (in_signs ignored).
+// When rot_in > 1:  Grid: (K / rot_in, M, 1), Block: 256.
 extern "C" __global__ __launch_bounds__(256) void nc_had_sign_in_f32(
     const u16* __restrict__ x_bf16, const u8* __restrict__ in_signs,
     float* __restrict__ out_f32, int M, int K, int rot_in) {
-  __shared__ float sm[1024];
   const int blk = blockIdx.x;
   const int t = blockIdx.y;
   if (t >= M) return;
-  const int base = blk * rot_in;
   const int tid = threadIdx.x;
+  if (rot_in <= 1) {
+    const int c = blk * 256 + tid;
+    if (c < K) {
+      out_f32[(size_t)t * K + c] = bf16f(x_bf16[(size_t)t * K + c]);
+    }
+    return;
+  }
+  __shared__ float sm[1024];
+  const int base = blk * rot_in;
   const u16* src = x_bf16 + (size_t)t * K + base;
   for (int i = tid; i < rot_in; i += 256) {
     sm[i] = bf16f(src[i]) * sign_bit(in_signs, base + i);
@@ -328,18 +494,29 @@ extern "C" __global__ __launch_bounds__(256) void nc_had_sign_in_f32(
   }
 }
 
-// Output transform: out_bf16 = act?(s_out * H_{rot_out}(y_f32)), rot_out in {128, 256}.
+// Output transform: out_bf16 = act?( (rot_out == 1) ? y_f32 : s_out * H_{rot_out}(y_f32) ).
+// rot_out in {1, 16, 32, 64, 128, 256, 512, 1024}.
 // If act_clamp > 0.f, applies sqrelu_clamp_f32(val, act_clamp).
-// Grid: (N / rot_out, M, 1), Block: 128.
+// When rot_out == 1: Grid: (ceil(N / 128), M, 1), Block: 128 (out_signs ignored).
+// When rot_out > 1:  Grid: (N / rot_out, M, 1), Block: 128.
 extern "C" __global__ __launch_bounds__(128) void nc_had_sign_out_bf16(
     const float* __restrict__ y_f32, const u8* __restrict__ out_signs,
     u16* __restrict__ out_bf16, int M, int N, int rot_out, float act_clamp) {
-  __shared__ float sm[256];
   const int blk = blockIdx.x;
   const int t = blockIdx.y;
   if (t >= M) return;
-  const int base = blk * rot_out;
   const int tid = threadIdx.x;
+  if (rot_out <= 1) {
+    const int c = blk * 128 + tid;
+    if (c < N) {
+      float v = y_f32[(size_t)t * N + c];
+      if (act_clamp > 0.0f) v = sqrelu_clamp_f32(v, act_clamp);
+      out_bf16[(size_t)t * N + c] = bf16_rne(v);
+    }
+    return;
+  }
+  __shared__ float sm[1024];
+  const int base = blk * rot_out;
   const float* src = y_f32 + (size_t)t * N + base;
   for (int i = tid; i < rot_out; i += 128) {
     sm[i] = src[i];
@@ -357,12 +534,13 @@ extern "C" __global__ __launch_bounds__(128) void nc_had_sign_out_bf16(
   }
 }
 
-// Native FITQ plain8 GEMM: y_f32[t, n] = s_row[n] * sum_k x_f32[t, k] * (float(w_u8[n, k]) - 128.0f).
+// Native FITQ plain8 GEMM (FP32 s_row — exact for FITQ 2.0 and lossless for FITQ 1.0):
+// y_f32[t, n] = s_row[n] * sum_k x_f32[t, k] * (float(w_u8[n, k]) - 128.0f).
 // Grid: (ceil(N / 8), ceil(M / 4), 1), Block: 256 (8 waves, 1 row/wave, TM=4 tokens/block).
 // Requires K % 16 == 0.
 extern "C" __global__ __launch_bounds__(256) void nc_plain8_gemm_f32(
     const float* __restrict__ x_f32, const u8* __restrict__ w_u8,
-    const _Float16* __restrict__ s_row, float* __restrict__ y_f32,
+    const float* __restrict__ s_row, float* __restrict__ y_f32,
     int M, int N, int K) {
   const int tid = threadIdx.x;
   const int wave = tid >> 5;
@@ -416,11 +594,106 @@ extern "C" __global__ __launch_bounds__(256) void nc_plain8_gemm_f32(
   if (tm_cnt > 3) acc3 = wave_sum(acc3);
 
   if (lane == 0) {
-    const float sc = (float)s_row[n];
+    const float sc = s_row[n];
     y_f32[(size_t)t0 * N + n] = acc0 * sc;
     if (tm_cnt > 1) y_f32[(size_t)(t0 + 1) * N + n] = acc1 * sc;
     if (tm_cnt > 2) y_f32[(size_t)(t0 + 2) * N + n] = acc2 * sc;
     if (tm_cnt > 3) y_f32[(size_t)(t0 + 3) * N + n] = acc3 * sc;
+  }
+}
+
+// Native FITQ 1.0 + 2.0 packed dense GEMM (all 22 codes, row_major or input_major, FP32 s_row):
+// Grid: (N / 16, ceil(M / 4), 1), Block: 128 (4 waves, 16 output rows/block, TM=4 tokens/block).
+// Requires N % 16 == 0 and K % 16 == 0.
+extern "C" __global__ __launch_bounds__(128) void nc_packed_gemm_f32(
+    const float* __restrict__ x_f32, const u32* __restrict__ streams,
+    const float* __restrict__ s_row, float* __restrict__ y_f32,
+    int M, int N, int K, float unit, int code, int input_major) {
+  const int ti = blockIdx.x;  // 0 .. N/16 - 1
+  const int nt = N >> 4;
+  if (ti >= nt) return;
+  const int t0 = blockIdx.y * 4;
+  const int tm_cnt = min(4, M - t0);
+  if (tm_cnt <= 0) return;
+
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;  // 0..3
+  const int lane = tid & 31;
+  const int r = lane >> 1;    // 0..15
+  const int half = lane & 1;  // 0..1
+  const int kt = K >> 4;
+  const int tile_words = fitq_tile_words(code);
+  const float centre = fitq_centre(code);
+
+  const int s0 = 4 * r + 2 * half;
+  const int s1 = s0 + 1;
+
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  for (int tj = wave; tj < kt; tj += 4) {
+    const size_t tile_idx = input_major ? ((size_t)tj * nt + ti) : ((size_t)ti * kt + tj);
+    const u32* tw = streams + tile_idx * tile_words;
+    const u32 q0 = decode_fitq_step(tw, code, s0);
+    const u32 q1 = decode_fitq_step(tw, code, s1);
+    const float w0 = (float)(q0 & 0xFFu) - centre;
+    const float w1 = (float)((q0 >> 8) & 0xFFu) - centre;
+    const float w2 = (float)((q0 >> 16) & 0xFFu) - centre;
+    const float w3 = (float)((q0 >> 24) & 0xFFu) - centre;
+    const float w4 = (float)(q1 & 0xFFu) - centre;
+    const float w5 = (float)((q1 >> 8) & 0xFFu) - centre;
+    const float w6 = (float)((q1 >> 16) & 0xFFu) - centre;
+    const float w7 = (float)((q1 >> 24) & 0xFFu) - centre;
+    const int col = tj * 16 + half * 8;
+    const float* x0 = x_f32 + (size_t)t0 * K + col;
+    acc0 += w0 * x0[0] + w1 * x0[1] + w2 * x0[2] + w3 * x0[3]
+          + w4 * x0[4] + w5 * x0[5] + w6 * x0[6] + w7 * x0[7];
+    if (tm_cnt > 1) {
+      const float* x1 = x0 + K;
+      acc1 += w0 * x1[0] + w1 * x1[1] + w2 * x1[2] + w3 * x1[3]
+            + w4 * x1[4] + w5 * x1[5] + w6 * x1[6] + w7 * x1[7];
+    }
+    if (tm_cnt > 2) {
+      const float* x2 = x0 + 2 * K;
+      acc2 += w0 * x2[0] + w1 * x2[1] + w2 * x2[2] + w3 * x2[3]
+            + w4 * x2[4] + w5 * x2[5] + w6 * x2[6] + w7 * x2[7];
+    }
+    if (tm_cnt > 3) {
+      const float* x3 = x0 + 3 * K;
+      acc3 += w0 * x3[0] + w1 * x3[1] + w2 * x3[2] + w3 * x3[3]
+            + w4 * x3[4] + w5 * x3[5] + w6 * x3[6] + w7 * x3[7];
+    }
+  }
+
+  acc0 += __shfl_xor(acc0, 1, 32);
+  if (tm_cnt > 1) acc1 += __shfl_xor(acc1, 1, 32);
+  if (tm_cnt > 2) acc2 += __shfl_xor(acc2, 1, 32);
+  if (tm_cnt > 3) acc3 += __shfl_xor(acc3, 1, 32);
+
+  __shared__ float wacc[4][4][16];
+  if (half == 0) {
+    wacc[0][wave][r] = acc0;
+    if (tm_cnt > 1) wacc[1][wave][r] = acc1;
+    if (tm_cnt > 2) wacc[2][wave][r] = acc2;
+    if (tm_cnt > 3) wacc[3][wave][r] = acc3;
+  }
+  __syncthreads();
+
+  if (tid < 16) {
+    const int gr = ti * 16 + tid;
+    const float sc = unit * s_row[gr];
+    const float sum0 = wacc[0][0][tid] + wacc[0][1][tid] + wacc[0][2][tid] + wacc[0][3][tid];
+    y_f32[(size_t)t0 * N + gr] = sum0 * sc;
+    if (tm_cnt > 1) {
+      const float sum1 = wacc[1][0][tid] + wacc[1][1][tid] + wacc[1][2][tid] + wacc[1][3][tid];
+      y_f32[(size_t)(t0 + 1) * N + gr] = sum1 * sc;
+    }
+    if (tm_cnt > 2) {
+      const float sum2 = wacc[2][0][tid] + wacc[2][1][tid] + wacc[2][2][tid] + wacc[2][3][tid];
+      y_f32[(size_t)(t0 + 2) * N + gr] = sum2 * sc;
+    }
+    if (tm_cnt > 3) {
+      const float sum3 = wacc[3][0][tid] + wacc[3][1][tid] + wacc[3][2][tid] + wacc[3][3][tid];
+      y_f32[(size_t)(t0 + 3) * N + gr] = sum3 * sc;
+    }
   }
 }
 
@@ -1060,19 +1333,20 @@ extern "C" __global__ __launch_bounds__(64) void nc_moe_filter_local(
 }
 
 // Per-expert descriptor table packed into parallel arrays indexed by local expert e in 0..255:
-//   streams_ptrs[e]: u64 device addr of FITQ packed streams
-//   srow_ptrs[e]:    u64 device addr of f16 s_row[N]
-//   units[e]:        f32 FITQ unit
-//   codes[e]:        i32 (3 = t3p5, 4 = t4)
+//   streams_ptrs[e]: u64 device addr of FITQ packed streams (or plain8 u8 if code == 7)
+//   srow_ptrs[e]:    u64 device addr of f32 s_row[N]
+//   units[e]:        f32 FITQ unit (1.0 for plain8)
+//   codes[e]:        i32 (FitqCode discriminant: 0..6 v1, 10..24 v2, 7 = plain8)
 //
-// Native FITQ gate_up GEMV for NemoChonk experts: [4096, 768] (t3p5 or t4).
+// Native FITQ 1.0 + 2.0 gate_up GEMV for NemoChonk experts: [4096, 768] (all codes + input_major).
 // Grid: (256, max_active, 1), Block: 128 (4 waves; each block computes 16 rows for 1 active pair).
 extern "C" __global__ __launch_bounds__(128) void nc_fitq_expert_gate_up_f32(
     const float* __restrict__ x_rot_f32,
     const u64* __restrict__ streams_ptrs, const u64* __restrict__ srow_ptrs,
     const float* __restrict__ units, const int* __restrict__ codes,
     const int* __restrict__ act_tok, const int* __restrict__ act_exp,
-    const int* __restrict__ act_cnt, float* __restrict__ y_rot_f32) {
+    const int* __restrict__ act_cnt, float* __restrict__ y_rot_f32,
+    int input_major) {
   const int pair = blockIdx.y;
   if (pair >= act_cnt[0]) return;
   const int ti = blockIdx.x;  // 0..255 (16 rows each -> 4096)
@@ -1092,30 +1366,47 @@ extern "C" __global__ __launch_bounds__(128) void nc_fitq_expert_gate_up_f32(
 
   const int e = act_exp[pair];
   const u32* streams = (const u32*)(uintptr_t)streams_ptrs[e];
-  const _Float16* s_row = (const _Float16*)(uintptr_t)srow_ptrs[e];
+  const float* s_row = (const float*)(uintptr_t)srow_ptrs[e];
   const float unit = units[e];
   const int code = codes[e];
-  const int tile_words = (code == 3) ? 28 : 32;
-  const float centre = (code == 3) ? 21.0f : 28.5f;
-
   const int t0 = 4 * r + 2 * half;
   const int t1 = t0 + 1;
 
   float acc = 0.0f;
-  // 48 K-tiles of 16 cover K=768.
-  for (int tj = wave; tj < 48; tj += 4) {
-    const u32* tw = streams + (size_t)(ti * 48 + tj) * tile_words;
-    const u32 q0 = (code == 3) ? decode_t3p5_step(tw, t0) : decode_t4_step(tw, t0);
-    const u32 q1 = (code == 3) ? decode_t3p5_step(tw, t1) : decode_t4_step(tw, t1);
-    const int c0 = tj * 16 + half * 8;
-    acc += ((float)(q0 & 0xFFu) - centre) * sx[c0 + 0];
-    acc += ((float)((q0 >> 8) & 0xFFu) - centre) * sx[c0 + 1];
-    acc += ((float)((q0 >> 16) & 0xFFu) - centre) * sx[c0 + 2];
-    acc += ((float)((q0 >> 24) & 0xFFu) - centre) * sx[c0 + 3];
-    acc += ((float)(q1 & 0xFFu) - centre) * sx[c0 + 4];
-    acc += ((float)((q1 >> 8) & 0xFFu) - centre) * sx[c0 + 5];
-    acc += ((float)((q1 >> 16) & 0xFFu) - centre) * sx[c0 + 6];
-    acc += ((float)((q1 >> 24) & 0xFFu) - centre) * sx[c0 + 7];
+  if (code == 7) {
+    // Plain8 row-major u8 [4096, 768].
+    const u8* w_row = (const u8*)streams + (size_t)(ti * 16 + r) * 768;
+    for (int tj = wave; tj < 48; tj += 4) {
+      const int c0 = tj * 16 + half * 8;
+      const uint2 w2 = *reinterpret_cast<const uint2*>(w_row + c0);
+      acc += ((float)(w2.x & 0xFFu) - 128.0f) * sx[c0 + 0];
+      acc += ((float)((w2.x >> 8) & 0xFFu) - 128.0f) * sx[c0 + 1];
+      acc += ((float)((w2.x >> 16) & 0xFFu) - 128.0f) * sx[c0 + 2];
+      acc += ((float)((w2.x >> 24) & 0xFFu) - 128.0f) * sx[c0 + 3];
+      acc += ((float)(w2.y & 0xFFu) - 128.0f) * sx[c0 + 4];
+      acc += ((float)((w2.y >> 8) & 0xFFu) - 128.0f) * sx[c0 + 5];
+      acc += ((float)((w2.y >> 16) & 0xFFu) - 128.0f) * sx[c0 + 6];
+      acc += ((float)((w2.y >> 24) & 0xFFu) - 128.0f) * sx[c0 + 7];
+    }
+  } else {
+    const int tile_words = fitq_tile_words(code);
+    const float centre = fitq_centre(code);
+    // 48 K-tiles of 16 cover K=768, 256 N-tiles of 16 cover N=4096.
+    for (int tj = wave; tj < 48; tj += 4) {
+      const size_t tile_idx = input_major ? ((size_t)tj * 256 + ti) : ((size_t)ti * 48 + tj);
+      const u32* tw = streams + tile_idx * tile_words;
+      const u32 q0 = decode_fitq_step(tw, code, t0);
+      const u32 q1 = decode_fitq_step(tw, code, t1);
+      const int c0 = tj * 16 + half * 8;
+      acc += ((float)(q0 & 0xFFu) - centre) * sx[c0 + 0];
+      acc += ((float)((q0 >> 8) & 0xFFu) - centre) * sx[c0 + 1];
+      acc += ((float)((q0 >> 16) & 0xFFu) - centre) * sx[c0 + 2];
+      acc += ((float)((q0 >> 24) & 0xFFu) - centre) * sx[c0 + 3];
+      acc += ((float)(q1 & 0xFFu) - centre) * sx[c0 + 4];
+      acc += ((float)((q1 >> 8) & 0xFFu) - centre) * sx[c0 + 5];
+      acc += ((float)((q1 >> 16) & 0xFFu) - centre) * sx[c0 + 6];
+      acc += ((float)((q1 >> 24) & 0xFFu) - centre) * sx[c0 + 7];
+    }
   }
 
   // Combine half=0 and half=1 for row r.
@@ -1126,20 +1417,20 @@ extern "C" __global__ __launch_bounds__(128) void nc_fitq_expert_gate_up_f32(
   if (tid < 16) {
     const float sum = wacc[0][tid] + wacc[1][tid] + wacc[2][tid] + wacc[3][tid];
     const int gr = ti * 16 + tid;
-    y_rot_f32[(size_t)pair * 4096 + gr] = (sum * unit) * (float)s_row[gr];
+    y_rot_f32[(size_t)pair * 4096 + gr] = (sum * unit) * s_row[gr];
   }
 }
 
-// Fused MoE mid-stage per active pair:
-//   1. Inverse H_128 + gate_up.out_signs on 8 blocks of 128 inside each 1024-wide chunk
+// Fused MoE mid-stage per active pair (generalized gu_rot_out in {1,128,256,512,1024} and dn_rot_in in {1,128,256,512,1024}):
+//   1. If gu_rot_out > 1: inverse H_{gu_rot_out} + gate_up.out_signs inside each 1024-wide chunk
 //   2. act = sqrelu_clamp_f32(val, clamp_limit)
-//   3. Multiply by down.in_signs + forward H_1024 on the 1024-wide chunk -> mid_rot_f32[pair, 4096]
+//   3. If dn_rot_in > 1: multiply by down.in_signs + forward H_{dn_rot_in} -> mid_rot_f32[pair, 4096]
 // Grid: (4, max_active, 1), Block: 256.
 extern "C" __global__ __launch_bounds__(256) void nc_moe_mid_had_act_had_f32(
     const float* __restrict__ y_rot_f32,
     const u64* __restrict__ gu_out_signs_ptrs, const u64* __restrict__ dn_in_signs_ptrs,
     const int* __restrict__ act_exp, const int* __restrict__ act_cnt,
-    float* __restrict__ mid_rot_f32, float clamp_limit) {
+    float* __restrict__ mid_rot_f32, float clamp_limit, int gu_rot_out, int dn_rot_in) {
   const int pair = blockIdx.y;
   if (pair >= act_cnt[0]) return;
   const int chunk = blockIdx.x;  // 0..3 -> 1024 elements each
@@ -1151,49 +1442,65 @@ extern "C" __global__ __launch_bounds__(256) void nc_moe_mid_had_act_had_f32(
   for (int i = tid; i < 1024; i += 256) sm[i] = src[i];
   __syncthreads();
 
-  // Stage A: 8 independent H_128 transforms inside sm[0..1023] (h = 1, 2, 4, 8, 16, 32, 64).
-  for (int h = 1; h < 128; h <<= 1) {
-    for (int pair_i = tid; pair_i < 512; pair_i += 256) {
-      const int bi = (pair_i / h) * (h << 1);
-      const int j = pair_i % h;
-      const float a = sm[bi + j];
-      const float b = sm[bi + j + h];
-      sm[bi + j] = a + b;
-      sm[bi + j + h] = a - b;
+  // Stage A: independent H_{gu_rot_out} transforms inside sm[0..1023].
+  if (gu_rot_out > 1) {
+    for (int h = 1; h < gu_rot_out; h <<= 1) {
+      for (int pair_i = tid; pair_i < 512; pair_i += 256) {
+        const int bi = (pair_i / h) * (h << 1);
+        const int j = pair_i % h;
+        const float a = sm[bi + j];
+        const float b = sm[bi + j + h];
+        sm[bi + j] = a + b;
+        sm[bi + j + h] = a - b;
+      }
+      __syncthreads();
     }
-    __syncthreads();
   }
 
   const int e = act_exp[pair];
-  const u8* gu_out_sg = (const u8*)(uintptr_t)gu_out_signs_ptrs[e];
-  const u8* dn_in_sg = (const u8*)(uintptr_t)dn_in_signs_ptrs[e];
-  const float inv128 = 0.08838834764831845f;
+  const u8* gu_out_sg = (gu_rot_out > 1) ? (const u8*)(uintptr_t)gu_out_signs_ptrs[e] : nullptr;
+  const u8* dn_in_sg = (dn_rot_in > 1) ? (const u8*)(uintptr_t)dn_in_signs_ptrs[e] : nullptr;
+  const float inv_out = (gu_rot_out > 1) ? rsqrtf((float)gu_rot_out) : 1.0f;
 
   // Stage B: scale + gu_out_signs + sqrelu_clamp + dn_in_signs.
   for (int i = tid; i < 1024; i += 256) {
-    const float v = sm[i] * inv128 * sign_bit(gu_out_sg, base + i);
-    const float a = sqrelu_clamp_f32(v, clamp_limit);
-    sm[i] = a * sign_bit(dn_in_sg, base + i);
+    float v = sm[i] * inv_out;
+    if (gu_out_sg != nullptr) v *= sign_bit(gu_out_sg, base + i);
+    float a = sqrelu_clamp_f32(v, clamp_limit);
+    if (dn_in_sg != nullptr) a *= sign_bit(dn_in_sg, base + i);
+    sm[i] = a;
   }
   __syncthreads();
 
-  // Stage C: forward H_1024 across sm[0..1023].
-  fwht_smem(sm, 1024, tid, 256);
-  const float inv1024 = 0.03125f;
+  // Stage C: forward H_{dn_rot_in} across sm[0..1023].
+  if (dn_rot_in > 1) {
+    for (int h = 1; h < dn_rot_in; h <<= 1) {
+      for (int pair_i = tid; pair_i < 512; pair_i += 256) {
+        const int bi = (pair_i / h) * (h << 1);
+        const int j = pair_i % h;
+        const float a = sm[bi + j];
+        const float b = sm[bi + j + h];
+        sm[bi + j] = a + b;
+        sm[bi + j + h] = a - b;
+      }
+      __syncthreads();
+    }
+  }
+  const float inv_in = (dn_rot_in > 1) ? rsqrtf((float)dn_rot_in) : 1.0f;
   float* dst = mid_rot_f32 + (size_t)pair * 4096 + base;
   for (int i = tid; i < 1024; i += 256) {
-    dst[i] = sm[i] * inv1024;
+    dst[i] = sm[i] * inv_in;
   }
 }
 
-// Native FITQ down GEMV for NemoChonk experts: [768, 4096] (t4 or t3p5).
+// Native FITQ 1.0 + 2.0 down GEMV for NemoChonk experts: [768, 4096] (all codes + input_major).
 // Grid: (48, max_active, 1), Block: 256 (8 waves; each block computes 16 rows for 1 active pair).
 extern "C" __global__ __launch_bounds__(256) void nc_fitq_expert_down_f32(
     const float* __restrict__ mid_rot_f32,
     const u64* __restrict__ streams_ptrs, const u64* __restrict__ srow_ptrs,
     const float* __restrict__ units, const int* __restrict__ codes,
     const int* __restrict__ act_exp, const int* __restrict__ act_cnt,
-    float* __restrict__ dn_rot_f32) {
+    float* __restrict__ dn_rot_f32, int input_major) {
   const int pair = blockIdx.y;
   if (pair >= act_cnt[0]) return;
   const int ti = blockIdx.x;  // 0..47 (16 rows each -> 768)
@@ -1207,31 +1514,49 @@ extern "C" __global__ __launch_bounds__(256) void nc_fitq_expert_down_f32(
 
   const int e = act_exp[pair];
   const u32* streams = (const u32*)(uintptr_t)streams_ptrs[e];
-  const _Float16* s_row = (const _Float16*)(uintptr_t)srow_ptrs[e];
+  const float* s_row = (const float*)(uintptr_t)srow_ptrs[e];
   const float unit = units[e];
   const int code = codes[e];
-  const int tile_words = (code == 3) ? 28 : 32;
-  const float centre = (code == 3) ? 21.0f : 28.5f;
-
   const float* mrow = mid_rot_f32 + (size_t)pair * 4096;
   const int t0 = 4 * r + 2 * half;
   const int t1 = t0 + 1;
 
   float acc = 0.0f;
-  // 256 K-tiles of 16 cover K=4096.
-  for (int tj = wave; tj < 256; tj += 8) {
-    const u32* tw = streams + (size_t)(ti * 256 + tj) * tile_words;
-    const u32 q0 = (code == 3) ? decode_t3p5_step(tw, t0) : decode_t4_step(tw, t0);
-    const u32 q1 = (code == 3) ? decode_t3p5_step(tw, t1) : decode_t4_step(tw, t1);
-    const float* xp = mrow + tj * 16 + half * 8;
-    acc += ((float)(q0 & 0xFFu) - centre) * xp[0];
-    acc += ((float)((q0 >> 8) & 0xFFu) - centre) * xp[1];
-    acc += ((float)((q0 >> 16) & 0xFFu) - centre) * xp[2];
-    acc += ((float)((q0 >> 24) & 0xFFu) - centre) * xp[3];
-    acc += ((float)(q1 & 0xFFu) - centre) * xp[4];
-    acc += ((float)((q1 >> 8) & 0xFFu) - centre) * xp[5];
-    acc += ((float)((q1 >> 16) & 0xFFu) - centre) * xp[6];
-    acc += ((float)((q1 >> 24) & 0xFFu) - centre) * xp[7];
+  if (code == 7) {
+    // Plain8 row-major u8 [768, 4096].
+    const u8* w_row = (const u8*)streams + (size_t)(ti * 16 + r) * 4096;
+    for (int tj = wave; tj < 256; tj += 8) {
+      const int c0 = tj * 16 + half * 8;
+      const uint2 w2 = *reinterpret_cast<const uint2*>(w_row + c0);
+      const float* xp = mrow + c0;
+      acc += ((float)(w2.x & 0xFFu) - 128.0f) * xp[0];
+      acc += ((float)((w2.x >> 8) & 0xFFu) - 128.0f) * xp[1];
+      acc += ((float)((w2.x >> 16) & 0xFFu) - 128.0f) * xp[2];
+      acc += ((float)((w2.x >> 24) & 0xFFu) - 128.0f) * xp[3];
+      acc += ((float)(w2.y & 0xFFu) - 128.0f) * xp[4];
+      acc += ((float)((w2.y >> 8) & 0xFFu) - 128.0f) * xp[5];
+      acc += ((float)((w2.y >> 16) & 0xFFu) - 128.0f) * xp[6];
+      acc += ((float)((w2.y >> 24) & 0xFFu) - 128.0f) * xp[7];
+    }
+  } else {
+    const int tile_words = fitq_tile_words(code);
+    const float centre = fitq_centre(code);
+    // 256 K-tiles of 16 cover K=4096, 48 N-tiles of 16 cover N=768.
+    for (int tj = wave; tj < 256; tj += 8) {
+      const size_t tile_idx = input_major ? ((size_t)tj * 48 + ti) : ((size_t)ti * 256 + tj);
+      const u32* tw = streams + tile_idx * tile_words;
+      const u32 q0 = decode_fitq_step(tw, code, t0);
+      const u32 q1 = decode_fitq_step(tw, code, t1);
+      const float* xp = mrow + tj * 16 + half * 8;
+      acc += ((float)(q0 & 0xFFu) - centre) * xp[0];
+      acc += ((float)((q0 >> 8) & 0xFFu) - centre) * xp[1];
+      acc += ((float)((q0 >> 16) & 0xFFu) - centre) * xp[2];
+      acc += ((float)((q0 >> 24) & 0xFFu) - centre) * xp[3];
+      acc += ((float)(q1 & 0xFFu) - centre) * xp[4];
+      acc += ((float)((q1 >> 8) & 0xFFu) - centre) * xp[5];
+      acc += ((float)((q1 >> 16) & 0xFFu) - centre) * xp[6];
+      acc += ((float)((q1 >> 24) & 0xFFu) - centre) * xp[7];
+    }
   }
 
   acc += __shfl_xor(acc, 1, 32);
@@ -1243,32 +1568,120 @@ extern "C" __global__ __launch_bounds__(256) void nc_fitq_expert_down_f32(
 #pragma unroll
     for (int w = 0; w < 8; ++w) sum += wacc[w][tid];
     const int gr = ti * 16 + tid;
-    dn_rot_f32[(size_t)pair * 768 + gr] = (sum * unit) * (float)s_row[gr];
+    dn_rot_f32[(size_t)pair * 768 + gr] = (sum * unit) * s_row[gr];
   }
 }
 
-// Inverse H_128 + dn_out_signs + weighted atomicAdd into latent_sum_f32[M, 768].
-// Grid: (6, max_active, 1), Block: 128.
+// Inverse H_{dn_rot_out} + dn_out_signs + weighted atomicAdd into latent_sum_f32[M, 768].
+// Supports dn_rot_out in {1, 128, 256}.
+// Grid: (768 / max(dn_rot_out, 128), max_active, 1), Block: 128.
 extern "C" __global__ __launch_bounds__(128) void nc_moe_down_had_accum_f32(
     const float* __restrict__ dn_rot_f32, const u64* __restrict__ dn_out_signs_ptrs,
     const int* __restrict__ act_tok, const int* __restrict__ act_exp,
     const float* __restrict__ act_w, const int* __restrict__ act_cnt,
-    float* __restrict__ latent_sum_f32) {
+    float* __restrict__ latent_sum_f32, int dn_rot_out) {
   const int pair = blockIdx.y;
   if (pair >= act_cnt[0]) return;
-  const int blk = blockIdx.x;  // 0..5 (6 x 128 = 768)
-  const int base = blk * 128;
+  const int blk = blockIdx.x;
   const int tid = threadIdx.x;
+  const int tok = act_tok[pair];
+  const float w = act_w[pair];
 
-  __shared__ float sm[128];
-  sm[tid] = dn_rot_f32[(size_t)pair * 768 + base + tid];
+  if (dn_rot_out <= 1) {
+    const int c = blk * 128 + tid;
+    if (c < 768) {
+      atomicAdd(&latent_sum_f32[(size_t)tok * 768 + c], dn_rot_f32[(size_t)pair * 768 + c] * w);
+    }
+    return;
+  }
+
+  __shared__ float sm[256];
+  const int base = blk * dn_rot_out;
+  for (int i = tid; i < dn_rot_out; i += 128) {
+    sm[i] = dn_rot_f32[(size_t)pair * 768 + base + i];
+  }
   __syncthreads();
-  fwht_smem(sm, 128, tid, 128);
+  fwht_smem(sm, dn_rot_out, tid, 128);
 
   const int e = act_exp[pair];
   const u8* out_sg = (const u8*)(uintptr_t)dn_out_signs_ptrs[e];
-  const float inv128 = 0.08838834764831845f;
-  const float v = sm[tid] * inv128 * sign_bit(out_sg, base + tid) * act_w[pair];
-  const int tok = act_tok[pair];
-  atomicAdd(&latent_sum_f32[(size_t)tok * 768 + base + tid], v);
+  const float inv = rsqrtf((float)dn_rot_out);
+  for (int i = tid; i < dn_rot_out; i += 128) {
+    const float v = sm[i] * inv * sign_bit(out_sg, base + i) * w;
+    atomicAdd(&latent_sum_f32[(size_t)tok * 768 + base + i], v);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 6. DFlash2 helper: fast exact top-K (K <= 32) over F32 logits [rows, width]
+// -----------------------------------------------------------------------------
+
+__device__ __forceinline__ bool nc_top_better(float av, int ai, float bv, int bi) {
+  return av > bv || (av == bv && ai < bi);
+}
+
+// Grid: (rows, 1, 1), Block: 256 (8 waves cooperatively find exact top-K with lowest-id tie-break).
+extern "C" __global__ __launch_bounds__(256) void nc_top32_f32(
+    const float* __restrict__ logits, float* __restrict__ values,
+    long* __restrict__ indices, int rows, int width, int k) {
+  const int row = blockIdx.x;
+  if (row >= rows || k <= 0 || k > 32) return;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  __shared__ float wv[8];
+  __shared__ int wi[8];
+  __shared__ float sh_prev_v;
+  __shared__ int sh_prev_i;
+
+  const float* lrow = logits + (size_t)row * width;
+  if (tid == 0) {
+    sh_prev_v = 0.0f;
+    sh_prev_i = -1;
+  }
+  __syncthreads();
+
+  for (int pass = 0; pass < k; ++pass) {
+    const float prev_v = sh_prev_v;
+    const int prev_i = sh_prev_i;
+    float best_v = -INFINITY;
+    int best_i = 0x7FFFFFFF;
+    for (int i = tid; i < width; i += 256) {
+      const float v = lrow[i];
+      if (pass > 0 && !(v < prev_v || (v == prev_v && i > prev_i))) continue;
+      if (nc_top_better(v, i, best_v, best_i)) {
+        best_v = v;
+        best_i = i;
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor(best_v, off, 32);
+      const int oi = __shfl_xor(best_i, off, 32);
+      if (nc_top_better(ov, oi, best_v, best_i)) {
+        best_v = ov;
+        best_i = oi;
+      }
+    }
+    if (lane == 0) {
+      wv[wave] = best_v;
+      wi[wave] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float gv = -INFINITY;
+      int gi = 0x7FFFFFFF;
+      for (int w = 0; w < 8; ++w) {
+        if (nc_top_better(wv[w], wi[w], gv, gi)) {
+          gv = wv[w];
+          gi = wi[w];
+        }
+      }
+      values[(size_t)row * k + pass] = gv;
+      indices[(size_t)row * k + pass] = (long)gi;
+      sh_prev_v = gv;
+      sh_prev_i = gi;
+    }
+    __syncthreads();
+  }
 }

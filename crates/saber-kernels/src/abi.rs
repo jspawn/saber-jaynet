@@ -4629,11 +4629,23 @@ pub const SIG_NC_HAD_SIGN_OUT: &[SigArg] = &[
 pub const SIG_NC_PLAIN8_GEMM: &[SigArg] = &[
     p("x_f32", 4),
     p("w_u8", 1),
-    p("s_row", 2),
+    p("s_row", 4),
     p("y_f32", 4),
     a("m", I32),
     a("n", I32),
     a("k", I32),
+];
+pub const SIG_NC_PACKED_GEMM: &[SigArg] = &[
+    p("x_f32", 4),
+    p("streams", 4),
+    p("s_row", 4),
+    p("y_f32", 4),
+    a("m", I32),
+    a("n", I32),
+    a("k", I32),
+    a("unit", F32),
+    a("code", I32),
+    a("input_major", I32),
 ];
 pub const SIG_NC_BF16_GEMM_BF16: &[SigArg] = &[
     p("x_bf16", 2),
@@ -4749,6 +4761,7 @@ pub const SIG_NC_FITQ_GATE_UP: &[SigArg] = &[
     p("act_exp", 4),
     p("act_cnt", 4),
     p("y_rot_f32", 4),
+    a("input_major", I32),
 ];
 pub const SIG_NC_MOE_MID_HAD: &[SigArg] = &[
     p("y_rot_f32", 4),
@@ -4758,6 +4771,8 @@ pub const SIG_NC_MOE_MID_HAD: &[SigArg] = &[
     p("act_cnt", 4),
     p("mid_rot_f32", 4),
     a("clamp_limit", F32),
+    a("gu_rot_out", I32),
+    a("dn_rot_in", I32),
 ];
 pub const SIG_NC_FITQ_DOWN: &[SigArg] = &[
     p("mid_rot_f32", 4),
@@ -4768,6 +4783,7 @@ pub const SIG_NC_FITQ_DOWN: &[SigArg] = &[
     p("act_exp", 4),
     p("act_cnt", 4),
     p("dn_rot_f32", 4),
+    a("input_major", I32),
 ];
 pub const SIG_NC_MOE_DOWN_ACCUM: &[SigArg] = &[
     p("dn_rot_f32", 4),
@@ -4777,6 +4793,15 @@ pub const SIG_NC_MOE_DOWN_ACCUM: &[SigArg] = &[
     p("act_w", 4),
     p("act_cnt", 4),
     p("latent_sum_f32", 4),
+    a("dn_rot_out", I32),
+];
+pub const SIG_NC_TOP32_F32: &[SigArg] = &[
+    p("logits", 4),
+    p("values", 4),
+    p("indices", 8),
+    a("rows", I32),
+    a("width", I32),
+    a("k", I32),
 ];
 
 pub const SIG_RIPPLE_RMSNORM: &[SigArg] = &[
@@ -7536,6 +7561,8 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_NC_HAD_SIGN_OUT
     } else if kernel == "nc_plain8_gemm_f32" {
         SIG_NC_PLAIN8_GEMM
+    } else if kernel == "nc_packed_gemm_f32" {
+        SIG_NC_PACKED_GEMM
     } else if kernel == "nc_bf16_gemm_bf16" {
         SIG_NC_BF16_GEMM_BF16
     } else if kernel == "nc_bf16_gemm_f32" {
@@ -7564,6 +7591,8 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_NC_FITQ_DOWN
     } else if kernel == "nc_moe_down_had_accum_f32" {
         SIG_NC_MOE_DOWN_ACCUM
+    } else if kernel == "nc_top32_f32" {
+        SIG_NC_TOP32_F32
     } else if kernel.starts_with("dflash_gemm_a8w8") {
         SIG_DFLASH_GEMM
     } else if kernel.starts_with("dflash_selector_walk") {

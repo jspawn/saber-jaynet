@@ -56,7 +56,15 @@ pub enum FfnKind {
 /// One logical block in the 40-layer NemoChonk stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockSpec {
+    /// Logical grouped block index (`0..40`).
     pub index: usize,
+    /// 0-based sublayer index of the mixer in the 72-entry `hybrid_layer_pattern` / `sublayer_types`.
+    pub mixer_sublayer: usize,
+    /// 0-based sublayer index of the FFN in the 72-entry pattern:
+    /// `Some(mixer_sublayer + 1)` for `Dense` (`feed_forward`), `Some(mixer_sublayer)` for `Moe`
+    /// (Morrowmake/Mistral consolidated checkpoints place routed MoE weights under the mixer's index),
+    /// and `None` for mixer-only blocks.
+    pub ffn_sublayer: Option<usize>,
     pub mixer: MixerKind,
     pub ffn: FfnKind,
 }
@@ -101,12 +109,14 @@ pub struct NemoChonkConfig {
     pub blocks: Vec<BlockSpec>,
 }
 
-/// Parse `hybrid_layer_pattern` (e.g. `"M-M-M*EM..."`) into grouped `[M*][-E]?` blocks.
+/// Parse `hybrid_layer_pattern` (e.g. `"M-M-M*EM..."`) into grouped `[M*][-E]?` blocks,
+/// recording both the 40-block `index` and the 72-sublayer `mixer_sublayer` / `ffn_sublayer` IDs.
 pub fn parse_layer_pattern(pattern: &str) -> Result<Vec<BlockSpec>, ModelError> {
     let bytes = pattern.as_bytes();
     let mut i = 0;
     let mut blocks = Vec::new();
     while i < bytes.len() {
+        let mixer_sublayer = i;
         let mixer = match bytes[i] {
             b'M' => MixerKind::Gdp,
             b'*' => MixerKind::Dsa,
@@ -118,23 +128,27 @@ pub fn parse_layer_pattern(pattern: &str) -> Result<Vec<BlockSpec>, ModelError> 
             }
         };
         i += 1;
-        let ffn = if i < bytes.len() {
+        let (ffn, ffn_sublayer) = if i < bytes.len() {
             match bytes[i] {
                 b'-' => {
+                    let sub = i;
                     i += 1;
-                    FfnKind::Dense
+                    (FfnKind::Dense, Some(sub))
                 }
                 b'E' => {
                     i += 1;
-                    FfnKind::Moe
+                    // Consolidated Mistral / FITQ 2.0 checkpoints merge MoE under the mixer's sublayer index.
+                    (FfnKind::Moe, Some(mixer_sublayer))
                 }
-                _ => FfnKind::None,
+                _ => (FfnKind::None, None),
             }
         } else {
-            FfnKind::None
+            (FfnKind::None, None)
         };
         blocks.push(BlockSpec {
             index: blocks.len(),
+            mixer_sublayer,
+            ffn_sublayer,
             mixer,
             ffn,
         });
@@ -143,6 +157,159 @@ pub fn parse_layer_pattern(pattern: &str) -> Result<Vec<BlockSpec>, ModelError> 
         return Err(ModelError::Config("empty hybrid_layer_pattern".into()));
     }
     Ok(blocks)
+}
+
+/// Reconstruct `hybrid_layer_pattern` from FITQ 2.0 `sublayer_types` (`nemochonk.py::config_from_params`).
+pub fn pattern_from_sublayer_types(types: &[Value]) -> Result<String, ModelError> {
+    let mut pat = String::with_capacity(types.len());
+    for (idx, v) in types.iter().enumerate() {
+        let s = v
+            .as_str()
+            .ok_or_else(|| ModelError::Config(format!("sublayer_types[{idx}] not a string")))?;
+        match s {
+            "linear_attention" => pat.push('M'),
+            "indexed_attention" => pat.push('*'),
+            "feed_forward" => pat.push('-'),
+            "merged_experts" => pat.push('E'),
+            other => {
+                return Err(ModelError::Config(format!(
+                    "unknown sublayer_types[{idx}] = '{other}'"
+                )));
+            }
+        }
+    }
+    Ok(pat)
+}
+
+/// Configuration for `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` (Arch A DFlash2 drafter).
+#[derive(Debug, Clone)]
+pub struct NemoChonkDflash2Config {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f64,
+    pub sliding_window: usize,
+    pub vocab_size: usize,
+    pub block_size: usize,
+    pub mask_token_id: u32,
+    pub num_target_layers: usize,
+    pub target_layer_ids: Vec<usize>,
+    pub tap_mode: String,
+    pub conv_kernel_size: usize,
+    pub conv_group_size: usize,
+    pub selector_rank: usize,
+    pub selector_top_k: usize,
+}
+
+impl NemoChonkDflash2Config {
+    /// Parse a DFlash2 `config.json` (either standalone HF folder or embedded in FITQ 2.0 `meta.drafter.source.config`).
+    pub fn from_json(v: &Value) -> Result<Self, ModelError> {
+        let req_usize = |obj: &Value, k: &str| -> Result<usize, ModelError> {
+            obj.get(k)
+                .and_then(Value::as_u64)
+                .map(|x| x as usize)
+                .ok_or_else(|| ModelError::Config(format!("dflash2 config missing {k}")))
+        };
+        let df = v
+            .get("dflash_config")
+            .ok_or_else(|| ModelError::Config("dflash2 config missing dflash_config".into()))?;
+        let target_layer_ids: Vec<usize> = df
+            .get("target_layer_ids")
+            .and_then(Value::as_array)
+            .ok_or_else(|| ModelError::Config("dflash2 config missing target_layer_ids".into()))?
+            .iter()
+            .map(|x| {
+                x.as_u64()
+                    .map(|u| u as usize)
+                    .ok_or_else(|| ModelError::Config("non-u64 target_layer_ids".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let rope_theta = v
+            .pointer("/rope_parameters/rope_theta")
+            .or_else(|| v.get("rope_theta"))
+            .and_then(Value::as_f64)
+            .unwrap_or(10_000.0);
+        let sliding_window = v
+            .get("sliding_window")
+            .and_then(Value::as_u64)
+            .unwrap_or(2048) as usize;
+        let conv_kernel_size = df
+            .get("conv_kernel_size")
+            .and_then(Value::as_u64)
+            .unwrap_or(2) as usize;
+        let conv_group_size = df
+            .get("conv_group_size")
+            .and_then(Value::as_u64)
+            .unwrap_or(16) as usize;
+        let selector_rank = df
+            .get("selector_rank")
+            .and_then(Value::as_u64)
+            .unwrap_or(256) as usize;
+        let selector_top_k = df
+            .get("selector_top_k")
+            .and_then(Value::as_u64)
+            .unwrap_or(32) as usize;
+        let tap_mode = df
+            .get("tap_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("readout")
+            .to_owned();
+        Ok(Self {
+            hidden_size: req_usize(v, "hidden_size")?,
+            intermediate_size: req_usize(v, "intermediate_size")?,
+            num_hidden_layers: req_usize(v, "num_hidden_layers")?,
+            num_attention_heads: req_usize(v, "num_attention_heads")?,
+            num_key_value_heads: req_usize(v, "num_key_value_heads")?,
+            head_dim: req_usize(v, "head_dim")?,
+            rms_norm_eps: v
+                .get("rms_norm_eps")
+                .and_then(Value::as_f64)
+                .unwrap_or(1e-6) as f32,
+            rope_theta,
+            sliding_window,
+            vocab_size: req_usize(v, "vocab_size")?,
+            block_size: df.get("block_size").and_then(Value::as_u64).unwrap_or(16) as usize,
+            mask_token_id: df
+                .get("mask_token_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(999) as u32,
+            num_target_layers: df
+                .get("num_target_layers")
+                .and_then(Value::as_u64)
+                .unwrap_or(72) as usize,
+            target_layer_ids,
+            tap_mode,
+            conv_kernel_size,
+            conv_group_size,
+            selector_rank,
+            selector_top_k,
+        })
+    }
+
+    /// Load from a drafter directory (`config.json`, or FITQ 2.0 `fitq_manifest.json`'s `meta.drafter.source.config`).
+    pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, ModelError> {
+        let dir = dir.as_ref();
+        let cfg_p = dir.join("config.json");
+        if cfg_p.is_file() {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_p)?)?;
+            return Self::from_json(&v);
+        }
+        let man_p = dir.join("fitq_manifest.json");
+        if man_p.is_file() {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&man_p)?)?;
+            if let Some(src_cfg) = v.pointer("/meta/drafter/source/config") {
+                return Self::from_json(src_cfg);
+            }
+        }
+        Err(ModelError::Config(format!(
+            "no config.json or fitq_manifest.json drafter config in {}",
+            dir.display()
+        )))
+    }
 }
 
 impl NemoChonkConfig {
@@ -232,65 +399,95 @@ impl NemoChonkConfig {
         })
     }
 
-    /// Parse HF-style `config.json` (with nested `text_config`).
+    /// Parse HF-style `config.json` (nested `text_config` OR Morrowmake/fitq `config_from_params()`).
     pub fn from_config_json(v: &Value) -> Result<Self, ModelError> {
         let tc = v.get("text_config").unwrap_or(v);
-        let req_usize = |k: &str| -> Result<usize, ModelError> {
-            tc.get(k)
-                .and_then(Value::as_u64)
-                .map(|x| x as usize)
-                .ok_or_else(|| ModelError::Config(format!("missing text_config.{k}")))
+        let req_usize_any = |keys: &[&str]| -> Result<usize, ModelError> {
+            for &k in keys {
+                if let Some(x) = tc.get(k).and_then(Value::as_u64) {
+                    return Ok(x as usize);
+                }
+            }
+            Err(ModelError::Config(format!(
+                "missing config key (tried {})",
+                keys.join(" / ")
+            )))
         };
-        let req_f32 = |k: &str| -> Result<f32, ModelError> {
-            tc.get(k)
-                .and_then(Value::as_f64)
-                .map(|x| x as f32)
-                .ok_or_else(|| ModelError::Config(format!("missing text_config.{k}")))
+        let req_f32_any = |keys: &[&str]| -> Result<f32, ModelError> {
+            for &k in keys {
+                if let Some(x) = tc.get(k).and_then(Value::as_f64) {
+                    return Ok(x as f32);
+                }
+            }
+            Err(ModelError::Config(format!(
+                "missing f64 config key (tried {})",
+                keys.join(" / ")
+            )))
         };
-        let pattern = tc
-            .get("hybrid_layer_pattern")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ModelError::Config("missing text_config.hybrid_layer_pattern".into()))?
-            .to_owned();
+        let pattern = if let Some(p) = tc.get("hybrid_layer_pattern").and_then(Value::as_str) {
+            p.to_owned()
+        } else if let Some(arr) = tc.get("sublayer_types").and_then(Value::as_array) {
+            pattern_from_sublayer_types(arr)?
+        } else {
+            return Err(ModelError::Config(
+                "missing hybrid_layer_pattern or sublayer_types".into(),
+            ));
+        };
         let blocks = parse_layer_pattern(&pattern)?;
         let bias_space = tc
             .get("moe_router_bias_space")
+            .or_else(|| tc.get("router_bias_space"))
             .and_then(Value::as_str)
             .unwrap_or("score");
+        let gdp_heads = req_usize_any(&["gdp_n_v_heads", "gdp_heads"])?;
         Ok(Self {
-            dim: req_usize("hidden_size")?,
-            vocab_size: req_usize("vocab_size")?,
-            max_position_embeddings: req_usize("max_position_embeddings")?,
-            rms_norm_eps: req_f32("rms_norm_eps")?,
-            dense_hidden_dim: req_usize("intermediate_size")?,
+            dim: req_usize_any(&["hidden_size"])?,
+            vocab_size: req_usize_any(&["vocab_size"])?,
+            max_position_embeddings: req_usize_any(&["max_position_embeddings"])?,
+            rms_norm_eps: req_f32_any(&["rms_norm_eps"])?,
+            dense_hidden_dim: req_usize_any(&["intermediate_size"])?,
             squared_relu_clamp: tc
                 .get("squared_relu_tanh_clamp_scale")
+                .or_else(|| tc.get("activation_clamp"))
                 .and_then(Value::as_f64)
                 .unwrap_or(16.0) as f32,
-            wide_residual_streams: req_usize("wide_residual_num_streams")?,
-            wide_residual_max_forget: req_f32("wide_residual_max_forget")?,
-            attn_n_heads: req_usize("num_attention_heads")?,
-            attn_n_kv_heads: req_usize("num_key_value_heads")?,
-            attn_head_dim: req_usize("head_dim")?,
-            dsa_topk: req_usize("dsa_topk")?,
-            dsa_n_heads: req_usize("dsa_n_heads")?,
-            dsa_head_dim: req_usize("dsa_head_dim")?,
-            dsa_norm_eps: req_f32("dsa_norm_eps")?,
-            gdp_n_qk_heads: req_usize("gdp_n_qk_heads")?,
-            gdp_n_v_heads: req_usize("gdp_n_v_heads")?,
-            gdp_qk_head_dim: req_usize("gdp_qk_head_dim")?,
-            gdp_v_head_dim: req_usize("gdp_v_head_dim")?,
-            gdp_conv_kernel: req_usize("gdp_conv_kernel_size")?,
-            gdp_num_householder: req_usize("gdp_num_householder")?,
+            wide_residual_streams: req_usize_any(&[
+                "wide_residual_num_streams",
+                "num_residual_streams",
+            ])?,
+            wide_residual_max_forget: req_f32_any(&[
+                "wide_residual_max_forget",
+                "residual_max_forget",
+            ])?,
+            attn_n_heads: req_usize_any(&["num_attention_heads"])?,
+            attn_n_kv_heads: req_usize_any(&["num_key_value_heads"])?,
+            attn_head_dim: req_usize_any(&["head_dim"])?,
+            dsa_topk: req_usize_any(&["dsa_topk", "index_topk"])?,
+            dsa_n_heads: req_usize_any(&["dsa_n_heads", "index_n_heads"])?,
+            dsa_head_dim: req_usize_any(&["dsa_head_dim", "index_head_dim"])?,
+            dsa_norm_eps: req_f32_any(&["dsa_norm_eps", "index_norm_eps"])?,
+            gdp_n_qk_heads: tc
+                .get("gdp_n_qk_heads")
+                .and_then(Value::as_u64)
+                .map(|x| x as usize)
+                .unwrap_or(gdp_heads),
+            gdp_n_v_heads: gdp_heads,
+            gdp_qk_head_dim: req_usize_any(&["gdp_qk_head_dim", "gdp_key_dim"])?,
+            gdp_v_head_dim: req_usize_any(&["gdp_v_head_dim", "gdp_value_dim"])?,
+            gdp_conv_kernel: req_usize_any(&["gdp_conv_kernel_size", "linear_conv_kernel_dim"])?,
+            gdp_num_householder: req_usize_any(&["gdp_num_householder", "gdp_rank"])?,
             gdp_decay_lower_bound: tc
                 .get("gdp_decay_lower_bound")
                 .and_then(Value::as_f64)
                 .map(|x| x as f32),
-            moe_num_experts: req_usize("moe_num_experts")?,
-            moe_top_k: req_usize("moe_num_experts_per_tok")?,
-            moe_routed_scale: req_f32("moe_routed_scale")?,
-            moe_expert_hidden_dim: req_usize("moe_expert_hidden_dim")?,
-            moe_latent_dim: req_usize("moe_expert_latent_dim")?,
+            moe_num_experts: req_usize_any(&["moe_num_experts", "num_experts"])?,
+            moe_top_k: req_usize_any(&["moe_num_experts_per_tok", "num_experts_per_tok"])?,
+            moe_routed_scale: req_f32_any(&["moe_routed_scale", "routed_scaling_factor"])?,
+            moe_expert_hidden_dim: req_usize_any(&[
+                "moe_expert_hidden_dim",
+                "moe_intermediate_size",
+            ])?,
+            moe_latent_dim: req_usize_any(&["moe_expert_latent_dim", "expert_hidden_size"])?,
             moe_renorm_normalized: true,
             moe_router_bias_on_logits: bias_space == "logit",
             moe_shortcut_pos1: tc
@@ -1031,6 +1228,97 @@ mod tests {
         assert_eq!(blocks[2].ffn, FfnKind::None);
         assert_eq!(blocks[3].mixer, MixerKind::Dsa);
         assert_eq!(blocks[3].ffn, FfnKind::Moe);
+        assert_eq!(blocks[0].mixer_sublayer, 0);
+        assert_eq!(blocks[0].ffn_sublayer, Some(1));
+        assert_eq!(blocks[3].mixer_sublayer, 5);
+        assert_eq!(blocks[3].ffn_sublayer, Some(5));
+        // Verify DFlash2 readout taps [5, 21, 39, 57] are all DSA mixer sublayers.
+        for tap in [5usize, 21, 39, 57] {
+            let b = blocks.iter().find(|b| b.mixer_sublayer == tap).unwrap();
+            assert_eq!(b.mixer, MixerKind::Dsa);
+        }
+    }
+
+    #[test]
+    fn fitq2_config_from_params_and_dflash2_config_parse() {
+        let pat = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+        let sublayers: Vec<&str> = pat
+            .bytes()
+            .map(|b| match b {
+                b'M' => "linear_attention",
+                b'*' => "indexed_attention",
+                b'-' => "feed_forward",
+                b'E' => "merged_experts",
+                _ => unreachable!(),
+            })
+            .collect();
+        let fitq2_cfg = json!({
+            "model_type": "nemochonk",
+            "num_hidden_layers": 72,
+            "sublayer_types": sublayers,
+            "hidden_size": 3072,
+            "intermediate_size": 12288,
+            "activation_clamp": 16.0,
+            "vocab_size": 262144,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 1048576,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 1,
+            "head_dim": 256,
+            "index_topk": 2048,
+            "index_n_heads": 4,
+            "index_head_dim": 128,
+            "index_norm_eps": 1e-6,
+            "gdp_heads": 24,
+            "gdp_key_dim": 128,
+            "gdp_value_dim": 64,
+            "gdp_rank": 3,
+            "linear_conv_kernel_dim": 4,
+            "gdp_decay_lower_bound": null,
+            "num_residual_streams": 3,
+            "residual_max_forget": 0.1,
+            "num_experts": 512,
+            "num_experts_per_tok": 10,
+            "moe_intermediate_size": 4096,
+            "expert_hidden_size": 768,
+            "routed_scaling_factor": 3.16,
+            "router_bias_space": "score"
+        });
+        let cfg = NemoChonkConfig::from_config_json(&fitq2_cfg).unwrap();
+        assert_eq!(cfg.dim, 3072);
+        assert_eq!(cfg.blocks.len(), 40);
+        assert_eq!(cfg.num_gdp_layers(), 32);
+        assert_eq!(cfg.num_dsa_layers(), 8);
+        assert_eq!(cfg.num_moe_layers(), 28);
+        assert!(!cfg.moe_router_bias_on_logits);
+
+        let df_cfg = NemoChonkDflash2Config::from_json(&json!({
+            "hidden_size": 3072,
+            "intermediate_size": 6144,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"rope_theta": 10000.0},
+            "sliding_window": 2048,
+            "vocab_size": 262144,
+            "dflash_config": {
+                "block_size": 16,
+                "mask_token_id": 999,
+                "num_target_layers": 72,
+                "target_layer_ids": [5, 21, 39, 57, 72],
+                "tap_mode": "readout",
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": 256,
+                "selector_top_k": 32
+            }
+        }))
+        .unwrap();
+        assert_eq!(df_cfg.block_size, 16);
+        assert_eq!(df_cfg.target_layer_ids, vec![5, 21, 39, 57, 72]);
+        assert_eq!(df_cfg.selector_top_k, 32);
     }
 
     #[test]

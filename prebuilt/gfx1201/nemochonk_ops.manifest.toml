@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "nemochonk_ops"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/nemochonk_ops.hip"
-source_sha256 = "40fc58460166a3bf75d4b7767e8eba7437724e74db611401d1e38cecea6f635a"
+source_sha256 = "de94128bafc5a7226a6349d9bb3bdf5fa5ab75d7173b86f63c692e4483d3c392"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "06dc55c4f99ef04e49e2a4c2063755f35631c6309bef0ffdcf38e18d86caabc2"
+build_hash = "021101e9bf7e52f2ddff5cf8fb54520f92e67f8fc1f5c595d2b57451605d0041"
 hsaco = "nemochonk_ops.hsaco"
-hsaco_sha256 = "8200709e12982278e9b7408c81e307bd71355a70b6ed94b46def5c69c0cf1165"
+hsaco_sha256 = "084bffff48428cec370e981418d4dbf09223304113827263f2f0f41e5fcca8bc"
 
 [[kernel]]
 name = "nc_bf16_add_bf16"
@@ -51,8 +51,8 @@ kernarg_segment_size = 36
 kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
-vgpr_count = 31
-sgpr_count = 22
+vgpr_count = 29
+sgpr_count = 30
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -99,8 +99,8 @@ kernarg_segment_size = 40
 kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
-vgpr_count = 31
-sgpr_count = 23
+vgpr_count = 29
+sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -154,7 +154,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
 vgpr_count = 25
-sgpr_count = 22
+sgpr_count = 18
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -208,7 +208,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
 vgpr_count = 7
-sgpr_count = 16
+sgpr_count = 18
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -267,8 +267,8 @@ kernarg_segment_size = 60
 kernarg_segment_align = 8
 group_segment_fixed_size = 36
 private_segment_fixed_size = 0
-vgpr_count = 19
-sgpr_count = 24
+vgpr_count = 24
+sgpr_count = 23
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -339,7 +339,7 @@ kernarg_segment_size = 32
 kernarg_segment_align = 8
 group_segment_fixed_size = 8208
 private_segment_fixed_size = 0
-vgpr_count = 9
+vgpr_count = 10
 sgpr_count = 20
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -413,12 +413,12 @@ name = "n"
 [[kernel]]
 name = "nc_fitq_expert_down_f32"
 symbol = "nc_fitq_expert_down_f32.kd"
-kernarg_segment_size = 64
+kernarg_segment_size = 68
 kernarg_segment_align = 8
 group_segment_fixed_size = 512
 private_segment_fixed_size = 0
-vgpr_count = 41
-sgpr_count = 23
+vgpr_count = 54
+sgpr_count = 41
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -470,15 +470,21 @@ size = 8
 value_kind = "global_buffer"
 name = "dn_rot_f32"
 
+[[kernel.arg]]
+offset = 64
+size = 4
+value_kind = "by_value"
+name = "input_major"
+
 [[kernel]]
 name = "nc_fitq_expert_gate_up_f32"
 symbol = "nc_fitq_expert_gate_up_f32.kd"
-kernarg_segment_size = 72
+kernarg_segment_size = 76
 kernarg_segment_align = 8
 group_segment_fixed_size = 3328
 private_segment_fixed_size = 0
-vgpr_count = 41
-sgpr_count = 24
+vgpr_count = 54
+sgpr_count = 41
 wavefront_size = 32
 max_flat_workgroup_size = 128
 
@@ -536,6 +542,12 @@ size = 8
 value_kind = "global_buffer"
 name = "y_rot_f32"
 
+[[kernel.arg]]
+offset = 72
+size = 4
+value_kind = "by_value"
+name = "input_major"
+
 [[kernel]]
 name = "nc_gdp_conv_silu_bf16"
 symbol = "nc_gdp_conv_silu_bf16.kd"
@@ -543,8 +555,8 @@ kernarg_segment_size = 40
 kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
-vgpr_count = 32
-sgpr_count = 16
+vgpr_count = 40
+sgpr_count = 14
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -591,7 +603,7 @@ kernarg_segment_size = 100
 kernarg_segment_align = 8
 group_segment_fixed_size = 2308
 private_segment_fixed_size = 0
-vgpr_count = 108
+vgpr_count = 104
 sgpr_count = 37
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -688,7 +700,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 4096
 private_segment_fixed_size = 0
 vgpr_count = 13
-sgpr_count = 18
+sgpr_count = 20
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -733,10 +745,10 @@ name = "nc_had_sign_out_bf16"
 symbol = "nc_had_sign_out_bf16.kd"
 kernarg_segment_size = 40
 kernarg_segment_align = 8
-group_segment_fixed_size = 1024
+group_segment_fixed_size = 4096
 private_segment_fixed_size = 0
 vgpr_count = 13
-sgpr_count = 20
+sgpr_count = 21
 wavefront_size = 32
 max_flat_workgroup_size = 128
 
@@ -789,7 +801,7 @@ kernarg_segment_size = 44
 kernarg_segment_align = 8
 group_segment_fixed_size = 32
 private_segment_fixed_size = 0
-vgpr_count = 23
+vgpr_count = 25
 sgpr_count = 22
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -839,11 +851,11 @@ name = "eps"
 [[kernel]]
 name = "nc_moe_down_had_accum_f32"
 symbol = "nc_moe_down_had_accum_f32.kd"
-kernarg_segment_size = 56
+kernarg_segment_size = 60
 kernarg_segment_align = 8
-group_segment_fixed_size = 512
+group_segment_fixed_size = 1024
 private_segment_fixed_size = 0
-vgpr_count = 8
+vgpr_count = 13
 sgpr_count = 24
 wavefront_size = 32
 max_flat_workgroup_size = 128
@@ -889,6 +901,12 @@ offset = 48
 size = 8
 value_kind = "global_buffer"
 name = "latent_sum_f32"
+
+[[kernel.arg]]
+offset = 56
+size = 4
+value_kind = "by_value"
+name = "dn_rot_out"
 
 [[kernel]]
 name = "nc_moe_filter_local"
@@ -965,11 +983,11 @@ name = "act_cnt"
 [[kernel]]
 name = "nc_moe_mid_had_act_had_f32"
 symbol = "nc_moe_mid_had_act_had_f32.kd"
-kernarg_segment_size = 52
+kernarg_segment_size = 60
 kernarg_segment_align = 8
 group_segment_fixed_size = 4096
 private_segment_fixed_size = 0
-vgpr_count = 13
+vgpr_count = 17
 sgpr_count = 24
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -1016,6 +1034,18 @@ size = 4
 value_kind = "by_value"
 name = "clamp_limit"
 
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "gu_rot_out"
+
+[[kernel.arg]]
+offset = 56
+size = 4
+value_kind = "by_value"
+name = "dn_rot_in"
+
 [[kernel]]
 name = "nc_moe_router_f32"
 symbol = "nc_moe_router_f32.kd"
@@ -1024,7 +1054,7 @@ kernarg_segment_align = 8
 group_segment_fixed_size = 4288
 private_segment_fixed_size = 0
 vgpr_count = 18
-sgpr_count = 22
+sgpr_count = 24
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -1089,13 +1119,85 @@ value_kind = "by_value"
 name = "bias_on_logits"
 
 [[kernel]]
+name = "nc_packed_gemm_f32"
+symbol = "nc_packed_gemm_f32.kd"
+kernarg_segment_size = 56
+kernarg_segment_align = 8
+group_segment_fixed_size = 1024
+private_segment_fixed_size = 0
+vgpr_count = 64
+sgpr_count = 56
+wavefront_size = 32
+max_flat_workgroup_size = 128
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "x_f32"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "streams"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "s_row"
+
+[[kernel.arg]]
+offset = 24
+size = 8
+value_kind = "global_buffer"
+name = "y_f32"
+
+[[kernel.arg]]
+offset = 32
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 36
+size = 4
+value_kind = "by_value"
+name = "n"
+
+[[kernel.arg]]
+offset = 40
+size = 4
+value_kind = "by_value"
+name = "k"
+
+[[kernel.arg]]
+offset = 44
+size = 4
+value_kind = "by_value"
+name = "unit"
+
+[[kernel.arg]]
+offset = 48
+size = 4
+value_kind = "by_value"
+name = "code"
+
+[[kernel.arg]]
+offset = 52
+size = 4
+value_kind = "by_value"
+name = "input_major"
+
+[[kernel]]
 name = "nc_plain8_gemm_f32"
 symbol = "nc_plain8_gemm_f32.kd"
 kernarg_segment_size = 44
 kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
-vgpr_count = 59
+vgpr_count = 60
 sgpr_count = 32
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -1149,7 +1251,7 @@ kernarg_segment_size = 36
 kernarg_segment_align = 8
 group_segment_fixed_size = 32
 private_segment_fixed_size = 0
-vgpr_count = 12
+vgpr_count = 11
 sgpr_count = 18
 wavefront_size = 32
 max_flat_workgroup_size = 256
@@ -1189,6 +1291,54 @@ offset = 32
 size = 4
 value_kind = "by_value"
 name = "eps"
+
+[[kernel]]
+name = "nc_top32_f32"
+symbol = "nc_top32_f32.kd"
+kernarg_segment_size = 36
+kernarg_segment_align = 8
+group_segment_fixed_size = 72
+private_segment_fixed_size = 0
+vgpr_count = 17
+sgpr_count = 24
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "logits"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "values"
+
+[[kernel.arg]]
+offset = 16
+size = 8
+value_kind = "global_buffer"
+name = "indices"
+
+[[kernel.arg]]
+offset = 24
+size = 4
+value_kind = "by_value"
+name = "rows"
+
+[[kernel.arg]]
+offset = 28
+size = 4
+value_kind = "by_value"
+name = "width"
+
+[[kernel.arg]]
+offset = 32
+size = 4
+value_kind = "by_value"
+name = "k"
 
 [[kernel]]
 name = "nc_wide_init_bf16"
@@ -1233,8 +1383,8 @@ kernarg_segment_size = 52
 kernarg_segment_align = 8
 group_segment_fixed_size = 32
 private_segment_fixed_size = 0
-vgpr_count = 26
-sgpr_count = 30
+vgpr_count = 24
+sgpr_count = 36
 wavefront_size = 32
 max_flat_workgroup_size = 256
 
@@ -1299,7 +1449,7 @@ kernarg_segment_size = 304
 kernarg_segment_align = 8
 group_segment_fixed_size = 0
 private_segment_fixed_size = 0
-vgpr_count = 9
+vgpr_count = 7
 sgpr_count = 18
 wavefront_size = 32
 max_flat_workgroup_size = 256

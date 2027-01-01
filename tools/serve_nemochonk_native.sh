@@ -18,6 +18,7 @@ done
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8090}
 MODEL_DIR=${NEMOCHONK_MODEL:-${SABER_PACK:-/srv/models/saber-models/models/nemochonk-nano-95b-fitq}}
+DFLASH2_DIR=${NEMOCHONK_DFLASH2:-${SABER_DFLASH2:-${SABER_DRAFT_PACK:-}}}
 HIP_DEVICES=${HIP_DEVICES:-0,1}
 MAX_CTX=${MAX_CTX:-131072}
 MAX_CHUNK=${MAX_CHUNK:-64}
@@ -53,10 +54,18 @@ with socket.socket(family, kind, proto) as sock:
     sock.bind(addr)
 PYPORT
 
-for f in "$MODEL_DIR/model.fitq" "$MODEL_DIR/tekken.json" "$HIP_LIB"; do
+if [ ! -f "$MODEL_DIR/model.fitq" ] && [ ! -f "$MODEL_DIR/fitq_manifest.json" ]; then
+  echo "missing $MODEL_DIR/model.fitq or $MODEL_DIR/fitq_manifest.json" >&2; exit 1
+fi
+for f in "$MODEL_DIR/tekken.json" "$HIP_LIB"; do
   [ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
 done
 [ -d "$PREBUILT" ] || { echo "missing prebuilt dir $PREBUILT" >&2; exit 1; }
+EXTRA_DFLASH=()
+if [ -n "$DFLASH2_DIR" ]; then
+  [ -d "$DFLASH2_DIR" ] || { echo "missing DFLASH2_DIR $DFLASH2_DIR" >&2; exit 1; }
+  EXTRA_DFLASH=(--dflash2 "$DFLASH2_DIR")
+fi
 
 if [ "$BUILD" = 1 ]; then
   (cd "$REPO" && cargo build --release -p saber-cli --bin nemochonk-serve)
@@ -83,4 +92,5 @@ exec env \
   --host "$HOST" \
   --port "$PORT" \
   --served-name "$SERVED_NAME" \
+  "${EXTRA_DFLASH[@]}" \
   "$@"

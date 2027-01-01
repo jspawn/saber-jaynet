@@ -8,6 +8,7 @@ use nemochonk::exec::{ExecArgs, Mode};
 fn main() -> anyhow::Result<()> {
     let mut args = ExecArgs {
         model_dir: PathBuf::from("/srv/models/saber-models/models/nemochonk-nano-95b-fitq"),
+        dflash2_dir: None,
         prebuilt: PathBuf::from("prebuilt/gfx1201"),
         hip_lib: "/opt/rocm/lib/libamdhip64.so.7".to_owned(),
         devices: vec![0, 1],
@@ -31,8 +32,8 @@ fn main() -> anyhow::Result<()> {
         match arg.as_str() {
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: nemochonk-serve --model DIR [--prebuilt DIR] [--hip-lib PATH] \
-                     [--devices 0,1] [--max-ctx 131072] [--max-chunk 64] \
+                    "Usage: nemochonk-serve --model DIR [--dflash2 DIR] [--prebuilt DIR] \
+                     [--hip-lib PATH] [--devices 0,1] [--max-ctx 131072] [--max-chunk 64] \
                      [--host 127.0.0.1] [--port 8090] [--served-name NAME] \
                      [--prompt TEXT --decode N]"
                 );
@@ -40,6 +41,9 @@ fn main() -> anyhow::Result<()> {
             }
             "--model" | "--pack" | "--checkpoint" => {
                 args.model_dir = cli.next().expect("--model needs a value").into();
+            }
+            "--dflash2" | "--draft-pack" | "--fn-draft-pack" => {
+                args.dflash2_dir = Some(cli.next().expect("--dflash2 needs a value").into());
             }
             "--prebuilt" => {
                 args.prebuilt = cli.next().expect("--prebuilt needs a value").into();

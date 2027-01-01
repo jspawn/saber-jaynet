@@ -23,6 +23,10 @@ struct Counters {
     active: BTreeMap<u64, bool>,
     stopping: bool,
     steps: saber_serve::hist::StepHistograms,
+    spec_drafts: u64,
+    spec_draft_tokens: u64,
+    spec_accepted_tokens: u64,
+    spec_accepted_per_pos: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -90,6 +94,19 @@ impl HostJob {
         };
         let sent = self.events.send(event).is_ok();
         !aborted && sent
+    }
+
+    pub fn record_spec_round(&self, drafted: usize, accepted: usize) {
+        let mut c = self.counters.lock().unwrap();
+        c.spec_drafts += 1;
+        c.spec_draft_tokens += drafted as u64;
+        c.spec_accepted_tokens += accepted as u64;
+        if c.spec_accepted_per_pos.len() < drafted {
+            c.spec_accepted_per_pos.resize(drafted, 0);
+        }
+        for i in 0..accepted.min(drafted) {
+            c.spec_accepted_per_pos[i] += 1;
+        }
     }
 
     pub fn complete(&self) {
@@ -259,10 +276,10 @@ impl Engine for SingleEngine {
             queue_wait: Some(counters.steps.queue.snapshot()),
             num_requests_running: counters.running,
             num_requests_waiting: counters.active.len() as u64 - counters.running,
-            spec_decode_num_drafts: 0,
-            spec_decode_num_draft_tokens: 0,
-            spec_decode_num_accepted_tokens: 0,
-            spec_decode_accepted_per_pos: Vec::new(),
+            spec_decode_num_drafts: counters.spec_drafts,
+            spec_decode_num_draft_tokens: counters.spec_draft_tokens,
+            spec_decode_num_accepted_tokens: counters.spec_accepted_tokens,
+            spec_decode_accepted_per_pos: counters.spec_accepted_per_pos.clone(),
             census: Vec::new(),
             memory_plane: String::new(),
         }

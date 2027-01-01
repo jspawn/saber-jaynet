@@ -29,8 +29,12 @@ use crate::xtier::{record_layout_macaq, record_layout_tqdmix};
 
 /// FITQ container 4-byte magic (`"FITQ"`).
 pub const FITQ_MAGIC: [u8; 4] = *b"FITQ";
-/// FITQ container format version supported by this reader.
+/// FITQ container format version 1 (single `.fitq` binary).
 pub const FITQ_VERSION: u32 = 1;
+/// FITQ container format version 2 (`fitq_manifest.json` + sharded `.safetensors`).
+pub const FITQ_VERSION_V2: u32 = 2;
+/// Canonical FITQ 2.0 manifest filename.
+pub const FITQ_MANIFEST_NAME: &str = "fitq_manifest.json";
 /// Tag byte written into `tqdmix` half-record metadata (`fitq_import.py::CODES_TAG`).
 pub const TQDMIX_CODES_TAG: u32 = 0x5D;
 /// Code index written into `tqdmix` metadata for rotated `plain8` (`u - 128`, `W = 64`, `unit = 1.0`).
@@ -68,39 +72,71 @@ pub enum FitqError {
     },
 }
 
-/// FITQ trellis code types (`FORMAT.md §6.1`).
+/// FITQ trellis code types (`FORMAT.md 1.0 §6.1` and `FORMAT.md 2.0 §2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FitqCode {
-    /// 2.0 bpw monolithic SyAv (`W = 16`).
+    /// FITQ 1.0: 2.0 bpw monolithic SyAv (`W = 16`).
     T2 = 0,
-    /// 2.5 bpw monolithic SyAv (`W = 20`).
+    /// FITQ 1.0: 2.5 bpw monolithic SyAv (`W = 20`).
     T2p5 = 1,
-    /// 3.0 bpw monolithic SyAv (`W = 24`).
+    /// FITQ 1.0: 3.0 bpw monolithic SyAv (`W = 24`).
     T3 = 2,
-    /// 3.5 bpw split Q2 (`W = 28, Wc = 12, f = 2`).
+    /// FITQ 1.0: 3.5 bpw split Q2 (`W = 28, Wc = 12, f = 2`).
     T3p5 = 3,
-    /// 4.0 bpw split Q3 (`W = 32, Wc = 16, f = 2`).
+    /// FITQ 1.0: 4.0 bpw split Q3 (`W = 32, Wc = 16, f = 2`).
     T4 = 4,
-    /// 5.0 bpw split Q3 (`W = 40, Wc = 16, f = 3`).
+    /// FITQ 1.0: 5.0 bpw split Q3 (`W = 40, Wc = 16, f = 3`).
     T5 = 5,
-    /// 6.0 bpw split Q3 (`W = 48, Wc = 16, f = 4`).
+    /// FITQ 1.0: 6.0 bpw split Q3 (`W = 48, Wc = 16, f = 4`).
     T6 = 6,
+    /// FITQ 2.0: 0.5 bpw V16_LIN (`V = 16, W = 4`).
+    Fq0p5 = 10,
+    /// FITQ 2.0: 0.75 bpw V16_TERN (`V = 16, W = 6`).
+    Fq0p75 = 11,
+    /// FITQ 2.0: 1.0 bpw U4_V8 (`V = 8, W = 8`).
+    Fq1 = 12,
+    /// FITQ 2.0: 1.25 bpw Q2 (`V = 8, W = 10`).
+    Fq1p25 = 13,
+    /// FITQ 2.0: 1.5 bpw Q2 (`V = 8, W = 12`).
+    Fq1p5 = 14,
+    /// FITQ 2.0: 1.75 bpw Q2 (`V = 4, W = 14`).
+    Fq1p75 = 15,
+    /// FITQ 2.0: 2.0 bpw Q3 (`V = 4, W = 16`).
+    Fq2 = 16,
+    /// FITQ 2.0: 2.5 bpw Q3 (`V = 4, W = 20`).
+    Fq2p5 = 17,
+    /// FITQ 2.0: 3.0 bpw split Q2 (`V = 4, W = 24, Wc = 16, f = 1`).
+    Fq3 = 18,
+    /// FITQ 2.0: 3.5 bpw split Q2 (`V = 4, W = 28, Wc = 12, f = 2`).
+    Fq3p5 = 19,
+    /// FITQ 2.0: 4.0 bpw split Q3 (`V = 4, W = 32, Wc = 16, f = 2`).
+    Fq4 = 20,
+    /// FITQ 2.0: 4.5 bpw split Q3 (`V = 4, W = 36, Wc = 20, f = 2`).
+    Fq4p5 = 21,
+    /// FITQ 2.0: 5.0 bpw split Q3 (`V = 4, W = 40, Wc = 16, f = 3`).
+    Fq5 = 22,
+    /// FITQ 2.0: 5.5 bpw split Q3 (`V = 4, W = 44, Wc = 12, f = 4`).
+    Fq5p5 = 23,
+    /// FITQ 2.0: 6.0 bpw split Q4 (`V = 4, W = 48, Wc = 16, f = 4`).
+    Fq6 = 24,
 }
 
-/// Constants of a FITQ trellis code (`FORMAT.md §6.1–6.3`).
+/// Constants of a FITQ trellis code (`FORMAT.md 1.0 §6.1–6.3` & `FORMAT.md 2.0 §2`).
 #[derive(Debug, Clone, Copy)]
 pub struct CodeSpec {
-    /// Code index `0..=6` matching `tqdmix` kernel dispatch.
+    /// Code index (`0..=6` for FITQ 1.0 `tqdmix` dispatch, `10..=24` for FITQ 2.0).
     pub idx: u32,
+    /// Values decoded per trellis step (`4`, `8`, or `16`).
+    pub v: usize,
     /// Words (`u32`) per 256-value ring (`16×16` tile).
     pub w: usize,
-    /// Coarse words per 256-value ring (`0` for monolithic `SyAv`).
+    /// Coarse words per 256-value ring (`0` for FITQ 1.0 monolithic `SyAv`; `wc` for all others).
     pub wc: usize,
     /// Window length `L` in bits.
     pub l: usize,
-    /// Coarse (or monolithic) step bits `kS`.
+    /// Coarse (or monolithic) step bits `kS_c`.
     pub ks: usize,
-    /// Fine bits per value (`0` for monolithic).
+    /// Fine bits per value (`0` for non-split codes).
     pub fine: usize,
     /// Coarse scale multiplier `sc`.
     pub sc: u32,
@@ -108,12 +144,12 @@ pub struct CodeSpec {
     pub delta: u32,
     /// `centre * 256` exact integer numerator (`centre = c256 / 256.0`).
     pub c256: u32,
-    /// Family tag: `0 = sy`, `1 = q2`, `2 = q3`.
+    /// Family tag: `0 = sy`, `1 = q2`, `2 = q3`, `3 = q4`, `4 = v16_lin`, `5 = v16_tern`, `6 = u4_v8`.
     pub fam: u8,
 }
 
 impl FitqCode {
-    /// Parse a code string (`"t2"`, `"t2p5"`, ..., `"t6"`).
+    /// Parse a FITQ 1.0 (`"t2"`..`"t6"`) or FITQ 2.0 (`"fq0p5"`..`"fq6"`) code string.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
@@ -124,7 +160,57 @@ impl FitqCode {
             "t4" => Some(Self::T4),
             "t5" => Some(Self::T5),
             "t6" => Some(Self::T6),
+            "fq0p5" => Some(Self::Fq0p5),
+            "fq0p75" => Some(Self::Fq0p75),
+            "fq1" => Some(Self::Fq1),
+            "fq1p25" => Some(Self::Fq1p25),
+            "fq1p5" => Some(Self::Fq1p5),
+            "fq1p75" => Some(Self::Fq1p75),
+            "fq2" => Some(Self::Fq2),
+            "fq2p5" => Some(Self::Fq2p5),
+            "fq3" => Some(Self::Fq3),
+            "fq3p5" => Some(Self::Fq3p5),
+            "fq4" => Some(Self::Fq4),
+            "fq4p5" => Some(Self::Fq4p5),
+            "fq5" => Some(Self::Fq5),
+            "fq5p5" => Some(Self::Fq5p5),
+            "fq6" => Some(Self::Fq6),
             _ => None,
+        }
+    }
+
+    /// Whether this code belongs to the FITQ 2.0 `fq0p5..fq6` ladder.
+    #[must_use]
+    pub const fn is_v2(self) -> bool {
+        (self as u32) >= 10
+    }
+
+    /// Canonical lowercase code string.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::T2 => "t2",
+            Self::T2p5 => "t2p5",
+            Self::T3 => "t3",
+            Self::T3p5 => "t3p5",
+            Self::T4 => "t4",
+            Self::T5 => "t5",
+            Self::T6 => "t6",
+            Self::Fq0p5 => "fq0p5",
+            Self::Fq0p75 => "fq0p75",
+            Self::Fq1 => "fq1",
+            Self::Fq1p25 => "fq1p25",
+            Self::Fq1p5 => "fq1p5",
+            Self::Fq1p75 => "fq1p75",
+            Self::Fq2 => "fq2",
+            Self::Fq2p5 => "fq2p5",
+            Self::Fq3 => "fq3",
+            Self::Fq3p5 => "fq3p5",
+            Self::Fq4 => "fq4",
+            Self::Fq4p5 => "fq4p5",
+            Self::Fq5 => "fq5",
+            Self::Fq5p5 => "fq5p5",
+            Self::Fq6 => "fq6",
         }
     }
 
@@ -132,90 +218,28 @@ impl FitqCode {
     #[must_use]
     pub const fn spec(self) -> CodeSpec {
         match self {
-            Self::T2 => CodeSpec {
-                idx: 0,
-                w: 16,
-                wc: 0,
-                l: 32,
-                ks: 8,
-                fine: 0,
-                sc: 0,
-                delta: 0,
-                c256: 32347,
-                fam: 0,
-            },
-            Self::T2p5 => CodeSpec {
-                idx: 1,
-                w: 20,
-                wc: 0,
-                l: 32,
-                ks: 10,
-                fine: 0,
-                sc: 0,
-                delta: 0,
-                c256: 32347,
-                fam: 0,
-            },
-            Self::T3 => CodeSpec {
-                idx: 2,
-                w: 24,
-                wc: 0,
-                l: 32,
-                ks: 12,
-                fine: 0,
-                sc: 0,
-                delta: 0,
-                c256: 32347,
-                fam: 0,
-            },
-            Self::T3p5 => CodeSpec {
-                idx: 3,
-                w: 28,
-                wc: 12,
-                l: 24,
-                ks: 6,
-                fine: 2,
-                sc: 1,
-                delta: 4,
-                c256: 5376,
-                fam: 1,
-            },
-            Self::T4 => CodeSpec {
-                idx: 4,
-                w: 32,
-                wc: 16,
-                l: 32,
-                ks: 8,
-                fine: 2,
-                sc: 1,
-                delta: 4,
-                c256: 7296,
-                fam: 2,
-            },
-            Self::T5 => CodeSpec {
-                idx: 5,
-                w: 40,
-                wc: 16,
-                l: 32,
-                ks: 8,
-                fine: 3,
-                sc: 4,
-                delta: 7,
-                c256: 29312,
-                fam: 2,
-            },
-            Self::T6 => CodeSpec {
-                idx: 6,
-                w: 48,
-                wc: 16,
-                l: 32,
-                ks: 8,
-                fine: 4,
-                sc: 4,
-                delta: 3,
-                c256: 28800,
-                fam: 2,
-            },
+            Self::T2 => CodeSpec { idx: 0, v: 4, w: 16, wc: 0, l: 32, ks: 8, fine: 0, sc: 0, delta: 0, c256: 32347, fam: 0 },
+            Self::T2p5 => CodeSpec { idx: 1, v: 4, w: 20, wc: 0, l: 32, ks: 10, fine: 0, sc: 0, delta: 0, c256: 32347, fam: 0 },
+            Self::T3 => CodeSpec { idx: 2, v: 4, w: 24, wc: 0, l: 32, ks: 12, fine: 0, sc: 0, delta: 0, c256: 32347, fam: 0 },
+            Self::T3p5 => CodeSpec { idx: 3, v: 4, w: 28, wc: 12, l: 24, ks: 6, fine: 2, sc: 1, delta: 4, c256: 5376, fam: 1 },
+            Self::T4 => CodeSpec { idx: 4, v: 4, w: 32, wc: 16, l: 32, ks: 8, fine: 2, sc: 1, delta: 4, c256: 7296, fam: 2 },
+            Self::T5 => CodeSpec { idx: 5, v: 4, w: 40, wc: 16, l: 32, ks: 8, fine: 3, sc: 4, delta: 7, c256: 29312, fam: 2 },
+            Self::T6 => CodeSpec { idx: 6, v: 4, w: 48, wc: 16, l: 32, ks: 8, fine: 4, sc: 4, delta: 3, c256: 28800, fam: 2 },
+            Self::Fq0p5 => CodeSpec { idx: 10, v: 16, w: 4, wc: 4, l: 32, ks: 8, fine: 0, sc: 1, delta: 0, c256: 384, fam: 4 },
+            Self::Fq0p75 => CodeSpec { idx: 11, v: 16, w: 6, wc: 6, l: 32, ks: 12, fine: 0, sc: 1, delta: 0, c256: 256, fam: 5 },
+            Self::Fq1 => CodeSpec { idx: 12, v: 8, w: 8, wc: 8, l: 32, ks: 8, fine: 0, sc: 1, delta: 0, c256: 1920, fam: 6 },
+            Self::Fq1p25 => CodeSpec { idx: 13, v: 8, w: 10, wc: 10, l: 32, ks: 10, fine: 0, sc: 1, delta: 0, c256: 3840, fam: 1 },
+            Self::Fq1p5 => CodeSpec { idx: 14, v: 8, w: 12, wc: 12, l: 32, ks: 12, fine: 0, sc: 1, delta: 0, c256: 3840, fam: 1 },
+            Self::Fq1p75 => CodeSpec { idx: 15, v: 4, w: 14, wc: 14, l: 32, ks: 7, fine: 0, sc: 1, delta: 0, c256: 3840, fam: 1 },
+            Self::Fq2 => CodeSpec { idx: 16, v: 4, w: 16, wc: 16, l: 32, ks: 8, fine: 0, sc: 1, delta: 0, c256: 5760, fam: 2 },
+            Self::Fq2p5 => CodeSpec { idx: 17, v: 4, w: 20, wc: 20, l: 32, ks: 10, fine: 0, sc: 1, delta: 0, c256: 5760, fam: 2 },
+            Self::Fq3 => CodeSpec { idx: 18, v: 4, w: 24, wc: 16, l: 32, ks: 8, fine: 1, sc: 1, delta: 8, c256: 4864, fam: 1 },
+            Self::Fq3p5 => CodeSpec { idx: 19, v: 4, w: 28, wc: 12, l: 24, ks: 6, fine: 2, sc: 1, delta: 4, c256: 5376, fam: 1 },
+            Self::Fq4 => CodeSpec { idx: 20, v: 4, w: 32, wc: 16, l: 32, ks: 8, fine: 2, sc: 1, delta: 4, c256: 7296, fam: 2 },
+            Self::Fq4p5 => CodeSpec { idx: 21, v: 4, w: 36, wc: 20, l: 32, ks: 10, fine: 2, sc: 1, delta: 4, c256: 7296, fam: 2 },
+            Self::Fq5 => CodeSpec { idx: 22, v: 4, w: 40, wc: 16, l: 32, ks: 8, fine: 3, sc: 4, delta: 7, c256: 29312, fam: 2 },
+            Self::Fq5p5 => CodeSpec { idx: 23, v: 4, w: 44, wc: 12, l: 24, ks: 6, fine: 4, sc: 3, delta: 4, c256: 24960, fam: 2 },
+            Self::Fq6 => CodeSpec { idx: 24, v: 4, w: 48, wc: 16, l: 32, ks: 8, fine: 4, sc: 3, delta: 4, c256: 30720, fam: 3 },
         }
     }
 }
@@ -300,7 +324,18 @@ impl FitqFile {
     }
 }
 
-/// One parsed tensor descriptor from the FITQ JSON header.
+/// Optional block-float descriptor on an `exact` tensor (`FORMAT.md 2.0 §5.4` / `exact_block_float`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockFloatSpec {
+    /// Block format: `"fp8"` or `"fp4"`.
+    pub format: String,
+    /// `[block_rows, block_cols]`.
+    pub block: [u64; 2],
+    /// Name of the companion exact scale tensor.
+    pub scale: String,
+}
+
+/// One parsed tensor descriptor from the FITQ JSON header / manifest.
 #[derive(Debug, Clone)]
 pub struct FitqTensor {
     /// Tensor storage kind.
@@ -311,7 +346,11 @@ pub struct FitqTensor {
     pub role: String,
     /// Tensor shape.
     pub shape: Vec<u64>,
-    /// Part name -> `(relative_offset_from_base, byte_length)`.
+    /// Shard index (`0` for FITQ 1.0; `rec.shard` for FITQ 2.0 sharded safetensors).
+    pub shard: usize,
+    /// Part name -> `(offset, byte_length)`.
+    /// For FITQ 1.0 `offset` is relative to `data_base()`; for FITQ 2.0 (`data_base() == 0`),
+    /// `offset` is the absolute byte offset inside `shards[shard]`.
     pub parts: HashMap<String, (u64, u64)>,
     /// Trellis code (`packed` / `packedrow`).
     pub code: Option<FitqCode>,
@@ -325,17 +364,28 @@ pub struct FitqTensor {
     pub sign_in: Option<String>,
     /// Exact dtype string (`BF16`, `F32`, `F16`, `I64`, ...).
     pub dtype: Option<String>,
+    /// Whether `packed` tiles are stored `input_major` (`[K/16, N/16, W]`, FITQ 2.0) rather than
+    /// `row_major` (`[N/16, K/16, W]`, FITQ 1.0).
+    pub tile_order_input_major: bool,
+    /// Optional block-scaled float metadata (`exact_block_float`).
+    pub block_float: Option<BlockFloatSpec>,
     /// Expected hex sha256 over the sorted parts' concatenated bytes (`meta.tensor_sha256[name]`).
     pub sha256: Option<String>,
 }
 
-/// An opened FITQ container file (thread-safe `pread` access).
+/// An opened FITQ container (v1 `.fitq` binary or v2 `fitq_manifest.json` + sharded `.safetensors`,
+/// thread-safe `pread` access).
 #[derive(Debug)]
 pub struct FitqFile {
     path: PathBuf,
+    version: u32,
+    tile_order_input_major: bool,
+    /// Primary file handle (v1 `.fitq` file or v2 shard 0).
     file: File,
     file_len: u64,
-    /// Absolute byte offset where part data begins (`16 + header_len`).
+    /// All shard `(File, byte_len)` handles (v1 has 1 entry; v2 has `meta.shards.len()` entries).
+    shards: Vec<(File, u64)>,
+    /// Absolute byte offset where part data begins (`16 + header_len` for v1; `0` for v2).
     base: u64,
     /// Container `meta.weights_sha256`.
     pub weights_sha256: String,
@@ -347,16 +397,30 @@ pub struct FitqFile {
     pub tensors: HashMap<String, FitqTensor>,
 }
 
-/// Resolve a CLI `--pack` or `--fn-draft-pack` path as a FITQ source.
+/// Resolve a CLI `--pack` or `--fn-draft-pack` path as a FITQ source (v1 `.fitq` or v2 folder).
 ///
-/// Returns `Some((fitq_file_path, model_dir))` when:
-/// * `path` is a regular file with `.fitq` extension (or `FITQ` magic), OR
-/// * `path` is a directory WITHOUT `manifest.json` containing a single `*.fitq` file.
+/// Returns `Some((fitq_entry_path, model_dir))` when:
+/// * `path` is a regular file named `fitq_manifest.json` (FITQ 2.0), OR
+/// * `path` is a regular file with `.fitq` extension (or `FITQ` magic, FITQ 1.0), OR
+/// * `path` is a directory WITHOUT `manifest.json` containing `fitq_manifest.json` (FITQ 2.0)
+///   or a single `*.fitq` file (FITQ 1.0).
 ///
 /// Legacy Saber pack directories (which contain `manifest.json`) always return `None`.
 #[must_use]
 pub fn resolve_fitq_target(path: &Path) -> Option<(PathBuf, PathBuf)> {
     if path.is_file() {
+        let is_v2_manifest = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == FITQ_MANIFEST_NAME);
+        if is_v2_manifest {
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            return Some((path.to_path_buf(), dir));
+        }
         let is_ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -372,6 +436,10 @@ pub fn resolve_fitq_target(path: &Path) -> Option<(PathBuf, PathBuf)> {
         return None;
     }
     if path.is_dir() && !path.join("manifest.json").is_file() {
+        let v2_man = path.join(FITQ_MANIFEST_NAME);
+        if v2_man.is_file() {
+            return Some((v2_man, path.to_path_buf()));
+        }
         let mut found: Vec<PathBuf> = std::fs::read_dir(path)
             .ok()?
             .filter_map(Result::ok)
@@ -409,13 +477,168 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn canon_json_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        let o = ch as u32;
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x09' => out.push_str("\\t"),
+            '\x0A' => out.push_str("\\n"),
+            '\x0C' => out.push_str("\\f"),
+            '\x0D' => out.push_str("\\r"),
+            c if (0x20..=0x7E).contains(&o) => out.push(c),
+            _ if o > 0xFFFF => {
+                let adj = o - 0x10000;
+                let hi = 0xD800 | (adj >> 10);
+                let lo = 0xDC00 | (adj & 0x3FF);
+                out.push_str(&format!("\\u{hi:04x}\\u{lo:04x}"));
+            }
+            _ => out.push_str(&format!("\\u{o:04x}")),
+        }
+    }
+    out.push('"');
+}
+
+fn canon_json_value(v: &Value, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => canon_json_str(s, out),
+        Value::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canon_json_value(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canon_json_str(k, out);
+                out.push(':');
+                canon_json_value(&map[k], out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Compute the layout-invariant, float-free FITQ 2.0 `weights_sha256` (`FORMAT.md 2.0 §4.2`).
+pub fn logical_weights_sha256_v2(
+    tensor_sha256: &serde_json::Map<String, Value>,
+    tensors: &serde_json::Map<String, Value>,
+) -> Result<String, String> {
+    let mut logical = serde_json::Map::with_capacity(tensors.len());
+    for (name, rec) in tensors {
+        let obj = rec
+            .as_object()
+            .ok_or_else(|| format!("tensor {name}: not an object"))?;
+        let mut ent = serde_json::Map::with_capacity(obj.len());
+        for (k, v) in obj {
+            if k == "parts" || k == "shard" {
+                continue;
+            }
+            if k == "unit" {
+                if let Some(fv) = v.as_f64() {
+                    if !fv.is_finite() {
+                        return Err(format!("tensor {name}: non-finite unit"));
+                    }
+                    let be = (fv as f32).to_be_bytes();
+                    ent.insert(k.clone(), Value::String(hex::encode(be)));
+                    continue;
+                }
+            }
+            ent.insert(k.clone(), v.clone());
+        }
+        logical.insert(name.clone(), Value::Object(ent));
+    }
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "tensor_sha256".to_string(),
+        Value::Object(tensor_sha256.clone()),
+    );
+    root.insert("tensors".to_string(), Value::Object(logical));
+    let mut buf = String::new();
+    canon_json_value(&Value::Object(root), &mut buf);
+    Ok(hex::encode(Sha256::digest(buf.as_bytes())))
+}
+
+fn verify_header_signature(text: &[u8], sig: &str, pstr: &str) -> Result<(), FitqError> {
+    let fmt = |what: String| FitqError::Format {
+        path: pstr.to_string(),
+        what,
+    };
+    let needle = b"\"signature\":\"";
+    let pos = text
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .ok_or_else(|| fmt("meta.signature key not found in header text".into()))?;
+    let val_start = pos + needle.len();
+    if val_start + 64 > text.len() || &text[val_start..val_start + 64] != sig.as_bytes() {
+        return Err(fmt("meta.signature span malformed".into()));
+    }
+    let mut h_sig = Sha256::new();
+    h_sig.update(&text[..val_start]);
+    h_sig.update([b'0'; 64]);
+    h_sig.update(&text[val_start + 64..]);
+    let got_sig = hex::encode(h_sig.finalize());
+    if got_sig != sig {
+        return Err(fmt(format!(
+            "meta.signature mismatch (got {got_sig}, header {sig})"
+        )));
+    }
+    Ok(())
+}
+
 impl FitqFile {
-    /// Open a `.fitq` file, parse its header, and validate magic, version, signature, and bounds.
+    /// Open a FITQ v1 `.fitq` file OR a FITQ v2 folder / `fitq_manifest.json` + sharded `.safetensors`.
     ///
-    /// Note: this verifies the container `meta.signature` over the full header JSON (~15 ms on a
-    /// 14 MB header) and bounds-checks every tensor part against the file length. Individual
-    /// tensor `tensor_sha256` digests can be verified on demand via [`Self::verify_tensor`].
+    /// Automatically detects container version, validates signature, `weights_sha256` (v2),
+    /// `required_features`, and bounds-checks every tensor part against its backing file.
     pub fn open(path: &Path) -> Result<Self, FitqError> {
+        if path.is_dir() {
+            let man = path.join(FITQ_MANIFEST_NAME);
+            if man.is_file() {
+                return Self::open_v2(&man);
+            }
+            if let Some((fp, _)) = resolve_fitq_target(path) {
+                return Self::open(&fp);
+            }
+            return Err(FitqError::Format {
+                path: path.display().to_string(),
+                what: format!("directory contains neither {FITQ_MANIFEST_NAME} nor a single .fitq file"),
+            });
+        }
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if fname == FITQ_MANIFEST_NAME || ext.eq_ignore_ascii_case("json") {
+            return Self::open_v2(path);
+        }
+        if ext.eq_ignore_ascii_case("safetensors") {
+            if let Some(parent) = path.parent() {
+                let man = parent.join(FITQ_MANIFEST_NAME);
+                if man.is_file() {
+                    return Self::open_v2(&man);
+                }
+            }
+        }
+        Self::open_v1(path)
+    }
+
+    fn open_v1(path: &Path) -> Result<Self, FitqError> {
         let pstr = path.display().to_string();
         let io = |source| FitqError::Io {
             path: pstr.clone(),
@@ -437,7 +660,7 @@ impl FitqFile {
         }
         let ver = u32::from_le_bytes([pre[4], pre[5], pre[6], pre[7]]);
         if ver != FITQ_VERSION {
-            return Err(fmt(format!("unsupported FITQ version {ver} (want 1)")));
+            return Err(fmt(format!("unsupported FITQ binary version {ver} (want 1)")));
         }
         let hlen = u64::from_le_bytes([
             pre[8], pre[9], pre[10], pre[11], pre[12], pre[13], pre[14], pre[15],
@@ -480,26 +703,7 @@ impl FitqFile {
         if !is_hex64(&sig) || !is_hex64(&wsha) {
             return Err(fmt("meta.signature or weights_sha256 not 64 hex".into()));
         }
-        // Verify header signature (`FORMAT.md §4.2.1`): replace `"signature":"<64>"` with 64 '0's.
-        let needle = b"\"signature\":\"";
-        let pos = text
-            .windows(needle.len())
-            .position(|w| w == needle)
-            .ok_or_else(|| fmt("meta.signature key not found in header text".into()))?;
-        let val_start = pos + needle.len();
-        if val_start + 64 > text.len() || &text[val_start..val_start + 64] != sig.as_bytes() {
-            return Err(fmt("meta.signature span malformed".into()));
-        }
-        let mut h_sig = Sha256::new();
-        h_sig.update(&text[..val_start]);
-        h_sig.update([b'0'; 64]);
-        h_sig.update(&text[val_start + 64..]);
-        let got_sig = hex::encode(h_sig.finalize());
-        if got_sig != sig {
-            return Err(fmt(format!(
-                "meta.signature mismatch (got {got_sig}, header {sig})"
-            )));
-        }
+        verify_header_signature(text, &sig, &pstr)?;
 
         let tsha_map: HashMap<String, String> = hdr
             .get_mut("meta")
@@ -607,6 +811,7 @@ impl FitqFile {
                     layer,
                     role,
                     shape,
+                    shard: 0,
                     parts,
                     code,
                     unit,
@@ -614,16 +819,22 @@ impl FitqFile {
                     rot_out,
                     sign_in,
                     dtype,
+                    tile_order_input_major: false,
+                    block_float: None,
                     sha256,
                 },
             );
         }
 
+        let shard_file = file.try_clone().map_err(io)?;
         let meta = hdr.get_mut("meta").map(Value::take).unwrap_or(Value::Null);
         Ok(Self {
             path: path.to_path_buf(),
+            version: FITQ_VERSION,
+            tile_order_input_major: false,
             file,
             file_len,
+            shards: vec![(shard_file, file_len)],
             base,
             weights_sha256: wsha,
             signature: sig,
@@ -632,19 +843,373 @@ impl FitqFile {
         })
     }
 
-    /// Path of the opened `.fitq` file.
+    fn open_v2(manifest_path: &Path) -> Result<Self, FitqError> {
+        let pstr = manifest_path.display().to_string();
+        let io = |p: &Path, source| FitqError::Io {
+            path: p.display().to_string(),
+            source,
+        };
+        let fmt = |what: String| FitqError::Format {
+            path: pstr.clone(),
+            what,
+        };
+        let folder = manifest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let text = std::fs::read(manifest_path).map_err(|e| io(manifest_path, e))?;
+        let mut hdr: Value =
+            serde_json::from_slice(&text).map_err(|e| fmt(format!("manifest JSON: {e}")))?;
+        if hdr.get("format").and_then(Value::as_str) != Some("FITQ")
+            || hdr.get("version").and_then(Value::as_u64) != Some(2)
+        {
+            return Err(fmt("manifest format/version mismatch (want FITQ v2)".into()));
+        }
+        if hdr.get("tile_order").and_then(Value::as_str) != Some("input_major") {
+            return Err(fmt("manifest tile_order must be 'input_major'".into()));
+        }
+        let sig = hdr
+            .pointer("/meta/signature")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fmt("meta.signature missing".into()))?
+            .to_string();
+        let wsha = hdr
+            .pointer("/meta/weights_sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fmt("meta.weights_sha256 missing".into()))?
+            .to_string();
+        if !is_hex64(&sig) || !is_hex64(&wsha) {
+            return Err(fmt("meta.signature or weights_sha256 not 64 hex".into()));
+        }
+        verify_header_signature(&text, &sig, &pstr)?;
+
+        // Check meta.required_features (only "exact_block_float" is supported).
+        if let Some(rf) = hdr.pointer("/meta/required_features") {
+            let arr = rf
+                .as_array()
+                .ok_or_else(|| fmt("meta.required_features must be an array".into()))?;
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| fmt("meta.required_features entry not a string".into()))?;
+                if s != "exact_block_float" {
+                    return Err(fmt(format!(
+                        "unsupported FITQ 2.0 required feature '{s}'"
+                    )));
+                }
+            }
+        }
+
+        // Verify logical layout-invariant weights_sha256 before mutating hdr.
+        let tsha_raw = hdr
+            .pointer("/meta/tensor_sha256")
+            .and_then(Value::as_object)
+            .ok_or_else(|| fmt("meta.tensor_sha256 missing".into()))?;
+        let tensors_ref = hdr
+            .get("tensors")
+            .and_then(Value::as_object)
+            .ok_or_else(|| fmt("tensors object missing".into()))?;
+        if tensors_ref.is_empty() {
+            return Err(fmt("tensors object empty".into()));
+        }
+        let got_wsha =
+            logical_weights_sha256_v2(tsha_raw, tensors_ref).map_err(fmt)?;
+        if got_wsha != wsha {
+            return Err(fmt(format!(
+                "meta.weights_sha256 mismatch (got {got_wsha}, manifest {wsha})"
+            )));
+        }
+
+        // Open and parse safetensors headers for all declared shards.
+        let shards_arr = hdr
+            .pointer("/meta/shards")
+            .and_then(Value::as_array)
+            .ok_or_else(|| fmt("meta.shards missing".into()))?;
+        if shards_arr.is_empty() {
+            return Err(fmt("meta.shards empty".into()));
+        }
+        let mut shards: Vec<(File, u64)> = Vec::with_capacity(shards_arr.len());
+        let mut shard_headers: Vec<(u64, HashMap<String, (u64, u64)>)> =
+            Vec::with_capacity(shards_arr.len());
+        for (si, sm) in shards_arr.iter().enumerate() {
+            let fname = sm
+                .get("file")
+                .and_then(Value::as_str)
+                .ok_or_else(|| fmt(format!("meta.shards[{si}].file missing")))?;
+            if fname.contains('/') || fname.contains('\\') || fname == "." || fname == ".." {
+                return Err(fmt(format!("meta.shards[{si}].file invalid: {fname}")));
+            }
+            let declared_bytes = sm
+                .get("bytes")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| fmt(format!("meta.shards[{si}].bytes missing")))?;
+            let declared_doff = sm
+                .get("data_offset")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| fmt(format!("meta.shards[{si}].data_offset missing")))?;
+            let sp = folder.join(fname);
+            let sf = File::open(&sp).map_err(|e| io(&sp, e))?;
+            let slen = sf.metadata().map_err(|e| io(&sp, e))?.len();
+            if slen != declared_bytes || slen < 8 {
+                return Err(fmt(format!(
+                    "shard {fname} size {slen} != manifest {declared_bytes}"
+                )));
+            }
+            let mut hlen_buf = [0u8; 8];
+            sf.read_exact_at(&mut hlen_buf, 0).map_err(|e| io(&sp, e))?;
+            let hlen = u64::from_le_bytes(hlen_buf);
+            let doff = 8u64
+                .checked_add(hlen)
+                .ok_or_else(|| fmt(format!("shard {fname} header length overflow")))?;
+            if doff != declared_doff || doff > slen {
+                return Err(fmt(format!(
+                    "shard {fname} data_offset {doff} != manifest {declared_doff}"
+                )));
+            }
+            let mut hraw =
+                vec![0u8; usize::try_from(hlen).map_err(|_| fmt("shard header too large".into()))?];
+            sf.read_exact_at(&mut hraw, 8).map_err(|e| io(&sp, e))?;
+            let st_hdr: Value = serde_json::from_slice(&hraw)
+                .map_err(|e| fmt(format!("shard {fname} safetensors header JSON: {e}")))?;
+            let st_obj = st_hdr
+                .as_object()
+                .ok_or_else(|| fmt(format!("shard {fname} header not an object")))?;
+            let data_len = slen - doff;
+            let mut entries = HashMap::with_capacity(st_obj.len());
+            for (k, v) in st_obj {
+                if k == "__metadata__" {
+                    continue;
+                }
+                let offs = v
+                    .get("data_offsets")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| fmt(format!("shard {fname} entry {k}: missing data_offsets")))?;
+                if offs.len() != 2 {
+                    return Err(fmt(format!("shard {fname} entry {k}: bad data_offsets")));
+                }
+                let s0 = offs[0]
+                    .as_u64()
+                    .ok_or_else(|| fmt(format!("shard {fname} entry {k}: bad offset[0]")))?;
+                let s1 = offs[1]
+                    .as_u64()
+                    .ok_or_else(|| fmt(format!("shard {fname} entry {k}: bad offset[1]")))?;
+                if s0 > s1 || s1 > data_len {
+                    return Err(fmt(format!(
+                        "shard {fname} entry {k}: offsets [{s0}, {s1}] out of range {data_len}"
+                    )));
+                }
+                entries.insert(k.clone(), (doff + s0, s1 - s0));
+            }
+            shards.push((sf, slen));
+            shard_headers.push((doff, entries));
+        }
+
+        let tsha_map: HashMap<String, String> = hdr
+            .get_mut("meta")
+            .and_then(Value::as_object_mut)
+            .and_then(|m| m.remove("tensor_sha256"))
+            .and_then(|v| match v {
+                Value::Object(map) => Some(
+                    map.into_iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .ok_or_else(|| fmt("meta.tensor_sha256 missing".into()))?;
+
+        let raw_tensors = match hdr.get_mut("tensors").map(Value::take) {
+            Some(Value::Object(map)) => map,
+            _ => return Err(fmt("tensors object missing".into())),
+        };
+
+        let mut tensors = HashMap::with_capacity(raw_tensors.len());
+        for (name, rec) in raw_tensors {
+            let obj = rec
+                .as_object()
+                .ok_or_else(|| fmt(format!("tensor {name}: not an object")))?;
+            let kind_s = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .ok_or_else(|| fmt(format!("tensor {name}: kind missing")))?;
+            let kind = FitqKind::parse(kind_s)
+                .ok_or_else(|| fmt(format!("tensor {name}: unknown kind {kind_s}")))?;
+            let layer = obj.get("layer").and_then(Value::as_i64).unwrap_or(-1);
+            let role = obj
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let shape: Vec<u64> = obj
+                .get("shape")
+                .and_then(Value::as_array)
+                .ok_or_else(|| fmt(format!("tensor {name}: shape missing")))?
+                .iter()
+                .map(|v| {
+                    v.as_u64()
+                        .ok_or_else(|| fmt(format!("tensor {name}: non-u64 shape")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let shard = obj
+                .get("shard")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| fmt(format!("tensor {name}: shard missing")))?
+                as usize;
+            if shard >= shards.len() {
+                return Err(fmt(format!(
+                    "tensor {name}: shard {shard} out of range {}",
+                    shards.len()
+                )));
+            }
+            let parts_obj = obj
+                .get("parts")
+                .and_then(Value::as_object)
+                .ok_or_else(|| fmt(format!("tensor {name}: parts missing")))?;
+            let mut parts = HashMap::with_capacity(parts_obj.len());
+            let (_doff, st_entries) = &shard_headers[shard];
+            for (pn, pv) in parts_obj {
+                let st_name = pv
+                    .as_str()
+                    .ok_or_else(|| fmt(format!("tensor {name}.{pn}: v2 part not a string")))?;
+                let &(abs_off, len) = st_entries.get(st_name).ok_or_else(|| {
+                    fmt(format!(
+                        "tensor {name}.{pn}: safetensors key '{st_name}' missing in shard {shard}"
+                    ))
+                })?;
+                if len == 0 {
+                    return Err(fmt(format!("tensor {name}.{pn}: empty part")));
+                }
+                parts.insert(pn.clone(), (abs_off, len));
+            }
+            let code = match obj.get("code").and_then(Value::as_str) {
+                Some(cs) => {
+                    let parsed = FitqCode::parse(cs)
+                        .ok_or_else(|| fmt(format!("tensor {name}: unknown code {cs}")))?;
+                    if !parsed.is_v2() {
+                        return Err(fmt(format!(
+                            "tensor {name}: FITQ 1.0 code '{cs}' is illegal in container version 2"
+                        )));
+                    }
+                    Some(parsed)
+                }
+                None => None,
+            };
+            let unit = obj.get("unit").and_then(Value::as_f64).map(|u| u as f32);
+            let rot_in = obj.get("rot_in").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let rot_out = obj.get("rot_out").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let sign_in = obj
+                .get("sign_in")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let dtype = obj.get("dtype").and_then(Value::as_str).map(str::to_string);
+            let block_float = match obj.get("block_float") {
+                Some(bf_val) => {
+                    let bf = bf_val
+                        .as_object()
+                        .ok_or_else(|| fmt(format!("tensor {name}: block_float not object")))?;
+                    let bf_fmt = bf
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| fmt(format!("tensor {name}: block_float.format missing")))?
+                        .to_string();
+                    let blk = bf
+                        .get("block")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| fmt(format!("tensor {name}: block_float.block missing")))?;
+                    if blk.len() != 2 {
+                        return Err(fmt(format!("tensor {name}: block_float.block len != 2")));
+                    }
+                    let br = blk[0]
+                        .as_u64()
+                        .ok_or_else(|| fmt(format!("tensor {name}: block_float.block[0]")))?;
+                    let bc = blk[1]
+                        .as_u64()
+                        .ok_or_else(|| fmt(format!("tensor {name}: block_float.block[1]")))?;
+                    let scale = bf
+                        .get("scale")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| fmt(format!("tensor {name}: block_float.scale missing")))?
+                        .to_string();
+                    Some(BlockFloatSpec {
+                        format: bf_fmt,
+                        block: [br, bc],
+                        scale,
+                    })
+                }
+                None => None,
+            };
+            let sha256 = tsha_map.get(&name).cloned();
+            tensors.insert(
+                name,
+                FitqTensor {
+                    kind,
+                    layer,
+                    role,
+                    shape,
+                    shard,
+                    parts,
+                    code,
+                    unit,
+                    rot_in,
+                    rot_out,
+                    sign_in,
+                    dtype,
+                    tile_order_input_major: true,
+                    block_float,
+                    sha256,
+                },
+            );
+        }
+
+        let primary_file = shards[0].0.try_clone().map_err(|e| io(manifest_path, e))?;
+        let total_len: u64 = shards.iter().map(|(_, l)| *l).sum();
+        let meta = hdr.get_mut("meta").map(Value::take).unwrap_or(Value::Null);
+        Ok(Self {
+            path: manifest_path.to_path_buf(),
+            version: FITQ_VERSION_V2,
+            tile_order_input_major: true,
+            file: primary_file,
+            file_len: total_len,
+            shards,
+            base: 0,
+            weights_sha256: wsha,
+            signature: sig,
+            meta,
+            tensors,
+        })
+    }
+
+    /// Container version (`1` for `.fitq` binary, `2` for FITQ 2.0 sharded safetensors).
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Whether this container is FITQ 2.0.
+    #[must_use]
+    pub fn is_v2(&self) -> bool {
+        self.version >= FITQ_VERSION_V2
+    }
+
+    /// Whether packed tensors use `input_major` (`[K/16, N/16, W]`) tile ordering.
+    #[must_use]
+    pub fn tile_order_input_major(&self) -> bool {
+        self.tile_order_input_major
+    }
+
+    /// Path of the opened `.fitq` file or `fitq_manifest.json`.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// File length in bytes.
+    /// File length in bytes (total across shards for FITQ 2.0).
     #[must_use]
     pub fn file_len(&self) -> u64 {
         self.file_len
     }
 
-    /// Absolute byte offset where tensor part data begins.
+    /// Absolute byte offset where tensor part data begins (`0` for FITQ 2.0).
     #[must_use]
     pub fn data_base(&self) -> u64 {
         self.base
@@ -664,29 +1229,65 @@ impl FitqFile {
         self.tensors.contains_key(name)
     }
 
-    /// Absolute `(offset, length)` in the `.fitq` file of `tensor.part`.
-    pub fn part_extent(&self, name: &str, part: &str) -> Result<(u64, u64), FitqError> {
+    /// `(shard_index, absolute_offset_in_shard, byte_length)` of `tensor.part`.
+    pub fn part_shard_extent(&self, name: &str, part: &str) -> Result<(usize, u64, u64), FitqError> {
         let t = self.tensor(name)?;
         let &(off, len) = t.parts.get(part).ok_or_else(|| FitqError::Missing {
             name: format!("{name}.{part}"),
             what: "part missing".into(),
         })?;
-        Ok((self.base + off, len))
+        Ok((t.shard, self.base + off, len))
+    }
+
+    /// Absolute `(offset, length)` in the backing shard file of `tensor.part`.
+    pub fn part_extent(&self, name: &str, part: &str) -> Result<(u64, u64), FitqError> {
+        let (_, abs_off, len) = self.part_shard_extent(name, part)?;
+        Ok((abs_off, len))
     }
 
     /// Read the exact bytes of `tensor.part` into a newly allocated buffer.
     pub fn read_part(&self, name: &str, part: &str) -> Result<Vec<u8>, FitqError> {
-        let (off, len) = self.part_extent(name, part)?;
+        let (shard, off, len) = self.part_shard_extent(name, part)?;
         let n = usize::try_from(len).map_err(|_| FitqError::Format {
             path: self.path.display().to_string(),
             what: format!("{name}.{part}: length {len} overflows usize"),
         })?;
         let mut buf = vec![0u8; n];
-        self.read_exact_at(&mut buf, off)?;
+        self.read_shard_exact_at(shard, &mut buf, off)?;
         Ok(buf)
     }
 
-    /// Read a byte range at absolute file offset `abs_off` into `dst`.
+    /// Read the exact bytes of `tensor.part` directly into caller-provided `dst`.
+    pub fn read_part_into(&self, name: &str, part: &str, dst: &mut [u8]) -> Result<(), FitqError> {
+        let (shard, off, len) = self.part_shard_extent(name, part)?;
+        if dst.len() as u64 != len {
+            return Err(FitqError::Format {
+                path: self.path.display().to_string(),
+                what: format!("{name}.{part}: dst len {} != part len {len}", dst.len()),
+            });
+        }
+        self.read_shard_exact_at(shard, dst, off)
+    }
+
+    /// Read a byte range at absolute offset `abs_off` in shard `shard` into `dst`.
+    pub fn read_shard_exact_at(
+        &self,
+        shard: usize,
+        dst: &mut [u8],
+        abs_off: u64,
+    ) -> Result<(), FitqError> {
+        let (f, _) = self.shards.get(shard).ok_or_else(|| FitqError::Format {
+            path: self.path.display().to_string(),
+            what: format!("invalid shard index {shard}"),
+        })?;
+        f.read_exact_at(dst, abs_off)
+            .map_err(|source| FitqError::Io {
+                path: self.path.display().to_string(),
+                source,
+            })
+    }
+
+    /// Read a byte range at absolute file offset `abs_off` in the primary file (v1) into `dst`.
     pub fn read_exact_at(&self, dst: &mut [u8], abs_off: u64) -> Result<(), FitqError> {
         self.file
             .read_exact_at(dst, abs_off)
@@ -694,6 +1295,41 @@ impl FitqFile {
                 path: self.path.display().to_string(),
                 source,
             })
+    }
+
+    /// Read `s_row` for a `plain8` or `packed` tensor as `Vec<f32>` (handles both FITQ 1.0 `F16`
+    /// and FITQ 2.0 `F32` row scales transparently).
+    pub fn read_s_row_f32(&self, name: &str) -> Result<Vec<f32>, FitqError> {
+        let t = self.tensor(name)?;
+        if t.shape.is_empty() {
+            return Err(FitqError::Format {
+                path: self.path.display().to_string(),
+                what: format!("{name}: empty shape for s_row"),
+            });
+        }
+        let n = t.shape[0] as usize;
+        let sb = self.read_part(name, "s_row")?;
+        if sb.len() == n * 4 {
+            Ok(sb
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect())
+        } else if sb.len() == n * 2 {
+            Ok(sb
+                .chunks_exact(2)
+                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect())
+        } else {
+            Err(FitqError::Format {
+                path: self.path.display().to_string(),
+                what: format!(
+                    "{name}.s_row: unexpected length {} B for N={n} (want {} or {})",
+                    sb.len(),
+                    n * 2,
+                    n * 4
+                ),
+            })
+        }
     }
 
     /// Verify a tensor's `meta.tensor_sha256` against its part bytes on disk.
@@ -745,6 +1381,10 @@ impl FitqFile {
         let t = self.tensor(name)?;
         match t.kind {
             FitqKind::Exact => {
+                if t.block_float.is_some() {
+                    let (w, _, _) = self.decode_matrix_f32(name)?;
+                    return Ok(f32_slice_to_bf16_bytes(&w));
+                }
                 let raw = self.read_part(name, "data")?;
                 match t.dtype.as_deref().unwrap_or("BF16") {
                     "BF16" => Ok(raw),
@@ -764,10 +1404,13 @@ impl FitqFile {
                         }
                         Ok(out)
                     }
-                    other => Err(FitqError::Format {
-                        path: self.path.display().to_string(),
-                        what: format!("{name}: unsupported exact dtype {other}"),
-                    }),
+                    dt => {
+                        let vals = exact_bytes_to_f32(&raw, dt).map_err(|what| FitqError::Format {
+                            path: self.path.display().to_string(),
+                            what: format!("{name}: {what}"),
+                        })?;
+                        Ok(f32_slice_to_bf16_bytes(&vals))
+                    }
                 }
             }
             FitqKind::Int8Row => {
@@ -1264,50 +1907,56 @@ impl FitqFile {
     /// Returns the total non-PLE bytes advised.
     pub fn drop_non_ple_page_cache(&self) -> u64 {
         const PAGE: u64 = 4096;
-        let mut keep: Vec<(u64, u64)> = Vec::new();
+        let mut keep_by_shard: Vec<Vec<(u64, u64)>> = vec![Vec::new(); self.shards.len()];
         for (name, t) in &self.tensors {
             if !name.contains(".ngram_embedding.") {
                 continue;
             }
+            let Some((_, slen)) = self.shards.get(t.shard) else {
+                continue;
+            };
             for part in ["streams", "u8"] {
                 if let Some(&(off, len)) = t.parts.get(part) {
                     if len > 0 {
                         let lo = (self.base + off) & !(PAGE - 1);
                         let hi = (self.base + off + len)
                             .next_multiple_of(PAGE)
-                            .min(self.file_len);
+                            .min(*slen);
                         if hi > lo {
-                            keep.push((lo, hi));
+                            keep_by_shard[t.shard].push((lo, hi));
                         }
                     }
                 }
             }
         }
-        keep.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(keep.len());
-        for (lo, hi) in keep {
-            if let Some(last) = merged.last_mut() {
-                if lo <= last.1 {
-                    last.1 = last.1.max(hi);
-                    continue;
-                }
-            }
-            merged.push((lo, hi));
-        }
         let mut dropped = 0u64;
-        let mut cur = 0u64;
-        for (lo, hi) in merged {
-            if lo > cur {
-                let n = lo - cur;
-                crate::dio::fadvise_dontneed_range(&self.file, cur, n);
+        for (si, (file, slen)) in self.shards.iter().enumerate() {
+            let keep = &mut keep_by_shard[si];
+            keep.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(keep.len());
+            for &(lo, hi) in keep.iter() {
+                if let Some(last) = merged.last_mut() {
+                    if lo <= last.1 {
+                        last.1 = last.1.max(hi);
+                        continue;
+                    }
+                }
+                merged.push((lo, hi));
+            }
+            let mut cur = 0u64;
+            for (lo, hi) in merged {
+                if lo > cur {
+                    let n = lo - cur;
+                    crate::dio::fadvise_dontneed_range(file, cur, n);
+                    dropped += n;
+                }
+                cur = cur.max(hi);
+            }
+            if *slen > cur {
+                let n = *slen - cur;
+                crate::dio::fadvise_dontneed_range(file, cur, n);
                 dropped += n;
             }
-            cur = cur.max(hi);
-        }
-        if self.file_len > cur {
-            let n = self.file_len - cur;
-            crate::dio::fadvise_dontneed_range(&self.file, cur, n);
-            dropped += n;
         }
         dropped
     }
@@ -1372,6 +2021,20 @@ impl FitqFile {
         match t.kind {
             FitqKind::Exact => {
                 let raw = self.read_part(name, "data")?;
+                if let Some(bf) = &t.block_float {
+                    let st = self.tensor(&bf.scale)?;
+                    let sraw = self.read_part(&bf.scale, "data")?;
+                    let dt = t.dtype.as_deref().unwrap_or("U8");
+                    let sdt = st.dtype.as_deref().unwrap_or("U8");
+                    let (out, out_k) =
+                        exact_block_float_to_f32(bf, dt, &raw, n, k, sdt, &sraw).map_err(
+                            |what| FitqError::Format {
+                                path: self.path.display().to_string(),
+                                what: format!("{name}: {what}"),
+                            },
+                        )?;
+                    return Ok((out, n, out_k));
+                }
                 let out = exact_bytes_to_f32(&raw, t.dtype.as_deref().unwrap_or("BF16")).map_err(
                     |what| FitqError::Format {
                         path: self.path.display().to_string(),
@@ -1396,10 +2059,10 @@ impl FitqFile {
             }
             FitqKind::Plain8 => {
                 let u = self.read_part(name, "u8")?;
-                let sb = self.read_part(name, "s_row")?;
+                let s_row = self.read_s_row_f32(name)?;
                 let mut w = vec![0f32; n * k];
                 for r in 0..n {
-                    let s = f16_to_f32(u16::from_le_bytes([sb[2 * r], sb[2 * r + 1]]));
+                    let s = s_row[r];
                     let u_row = &u[r * k..(r + 1) * k];
                     let w_row = &mut w[r * k..(r + 1) * k];
                     for c in 0..k {
@@ -1419,8 +2082,16 @@ impl FitqFile {
                     what: format!("{name}: missing unit"),
                 })?;
                 let streams = self.read_part(name, "streams")?;
-                let sb = self.read_part(name, "s_row")?;
-                let mut w = decode_packed_rotated_f32(code, unit, &streams, &sb, n, k);
+                let s_row = self.read_s_row_f32(name)?;
+                let mut w = decode_packed_rotated_f32_order(
+                    code,
+                    unit,
+                    &streams,
+                    &s_row,
+                    n,
+                    k,
+                    t.tile_order_input_major,
+                );
                 self.unrotate_matrix_f32(name, t, &mut w, n, k)?;
                 Ok((w, n, k))
             }
@@ -1545,11 +2216,7 @@ impl FitqFile {
                 for b in &mut u {
                     *b ^= 0x80;
                 }
-                let sb = self.read_part(name, "s_row")?;
-                let s: Vec<f32> = sb
-                    .chunks_exact(2)
-                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                    .collect();
+                let s = self.read_s_row_f32(name)?;
                 return Ok((u, s, sg, true));
             }
         }
@@ -1568,11 +2235,11 @@ impl FitqFile {
             let src = self.read_signs_f32(si)?;
             let sg = target_sg.unwrap_or(&src);
             let mut q = self.read_part(name, "u8")?;
-            let sb = self.read_part(name, "s_row")?;
+            let sr_f32 = self.read_s_row_f32(name)?;
             if src.len() != k
                 || sg.len() != k
                 || n.checked_mul(k) != Some(q.len())
-                || n.checked_mul(2) != Some(sb.len())
+                || sr_f32.len() != n
             {
                 return Err(FitqError::Format {
                     path: self.path.display().to_string(),
@@ -1586,17 +2253,16 @@ impl FitqFile {
             std::thread::scope(|scope| {
                 for ((bytes, input), output) in q
                     .chunks_mut(rows * k)
-                    .zip(sb.chunks(rows * 2))
+                    .zip(sr_f32.chunks(rows))
                     .zip(scales.chunks_mut(rows))
                 {
                     scope.spawn(move || {
                         let mut row = vec![0.0; k];
-                        for ((dst, scale), out) in bytes
+                        for ((dst, &s), out) in bytes
                             .chunks_exact_mut(k)
-                            .zip(input.chunks_exact(2))
+                            .zip(input.iter())
                             .zip(output)
                         {
-                            let s = f16_to_f32(u16::from_le_bytes([scale[0], scale[1]]));
                             for c in 0..k {
                                 row[c] = (f32::from(dst[c]) - 128.0) * s;
                             }
@@ -1803,10 +2469,11 @@ fn extract_window(words: &[u32], b_bits: usize, l: usize, ks: usize, t: usize) -
     acc
 }
 
-/// Extract planar fine word `f_t` (4 byte lanes) for step `t` (`FORMAT.md §6.3`).
+/// Extract planar fine word `f_t` (4 byte lanes) for step `t` (`FORMAT.md 1.0 §6.3`, `2.0 §3`).
 #[inline]
 fn extract_fine(wf: &[u32], fine: usize, t: usize) -> u32 {
     match fine {
+        1 => (wf[t >> 3] >> (t & 7)) & 0x0101_0101,
         2 => (wf[t >> 2] >> (2 * (t & 3))) & 0x0303_0303,
         4 => (wf[t >> 1] >> (4 * (t & 1))) & 0x0F0F_0F0F,
         3 => {
@@ -1830,18 +2497,25 @@ fn extract_fine(wf: &[u32], fine: usize, t: usize) -> u32 {
     }
 }
 
-/// Return `(total_words, coarse_words)` (`u32` count; `coarse_words == 0` for monolithic `SyAv`)
-/// for a trellis ring of `nvals` values (`nvals > 0`, `nvals % 32 == 0`, `nvals <= 256`;
-/// `FORMAT.md §5.6, §6.1, §6.3`).
+/// Return `(total_words, coarse_words)` (`u32` count; `coarse_words == 0` for FITQ 1.0 monolithic
+/// `SyAv`, `wc` otherwise) for a trellis ring of `nvals` values (`nvals > 0`, `nvals % 32 == 0`,
+/// `nvals <= 256`; `FORMAT.md 1.0 §5.6, §6.1, §6.3`, `2.0 §3`).
 #[must_use]
 pub const fn ring_words(code: FitqCode, nvals: usize) -> (usize, usize) {
     let sp = code.spec();
-    let n = nvals / 4;
+    let ns = nvals / sp.v;
+    let wc = (ns * sp.ks).div_ceil(32);
     if sp.fam == 0 {
-        ((n * sp.ks).div_ceil(32), 0)
+        (wc, 0)
     } else {
-        let wc = (n * sp.ks).div_ceil(32);
-        let wf = (sp.fine * n) / 8;
+        let wf = match sp.fine {
+            0 => 0,
+            1 => ns.div_ceil(8),
+            2 => ns / 4,
+            3 => (3 * ns).div_ceil(8),
+            4 => ns / 2,
+            _ => 0,
+        };
         (wc + wf, wc)
     }
 }
@@ -1861,37 +2535,78 @@ pub const fn packedrow_row_bytes(code: FitqCode, row_dim: usize) -> usize {
 }
 
 /// Decode one trellis ring of `out.len()` values (`32..=256`, multiple of 32) from `words`
-/// (`ring_words(code, out.len()).0` `u32` words) into `out` (`FORMAT.md §5.6, §6.2–6.3`).
+/// (`ring_words(code, out.len()).0` `u32` words) into `out` (all 7 FITQ 1.0 + 15 FITQ 2.0 codes).
 pub fn decode_ring_n(code: FitqCode, words: &[u32], out: &mut [u8]) {
     let sp = code.spec();
-    let n = out.len() / 4;
+    let ns = out.len() / sp.v;
     let (_, wc) = ring_words(code, out.len());
-    let b_bits = n * sp.ks;
+    let b_bits = ns * sp.ks;
     if sp.fam == 0 {
-        for t in 0..n {
+        for t in 0..ns {
             let x = extract_window(words, b_bits, sp.l, sp.ks, t);
             let r1 = x.wrapping_mul(SY_K[t & 3]);
             let r = (r1 & SY_M).wrapping_mul(0x11).wrapping_add(r1);
             let b = r.to_le_bytes();
             out[4 * t..4 * t + 4].copy_from_slice(&b);
         }
-    } else {
-        let wf = &words[wc..];
-        let m = 0x0F0F_0F0Fu32;
-        for t in 0..n {
-            let x = extract_window(&words[..wc], b_bits, sp.l, sp.ks, t);
-            let a = x.wrapping_mul(SP_K0[t & 3]);
-            let mut cc = (a & m).wrapping_add((a >> 4) & m);
-            if sp.fam == 2 {
-                cc = cc.wrapping_add(x.wrapping_mul(SP_K1[t & 3]) & m);
-            }
-            let f = extract_fine(wf, sp.fine, t);
-            let r = sp
-                .sc
-                .wrapping_mul(cc)
-                .wrapping_add(sp.delta.wrapping_mul(f));
-            let b = r.to_le_bytes();
-            out[4 * t..4 * t + 4].copy_from_slice(&b);
+        return;
+    }
+    let wf = &words[wc..];
+    let nq = sp.v / 4;
+    let m = 0x0F0F_0F0Fu32;
+    for t in 0..ns {
+        let x = extract_window(&words[..wc], b_bits, sp.l, sp.ks, t);
+        let a = x.wrapping_mul(SP_K0[t & 3]);
+        let b_ = x.wrapping_mul(SP_K1[t & 3]);
+        let f = if sp.fine > 0 {
+            extract_fine(wf, sp.fine, t)
+        } else {
+            0
+        };
+        let step_base = t * sp.v;
+        for qi in 0..nq {
+            let cc = match sp.fam {
+                // Q2 (V=4 or V=8)
+                1 => {
+                    let src = if qi == 0 { a } else { b_ };
+                    (src & m).wrapping_add((src >> 4) & m)
+                }
+                // Q3 (V=4)
+                2 => (a & m)
+                    .wrapping_add((a >> 4) & m)
+                    .wrapping_add(b_ & m),
+                // Q4 (V=4, fq6)
+                3 => (a & m)
+                    .wrapping_add((a >> 4) & m)
+                    .wrapping_add(b_ & m)
+                    .wrapping_add((b_ >> 4) & m),
+                // V16_LIN (V=16, fq0p5)
+                4 => (a >> (2 * qi)) & 0x0303_0303,
+                // V16_TERN (V=16, fq0p75)
+                5 => {
+                    let s = a.wrapping_sub((a >> 1) & 0x5555_5555);
+                    (s >> (2 * qi)) & 0x0303_0303
+                }
+                // U4_V8 (V=8, fq1)
+                6 => {
+                    if qi == 0 {
+                        a & m
+                    } else {
+                        (a >> 4) & m
+                    }
+                }
+                _ => 0,
+            };
+            let r = if sp.fine > 0 {
+                sp.sc
+                    .wrapping_mul(cc)
+                    .wrapping_add(sp.delta.wrapping_mul(f))
+            } else {
+                cc
+            };
+            let bytes = r.to_le_bytes();
+            let dst = step_base + 4 * qi;
+            out[dst..dst + 4].copy_from_slice(&bytes);
         }
     }
 }
@@ -2041,22 +2756,20 @@ pub fn decode_packedrow_bf16(
     }
 }
 
-/// Decode a `packed` tensor's tile-row-major `streams` + fp16 `s_row` into rotated-domain
-/// `f32` `[N, K]` (`FORMAT.md §5.1, §6.7`).
-pub fn decode_packed_rotated_f32(
+/// Decode a `packed` tensor's `streams` + fp32 `s_row` into rotated-domain `f32` `[N, K]`,
+/// supporting both FITQ 1.0 `row_major` (`[N/16, K/16, W]`) and FITQ 2.0 `input_major`
+/// (`[K/16, N/16, W]`) tile ordering.
+pub fn decode_packed_rotated_f32_order(
     code: FitqCode,
     unit: f32,
     streams: &[u8],
-    s_row_bytes: &[u8],
+    s_row: &[f32],
     n: usize,
     k: usize,
+    input_major: bool,
 ) -> Vec<f32> {
     let sp = code.spec();
     let centre = sp.c256 as f32 / 256.0;
-    let s_row: Vec<f32> = s_row_bytes
-        .chunks_exact(2)
-        .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-        .collect();
     let nt = n / 16;
     let kt = k / 16;
     let mut out = vec![0f32; n * k];
@@ -2066,7 +2779,11 @@ pub fn decode_packed_rotated_f32(
 
     for ti in 0..nt {
         for tj in 0..kt {
-            let tile_idx = ti * kt + tj;
+            let tile_idx = if input_major {
+                tj * nt + ti
+            } else {
+                ti * kt + tj
+            };
             let raw = &streams[tile_idx * tile_bytes..(tile_idx + 1) * tile_bytes];
             for (wi, chunk) in raw.chunks_exact(4).enumerate() {
                 words[wi] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -2084,6 +2801,23 @@ pub fn decode_packed_rotated_f32(
         }
     }
     out
+}
+
+/// Decode a FITQ 1.0 `packed` tensor's tile-row-major `streams` + fp16 `s_row` into rotated-domain
+/// `f32` `[N, K]` (`FORMAT.md §5.1, §6.7`).
+pub fn decode_packed_rotated_f32(
+    code: FitqCode,
+    unit: f32,
+    streams: &[u8],
+    s_row_bytes: &[u8],
+    n: usize,
+    k: usize,
+) -> Vec<f32> {
+    let s_row: Vec<f32> = s_row_bytes
+        .chunks_exact(2)
+        .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+        .collect();
+    decode_packed_rotated_f32_order(code, unit, streams, &s_row, n, k, false)
 }
 
 // ================================================================================================
@@ -2277,7 +3011,49 @@ pub fn pack_layout17_i4(q: &[i8], n: usize, k: usize) -> Vec<u8> {
     out
 }
 
-/// Convert `exact` raw bytes (`BF16`, `F32`, or `F16`) to `f32`.
+fn f8_e4m3_to_f32(v: u8) -> f32 {
+    let sign = if (v & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let e = ((v >> 3) & 0x0F) as i32;
+    let m = (v & 0x07) as f32;
+    if e == 15 && (v & 0x07) == 7 {
+        f32::NAN
+    } else if e == 0 {
+        sign * m * (2.0f32).powi(-9)
+    } else {
+        sign * (1.0 + m / 8.0) * (2.0f32).powi(e - 7)
+    }
+}
+
+fn f8_e5m2_to_f32(v: u8) -> f32 {
+    let sign = if (v & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let e = ((v >> 2) & 0x1F) as i32;
+    let m = (v & 0x03) as f32;
+    if e == 31 {
+        if (v & 0x03) == 0 {
+            sign * f32::INFINITY
+        } else {
+            f32::NAN
+        }
+    } else if e == 0 {
+        sign * m * (2.0f32).powi(-16)
+    } else {
+        sign * (1.0 + m / 4.0) * (2.0f32).powi(e - 15)
+    }
+}
+
+fn f8_e8m0_to_f32(v: u8) -> f32 {
+    if v == 255 {
+        f32::NAN
+    } else {
+        f32::from_bits(u32::from(v) << 23)
+    }
+}
+
+const FP4_E2M1_LUT: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+/// Convert `exact` raw bytes (`BF16`, `F32`, `F16`, `F8_E4M3`, `F8_E5M2`, `F8_E8M0`) to `f32`.
 fn exact_bytes_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
     match dtype {
         "BF16" => Ok(raw
@@ -2292,8 +3068,63 @@ fn exact_bytes_to_f32(raw: &[u8], dtype: &str) -> Result<Vec<f32>, String> {
             .chunks_exact(2)
             .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
             .collect()),
+        "F8_E4M3" => Ok(raw.iter().map(|&b| f8_e4m3_to_f32(b)).collect()),
+        "F8_E5M2" => Ok(raw.iter().map(|&b| f8_e5m2_to_f32(b)).collect()),
+        "F8_E8M0" => Ok(raw.iter().map(|&b| f8_e8m0_to_f32(b)).collect()),
         other => Err(format!("unsupported exact float dtype {other}")),
     }
+}
+
+/// Decode a FITQ 2.0 `exact` tensor with `block_float` (`fp8` or `fp4`) to `[n, out_k]` f32.
+fn exact_block_float_to_f32(
+    bf: &BlockFloatSpec,
+    dtype: &str,
+    raw: &[u8],
+    n: usize,
+    s: usize,
+    scale_dtype: &str,
+    scale_raw: &[u8],
+) -> Result<(Vec<f32>, usize), String> {
+    let (mut vals, out_k) = if bf.format == "fp4" {
+        let out_k = s * 2;
+        let mut out = vec![0f32; n * out_k];
+        for (i, &byte) in raw.iter().enumerate() {
+            out[2 * i] = FP4_E2M1_LUT[(byte & 0x0F) as usize];
+            out[2 * i + 1] = FP4_E2M1_LUT[(byte >> 4) as usize];
+        }
+        (out, out_k)
+    } else if bf.format == "fp8" {
+        (exact_bytes_to_f32(raw, dtype)?, s)
+    } else {
+        return Err(format!("unsupported block_float format '{}'", bf.format));
+    };
+    let br = bf.block[0] as usize;
+    let bc = bf.block[1] as usize;
+    if br == 0 || bc == 0 {
+        return Err("block_float block dims must be > 0".into());
+    }
+    let eff_sdt = if scale_dtype == "U8" {
+        "F8_E8M0"
+    } else {
+        scale_dtype
+    };
+    let scales = exact_bytes_to_f32(scale_raw, eff_sdt)?;
+    let nb_r = n.div_ceil(br);
+    let nb_c = out_k.div_ceil(bc);
+    if scales.len() != nb_r * nb_c {
+        return Err(format!(
+            "block_float scale count {} != {nb_r}*{nb_c}",
+            scales.len()
+        ));
+    }
+    for r in 0..n {
+        let sr = r / br;
+        let row = &mut vals[r * out_k..(r + 1) * out_k];
+        for c in 0..out_k {
+            row[c] *= scales[sr * nb_c + (c / bc)];
+        }
+    }
+    Ok((vals, out_k))
 }
 
 /// IEEE-754 binary16 -> binary32 (exact).
@@ -3219,6 +4050,360 @@ pub(crate) mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fitq2_all_15_codes_decode_and_invariants() {
+        let all_v2 = [
+            (FitqCode::Fq0p5, 3u8, 4usize),
+            (FitqCode::Fq0p75, 2u8, 6usize),
+            (FitqCode::Fq1, 15u8, 8usize),
+            (FitqCode::Fq1p25, 30u8, 10usize),
+            (FitqCode::Fq1p5, 30u8, 12usize),
+            (FitqCode::Fq1p75, 30u8, 14usize),
+            (FitqCode::Fq2, 45u8, 16usize),
+            (FitqCode::Fq2p5, 45u8, 20usize),
+            (FitqCode::Fq3, 38u8, 24usize),
+            (FitqCode::Fq3p5, 42u8, 28usize),
+            (FitqCode::Fq4, 57u8, 32usize),
+            (FitqCode::Fq4p5, 57u8, 36usize),
+            (FitqCode::Fq5, 229u8, 40usize),
+            (FitqCode::Fq5p5, 195u8, 44usize),
+            (FitqCode::Fq6, 240u8, 48usize),
+        ];
+        for (code, max_q, want_w) in all_v2 {
+            assert!(code.is_v2());
+            assert_eq!(FitqCode::parse(code.name()), Some(code));
+            assert_eq!(code.spec().w, want_w);
+            assert_eq!(ring_words(code, 256).0, want_w);
+
+            let zeros = vec![0u32; want_w];
+            let mut out = [0xAAu8; 256];
+            decode_ring_256(code, &zeros, &mut out);
+            assert!(
+                out.iter().all(|&b| b == 0),
+                "{code:?}: all-zero ring invariant failed"
+            );
+
+            let words: Vec<u32> = (0..want_w)
+                .map(|i| (i as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A)
+                .collect();
+            decode_ring_256(code, &words, &mut out);
+            assert!(out.iter().any(|&v| v > 0), "{code:?}: decoded all zeros");
+            assert!(
+                out.iter().all(|&v| v <= max_q),
+                "{code:?}: value exceeded max_q {max_q}"
+            );
+        }
+    }
+
+    #[test]
+    fn fitq2_sharded_folder_open_verify_and_decode() {
+        let dir = saber_test_scratch::ScratchDir::new("fitq2_sharded");
+        let root = dir.path();
+
+        // Build two tiny sharded safetensors files + canonical fitq_manifest.json.
+        let sign_bits: Vec<u8> = 0x0000_A55Au32.to_le_bytes().to_vec();
+        let u8_mat: Vec<u8> = (0..16 * 16).map(|i| ((i * 7 + 13) % 251) as u8).collect();
+        let s_row_f32: Vec<u8> = (0..16)
+            .flat_map(|i| (0.05f32 * (i as f32 + 1.0)).to_le_bytes())
+            .collect();
+        let fq4_streams: Vec<u8> = (0..32u32)
+            .flat_map(|i| (i.wrapping_mul(0x1357_9BDF) ^ 0x2468_ACE0).to_le_bytes())
+            .collect();
+        let fp8_data: Vec<u8> = vec![0x38u8; 16 * 32]; // all +1.0 in F8_E4M3
+        let fp8_scale: Vec<u8> = vec![128u8; 16]; // E8M0 = 2^(128-127) = 2.0
+
+        let write_shard = |fname: &str, entries: &[(&str, &str, Vec<u64>, &[u8])]| -> (u64, u64, String) {
+            let mut st_hdr = serde_json::Map::new();
+            st_hdr.insert(
+                "__metadata__".into(),
+                serde_json::json!({"format": "fitq", "tile_order": "input_major"}),
+            );
+            let mut data = Vec::new();
+            for &(name, dt, ref shape, bytes) in entries {
+                let s0 = data.len();
+                data.extend_from_slice(bytes);
+                let s1 = data.len();
+                st_hdr.insert(
+                    name.into(),
+                    serde_json::json!({
+                        "dtype": dt,
+                        "shape": shape,
+                        "data_offsets": [s0, s1],
+                    }),
+                );
+            }
+            let hjson = serde_json::to_vec(&Value::Object(st_hdr)).unwrap();
+            let pad = (256 - ((8 + hjson.len()) % 256)) % 256;
+            let hlen = (hjson.len() + pad) as u64;
+            let mut file_bytes = Vec::new();
+            file_bytes.extend_from_slice(&hlen.to_le_bytes());
+            file_bytes.extend_from_slice(&hjson);
+            file_bytes.extend_from_slice(&vec![b' '; pad]);
+            let doff = file_bytes.len() as u64;
+            file_bytes.extend_from_slice(&data);
+            let sp = root.join(fname);
+            std::fs::write(&sp, &file_bytes).unwrap();
+            let sha = hex::encode(Sha256::digest(&file_bytes));
+            (file_bytes.len() as u64, doff, sha)
+        };
+
+        let (sz0, doff0, sha0) = write_shard(
+            "model-00001-of-00002.safetensors",
+            &[
+                ("L0.in.x.signs", "U32", vec![1], &sign_bits),
+                ("layers.0.p8.weight.q", "U8", vec![16, 16], &u8_mat),
+                ("layers.0.p8.weight.s_row", "F32", vec![16], &s_row_f32),
+            ],
+        );
+        let (sz1, doff1, sha1) = write_shard(
+            "model-00002-of-00002.safetensors",
+            &[
+                ("layers.0.pk.weight.streams", "U32", vec![1, 1, 32], &fq4_streams),
+                ("layers.0.pk.weight.s_row", "F32", vec![16], &s_row_f32),
+                ("layers.0.bf.weight", "F8_E4M3", vec![16, 32], &fp8_data),
+                ("layers.0.bf.scale", "F8_E8M0", vec![16, 1], &fp8_scale),
+            ],
+        );
+
+        let unit_fq4 = f32::from_bits(0x3DF6_2ACF);
+        let mut tensors = serde_json::Map::new();
+        tensors.insert(
+            "L0.in.x".into(),
+            serde_json::json!({
+                "block": 16, "kind": "signs", "layer": 0, "n": 16,
+                "parts": {"bits": "L0.in.x.signs"}, "role": "signs", "shape": [16], "shard": 0
+            }),
+        );
+        tensors.insert(
+            "layers.0.p8.weight".into(),
+            serde_json::json!({
+                "kind": "plain8", "layer": 0, "role": "attn", "shape": [16, 16],
+                "rot_in": 16, "rot_out": 1, "sign_in": "L0.in.x", "shard": 0,
+                "parts": {"s_row": "layers.0.p8.weight.s_row", "u8": "layers.0.p8.weight.q"}
+            }),
+        );
+        tensors.insert(
+            "layers.0.pk.weight".into(),
+            serde_json::json!({
+                "code": "fq4", "effort": "1x", "kind": "packed", "layer": 0,
+                "role": "attn", "shape": [16, 16], "rot_in": 16, "rot_out": 1,
+                "sign_in": "L0.in.x", "tile_order": "input_major", "unit": unit_fq4, "shard": 1,
+                "parts": {"s_row": "layers.0.pk.weight.s_row", "streams": "layers.0.pk.weight.streams"}
+            }),
+        );
+        tensors.insert(
+            "layers.0.bf.weight".into(),
+            serde_json::json!({
+                "kind": "exact", "dtype": "F8_E4M3", "layer": 0, "role": "attn",
+                "shape": [16, 32], "shard": 1,
+                "block_float": {"format": "fp8", "block": [1, 32], "scale": "layers.0.bf.scale"},
+                "parts": {"data": "layers.0.bf.weight"}
+            }),
+        );
+        tensors.insert(
+            "layers.0.bf.scale".into(),
+            serde_json::json!({
+                "kind": "exact", "dtype": "F8_E8M0", "layer": 0, "role": "attn",
+                "shape": [16, 1], "shard": 1,
+                "parts": {"data": "layers.0.bf.scale"}
+            }),
+        );
+
+        let sha_cat = |slices: &[&[u8]]| -> String {
+            let mut h = Sha256::new();
+            for s in slices {
+                h.update(s);
+            }
+            hex::encode(h.finalize())
+        };
+        let mut tsha = serde_json::Map::new();
+        tsha.insert("L0.in.x".into(), Value::String(sha_cat(&[&sign_bits])));
+        tsha.insert(
+            "layers.0.p8.weight".into(),
+            Value::String(sha_cat(&[&s_row_f32, &u8_mat])),
+        );
+        tsha.insert(
+            "layers.0.pk.weight".into(),
+            Value::String(sha_cat(&[&s_row_f32, &fq4_streams])),
+        );
+        tsha.insert("layers.0.bf.weight".into(), Value::String(sha_cat(&[&fp8_data])));
+        tsha.insert("layers.0.bf.scale".into(), Value::String(sha_cat(&[&fp8_scale])));
+
+        let wsha = logical_weights_sha256_v2(&tsha, &tensors).unwrap();
+        let meta = serde_json::json!({
+            "partial": null,
+            "required_features": ["exact_block_float"],
+            "shards": [
+                {"bytes": sz0, "data_offset": doff0, "file": "model-00001-of-00002.safetensors", "sha256": sha0},
+                {"bytes": sz1, "data_offset": doff1, "file": "model-00002-of-00002.safetensors", "sha256": sha1}
+            ],
+            "signature": "0".repeat(64),
+            "snapshot": "2.0",
+            "tensor_sha256": Value::Object(tsha),
+            "weights_sha256": wsha
+        });
+        let doc = serde_json::json!({
+            "format": "FITQ",
+            "meta": meta,
+            "tensors": Value::Object(tensors),
+            "tile_order": "input_major",
+            "version": 2
+        });
+        let text = serde_json::to_string(&doc).unwrap();
+        let sig = hex::encode(Sha256::digest(text.as_bytes()));
+        let signed = text.replace(
+            &format!("\"signature\":\"{}\"", "0".repeat(64)),
+            &format!("\"signature\":\"{sig}\""),
+        );
+        let man_path = root.join(FITQ_MANIFEST_NAME);
+        std::fs::write(&man_path, signed).unwrap();
+
+        assert_eq!(
+            resolve_fitq_target(root),
+            Some((man_path.clone(), root.to_path_buf()))
+        );
+        let fq = FitqFile::open(root).unwrap();
+        assert!(fq.is_v2());
+        assert!(fq.tile_order_input_major());
+        for k in [
+            "L0.in.x",
+            "layers.0.p8.weight",
+            "layers.0.pk.weight",
+            "layers.0.bf.weight",
+            "layers.0.bf.scale",
+        ] {
+            fq.verify_tensor(k).unwrap();
+        }
+        let sr = fq.read_s_row_f32("layers.0.p8.weight").unwrap();
+        assert_eq!(sr.len(), 16);
+        assert!((sr[0] - 0.05).abs() < 1e-7);
+
+        let (bf_vals, bn, bk) = fq.decode_matrix_f32("layers.0.bf.weight").unwrap();
+        assert_eq!((bn, bk), (16, 32));
+        assert!(bf_vals.iter().all(|&v| (v - 2.0).abs() < 1e-6));
+
+        let (pk_vals, pn, pk) = fq.decode_matrix_f32("layers.0.pk.weight").unwrap();
+        assert_eq!((pn, pk), (16, 16));
+        assert!(pk_vals.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn fitq2_official_vectors_v2_conformance_when_present() {
+        let Ok(vdir) = std::env::var("FITQ_VECTORS_V2_DIR") else {
+            return;
+        };
+        let vpath = Path::new(&vdir);
+        let exp: Value =
+            serde_json::from_str(&std::fs::read_to_string(vpath.join("EXPECTED.json")).unwrap())
+                .unwrap();
+        let files = exp["files"].as_object().unwrap();
+
+        let sha_f32 = |vals: &[f32]| -> String {
+            let mut h = Sha256::new();
+            for &v in vals {
+                h.update(v.to_le_bytes());
+            }
+            hex::encode(h.finalize())
+        };
+
+        for (label, want_entry) in files {
+            let folder = vpath.join(label);
+            let fq = FitqFile::open(&folder)
+                .unwrap_or_else(|e| panic!("open {label} failed: {e}"));
+            assert!(fq.is_v2());
+            assert_eq!(
+                fq.weights_sha256,
+                want_entry["weights_sha256"].as_str().unwrap(),
+                "{label}: weights_sha256 mismatch"
+            );
+            let want_tensors = want_entry["tensors"].as_object().unwrap();
+            assert_eq!(fq.tensors.len(), want_tensors.len(), "{label}: tensor count");
+            for (tname, twant) in want_tensors {
+                fq.verify_tensor(tname)
+                    .unwrap_or_else(|e| panic!("{label}/{tname}: verify_tensor failed: {e}"));
+                let t = fq.tensor(tname).unwrap();
+                match t.kind {
+                    FitqKind::Packed => {
+                        let code = t.code.unwrap();
+                        let unit = t.unit.unwrap();
+                        let streams = fq.read_part(tname, "streams").unwrap();
+                        let s_row = fq.read_s_row_f32(tname).unwrap();
+                        let rot = decode_packed_rotated_f32_order(
+                            code,
+                            unit,
+                            &streams,
+                            &s_row,
+                            t.shape[0] as usize,
+                            t.shape[1] as usize,
+                            true,
+                        );
+                        assert_eq!(
+                            sha_f32(&rot),
+                            twant["rotated_f32_sha256"].as_str().unwrap(),
+                            "{label}/{tname}: rotated_f32_sha256 mismatch"
+                        );
+                        let (orig, _, _) = fq.decode_matrix_f32(tname).unwrap();
+                        let f16 = twant["first16_orig"].as_array().unwrap();
+                        for (i, want_v) in f16.iter().enumerate() {
+                            let wv = want_v.as_f64().unwrap() as f32;
+                            assert!(
+                                (orig[i] - wv).abs() < 1e-5,
+                                "{label}/{tname}[{i}]: orig {} != {wv}",
+                                orig[i]
+                            );
+                        }
+                    }
+                    FitqKind::Plain8 => {
+                        let u = fq.read_part(tname, "u8").unwrap();
+                        let s_row = fq.read_s_row_f32(tname).unwrap();
+                        let (n, k) = (t.shape[0] as usize, t.shape[1] as usize);
+                        let mut rot = vec![0f32; n * k];
+                        for r in 0..n {
+                            for c in 0..k {
+                                rot[r * k + c] = (f32::from(u[r * k + c]) - 128.0) * s_row[r];
+                            }
+                        }
+                        assert_eq!(
+                            sha_f32(&rot),
+                            twant["rotated_f32_sha256"].as_str().unwrap(),
+                            "{label}/{tname}: plain8 rotated_f32_sha256 mismatch"
+                        );
+                    }
+                    FitqKind::Int8Row | FitqKind::PackedRow => {
+                        let (vals, _, _) = fq.decode_matrix_f32(tname).unwrap();
+                        assert_eq!(
+                            sha_f32(&vals),
+                            twant["values_f32_sha256"].as_str().unwrap(),
+                            "{label}/{tname}: table values_f32_sha256 mismatch"
+                        );
+                    }
+                    FitqKind::Exact if t.block_float.is_some() => {
+                        let (vals, _, _) = fq.decode_matrix_f32(tname).unwrap();
+                        assert_eq!(
+                            sha_f32(&vals),
+                            twant["values_f32_sha256"].as_str().unwrap(),
+                            "{label}/{tname}: block_float values_f32_sha256 mismatch"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Also verify e2e_256x512 opens & verifies all 15 codes cleanly.
+        let e2e = FitqFile::open(&vpath.join("e2e_256x512")).unwrap();
+        let e2e_exp: Value = serde_json::from_str(
+            &std::fs::read_to_string(vpath.join("e2e_256x512/e2e_expected.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            e2e.weights_sha256,
+            e2e_exp["weights_sha256"].as_str().unwrap()
+        );
+        for name in e2e.tensors.keys() {
+            e2e.verify_tensor(name).unwrap();
         }
     }
 }
