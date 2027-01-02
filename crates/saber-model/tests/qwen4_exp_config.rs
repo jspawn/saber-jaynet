@@ -584,3 +584,178 @@ fn ignore_globs_match_like_fnmatch_star() {
     assert!(!glob_match("a*b*c", "aXXcYYb"));
     assert!(!glob_match("ab*ba", "aba"));
 }
+
+#[test]
+fn agnes_pro_56l_yarn_config_and_qwgeom_roundtrip() {
+    use saber_model::qwen4_exp::config::{LayerKind, ModelFamily, RopeType};
+    use saber_model::qwen4_exp::QwGeom;
+
+    let mut layer_types = Vec::with_capacity(56);
+    for i in 0..56 {
+        layer_types.push(if (i + 1) % 4 == 0 {
+            "agnes_global_attention"
+        } else {
+            "agnes_delta_attention"
+        });
+    }
+    let mut text_cfg: serde_json::Value = serde_json::from_str(
+        r#"{
+        "attention_bias": false,
+        "attention_dropout": 0.0,
+        "bos_token_id": 248044,
+        "dtype": "bfloat16",
+        "eos_token_id": 248044,
+        "full_attention_interval": 4,
+        "hc_count": 4,
+        "hc_lowrank": 320,
+        "head_dim": 256,
+        "heads_per_ngram": 8,
+        "hidden_act": "silu",
+        "hidden_size": 2560,
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "indexer_head_dim": 128,
+        "indexer_kv_heads": 1,
+        "indexer_n_heads": 4,
+        "initializer_range": 0.02,
+        "layer_types": [],
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 128,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 48,
+        "linear_value_head_dim": 128,
+        "make_ngram_vocab_size_divisible_by": 128,
+        "mamba_ssm_dtype": "float32",
+        "max_position_embeddings": 1000000,
+        "model_type": "agnes_pro_text",
+        "moe_intermediate_size": 640,
+        "mtp": {
+            "hybrid": true,
+            "layer_types": ["agnes_global_attention"],
+            "mtp_use_hidden_state_from_layer": null,
+            "num_hidden_layers": 1,
+            "rope_theta": 10000000
+        },
+        "mtp_num_hidden_layers": 1,
+        "mtp_use_dedicated_embeddings": false,
+        "ngram_size": 3,
+        "ngram_vocab_size_base": 20000000,
+        "norm_topk_prob": true,
+        "num_attention_heads": 24,
+        "num_experts": 512,
+        "num_experts_per_tok": 10,
+        "num_hidden_layers": 56,
+        "num_key_value_heads": 2,
+        "number_of_conv_states": 3,
+        "output_gate_type": "sigmoid",
+        "output_router_logits": false,
+        "pad_token_id": null,
+        "partial_rotary_factor": 0.25,
+        "ple_conv_kernel_size": 4,
+        "ple_embed_dim": 2560,
+        "ple_layer_ids": [2],
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": {
+            "mrope_interleaved": true,
+            "mrope_section": [11, 11, 10],
+            "rope_type": "yarn",
+            "rope_theta": 10000000,
+            "partial_rotary_factor": 0.25,
+            "factor": 4.0,
+            "original_max_position_embeddings": 262144
+        },
+        "router_aux_loss_coef": 0.001,
+        "seed": 1234,
+        "shared_expert_intermediate_size": 640,
+        "split_ngram_parts": 128,
+        "tie_word_embeddings": false,
+        "use_cache": true,
+        "vocab_size": 248320
+    }"#,
+    )
+    .unwrap();
+    text_cfg["layer_types"] = serde_json::json!(layer_types);
+    let vision_cfg: serde_json::Value = serde_json::from_str(
+        r#"{
+        "deepstack_visual_indexes": [],
+        "depth": 27,
+        "dtype": "bfloat16",
+        "hidden_act": "gelu_pytorch_tanh",
+        "hidden_size": 1152,
+        "in_channels": 3,
+        "initializer_range": 0.02,
+        "intermediate_size": 4304,
+        "model_type": "agnes_pro_vision",
+        "num_heads": 16,
+        "num_position_embeddings": 2304,
+        "out_hidden_size": 2560,
+        "patch_size": 16,
+        "rope_parameters": { "rope_theta": 10000.0, "rope_type": "axial" },
+        "spatial_merge_size": 2,
+        "temporal_patch_size": 2
+    }"#,
+    )
+    .unwrap();
+    let cfg_json = serde_json::json!({
+        "architectures": ["AgnesProForConditionalGeneration"],
+        "dtype": "bfloat16",
+        "hidden_size": 2560,
+        "image_token_id": 248056,
+        "language_model_only": false,
+        "model_type": "agnes_pro",
+        "max_position_embeddings": 1000000,
+        "tie_word_embeddings": false,
+        "transformers_version": "5.19.0",
+        "video_token_id": 248057,
+        "vision_start_token_id": 248053,
+        "vision_end_token_id": 248054,
+        "auto_map": { "AutoConfig": "configuration_agnes_pro.AgnesProConfig" },
+        "text_config": text_cfg,
+        "vision_config": vision_cfg
+    });
+
+    let cfg = Qwen4ExpConfig::from_config_json(&cfg_json.to_string()).unwrap();
+    assert_eq!(cfg.family, ModelFamily::AgnesPro);
+    assert_eq!(cfg.num_layers(), 56);
+    assert_eq!(cfg.layers[0], LayerKind::Gdn);
+    assert_eq!(cfg.layers[3], LayerKind::Qsa);
+    assert_eq!(cfg.layers[55], LayerKind::Qsa);
+    assert!(matches!(
+        cfg.rope.rope_type,
+        RopeType::Yarn {
+            factor,
+            original_max_position_embeddings: 262_144,
+            ..
+        } if (factor - 4.0).abs() < 1e-12
+    ));
+
+    // Verify YaRN inv_freq and attention_scaling match HF transformers.
+    let (inv, scale) = cfg.rope.inv_freq_and_scale(64);
+    assert_eq!(inv.len(), 32);
+    assert!((scale - 1.138_629_4_f32).abs() < 1e-6, "scale={scale}");
+    assert!((inv[0] - 1.0_f32).abs() < 1e-6);
+    // High-index frequencies (> 22) are interpolated by 1/factor = 0.25.
+    let base_last = (1.0 / 1.0e7_f64.powf(62.0 / 64.0)) as f32;
+    assert!((inv[31] - base_last * 0.25).abs() < 1e-11);
+
+    let g = QwGeom::from_config(&cfg);
+    assert!(!g.is_flashnext());
+    assert!(g.is_flashnext_shape());
+    assert_eq!(g.layers, 56);
+    assert_eq!(g.hc_mixers(), 4 * 56 + 2);
+    assert_eq!(
+        g.respell_symbol("fn_hc_h2560_r320_e512_topk10"),
+        "fn_hc_h2560_r320_e512_topk10"
+    );
+
+    // Manifest roundtrip preserves YaRN parameters.
+    let man = serde_json::json!({
+        "model": "agnes_pro",
+        "dims": g.to_manifest_dims(),
+    });
+    let back = QwGeom::from_manifest(&man).unwrap();
+    assert_eq!(back, g);
+    let (inv2, scale2) = back.rope_config().inv_freq_and_scale(64);
+    assert_eq!(inv2, inv);
+    assert_eq!(scale2, scale);
+}

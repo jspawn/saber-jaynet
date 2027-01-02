@@ -142,7 +142,7 @@ pub const PLUGINS: [&str; 74] = [
 /// symbols are found by `exec::qw4_symbol`. A geometry with no HC row is refused by name.
 pub fn plugins_for(g: &saber_model::qwen4_exp::QwGeom) -> anyhow::Result<Vec<&'static str>> {
     use saber_kernels::flashnext::hcgeom;
-    if g.is_flashnext() {
+    if g.is_flashnext_shape() {
         return Ok(PLUGINS.to_vec());
     }
     let hg = hcgeom::for_model(g.hc_count, g.hidden, g.hc_lowrank).with_context(|| {
@@ -238,7 +238,7 @@ pub fn plugins_fmt_spec(
 ) -> anyhow::Result<Vec<&'static str>> {
     let mut v = plugins()?;
     if fmt == saber_mem::xtier::XtierFormat::TqdMix {
-        if super::boot_geom().is_flashnext() {
+        if super::boot_geom().is_flashnext_shape() {
             v.push(saber_kernels::moe::PLUGIN_FN_TQDMIX);
             v.push(saber_kernels::moe::PLUGIN_FN_TQDMIX_BACK);
             // D-Flash 2 issue-ahead (`df2_mode`) uses the 16-word-block `_w8` walk twin
@@ -324,7 +324,7 @@ pub fn plugin_aliases_spec(
     exl3_spec: Exl3KernelSpec,
 ) -> &'static [(&'static str, &'static str)] {
     if fmt == saber_mem::xtier::XtierFormat::TqdMix {
-        if super::boot_geom().is_flashnext() {
+        if super::boot_geom().is_flashnext_shape() {
             &[
                 (
                     saber_kernels::moe::PLUGIN_FN_TQDMIX,

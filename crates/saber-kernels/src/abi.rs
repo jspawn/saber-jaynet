@@ -3482,6 +3482,10 @@ pub const SIG_FN119A_SEL: &[SigArg] = &[
 /// FN119c: `fn119b_copy(src, dst, n16)`.
 pub const SIG_FN119B_COPY: &[SigArg] = &[p("src", 16), p("dst", 16), a("n16", I32)];
 
+/// DFlash2 `stream_mean=1` tap: `fn_stream_mean_bf16(src, dst, m, h)`.
+pub const SIG_FN_STREAM_MEAN_BF16: &[SigArg] =
+    &[p("src", 2), p("dst", 2), a("m", I32), a("h", I32)];
+
 /// FN119d: `fn119d_vemb(out, ids, embh, pay, w, nseq, half, rank, ids_stride)`.
 pub const SIG_FN119D_VEMB: &[SigArg] = &[
     p("out", 4),
@@ -7911,6 +7915,8 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_FN119A_BACKUP
     } else if kernel == "fn119b_copy" {
         SIG_FN119B_COPY
+    } else if kernel == "fn_stream_mean_bf16" {
+        SIG_FN_STREAM_MEAN_BF16
     } else if kernel == "fn119b_compose" {
         SIG_FN119B_COMPOSE
     } else if kernel == "fn119d_vemb" {

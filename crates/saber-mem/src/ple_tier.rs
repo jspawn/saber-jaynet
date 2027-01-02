@@ -159,6 +159,8 @@ pub struct PleIndex {
     /// FITQ-I4: shard `k`'s fp16 scale part (absolute byte offset in its file); empty unless
     /// [`PleSourceKind::FitqInt8Row`] or [`PleSourceKind::FitqPackedRow`].
     pub scale_offsets: Vec<u64>,
+    /// File index into `files` for each entry in `scale_offsets` (empty means `shards[k].file`).
+    pub scale_files: Vec<u32>,
     /// Trellis code for [`PleSourceKind::FitqPackedRow`] (`None` for all other kinds).
     pub packed_code: Option<crate::fitq::FitqCode>,
     /// Quantization unit for [`PleSourceKind::FitqPackedRow`] (`0.0` for all other kinds).
@@ -309,6 +311,7 @@ impl PleIndex {
             shards,
             table_scale,
             scale_offsets,
+            scale_files: Vec::new(),
             packed_code: None,
             packed_unit: 0.0,
             exl3_ngram: None,
@@ -325,6 +328,21 @@ impl PleIndex {
         use crate::fitq::FitqKind;
         let mut shards = Vec::with_capacity(nshards as usize);
         let mut scale_offsets = Vec::with_capacity(nshards as usize);
+        let mut scale_files = Vec::with_capacity(nshards as usize);
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut shard_to_file: HashMap<usize, u32> = HashMap::new();
+        let mut intern_shard = |shard_idx: usize| -> Result<u32, PleError> {
+            if let Some(&fi) = shard_to_file.get(&shard_idx) {
+                return Ok(fi);
+            }
+            let p = fitq.shard_path(shard_idx).ok_or_else(|| {
+                PleError::Index(format!("FITQ shard index {shard_idx} out of range"))
+            })?;
+            let fi = files.len() as u32;
+            files.push(p.to_path_buf());
+            shard_to_file.insert(shard_idx, fi);
+            Ok(fi)
+        };
         let mut rows_per_shard = 0u64;
         let mut row_dim = 0u32;
         let mut kind = PleSourceKind::FitqInt8Row;
@@ -399,8 +417,8 @@ impl PleIndex {
                 PleSourceKind::FitqPackedRow => "streams",
                 _ => unreachable!(),
             };
-            let (d_off, d_len) = fitq
-                .part_extent(&nm, data_part)
+            let (d_sh, d_off, d_len) = fitq
+                .part_shard_extent(&nm, data_part)
                 .map_err(|e| PleError::Index(e.to_string()))?;
             let want_d_len = rows_per_shard * row_bytes;
             if d_len != want_d_len {
@@ -408,8 +426,8 @@ impl PleIndex {
                     "{nm}.{data_part}: {d_len} B != {want_d_len} B"
                 )));
             }
-            let (s_off, s_len) = fitq
-                .part_extent(&nm, "scale")
+            let (s_sh, s_off, s_len) = fitq
+                .part_shard_extent(&nm, "scale")
                 .map_err(|e| PleError::Index(e.to_string()))?;
             if s_len != rows_per_shard * 2 {
                 return Err(PleError::Index(format!(
@@ -417,11 +435,14 @@ impl PleIndex {
                     rows_per_shard * 2
                 )));
             }
+            let d_file = intern_shard(d_sh)?;
+            let s_file = intern_shard(s_sh)?;
             shards.push(PleShard {
-                file: 0,
+                file: d_file,
                 offset: d_off,
             });
             scale_offsets.push(s_off);
+            scale_files.push(s_file);
         }
         let rows = rows_per_shard * u64::from(nshards);
         Ok(PleIndex {
@@ -431,10 +452,11 @@ impl PleIndex {
             rows_per_token,
             kind,
             row_bytes,
-            files: vec![fitq.path().to_path_buf()],
+            files,
             shards,
             table_scale: 1.0,
             scale_offsets,
+            scale_files,
             packed_code,
             packed_unit,
             exl3_ngram: None,
@@ -585,6 +607,7 @@ impl PleIndex {
             shards,
             table_scale: 1.0,
             scale_offsets: Vec::new(),
+            scale_files: Vec::new(),
             packed_code: None,
             packed_unit: 0.0,
             exl3_ngram: Some(Exl3NgramSpec {
@@ -1181,7 +1204,8 @@ fn load_scales(index: &PleIndex) -> Result<Vec<u16>, PleError> {
     let mut out = Vec::with_capacity(index.rows as usize);
     let mut buf = vec![0u8; index.rows_per_shard as usize * 2];
     for (k, sh) in index.shards.iter().enumerate() {
-        let f = File::open(&index.files[sh.file as usize]).map_err(io)?;
+        let sf = index.scale_files.get(k).copied().unwrap_or(sh.file) as usize;
+        let f = File::open(&index.files[sf]).map_err(io)?;
         f.read_exact_at(&mut buf, index.scale_offsets[k])
             .map_err(io)?;
         out.extend(

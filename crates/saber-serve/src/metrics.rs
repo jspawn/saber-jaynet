@@ -19,6 +19,7 @@ pub struct Metrics {
     engine_label: String,
     model_name: String,
     prompt_tokens: AtomicU64,
+    cached_prompt_tokens: AtomicU64,
     generation_tokens: AtomicU64,
     success_stop: AtomicU64,
     success_length: AtomicU64,
@@ -84,6 +85,7 @@ impl Metrics {
             engine_label: "0".to_owned(),
             model_name: model_name.into(),
             prompt_tokens: AtomicU64::new(0),
+            cached_prompt_tokens: AtomicU64::new(0),
             generation_tokens: AtomicU64::new(0),
             success_stop: AtomicU64::new(0),
             success_length: AtomicU64::new(0),
@@ -232,6 +234,14 @@ impl Metrics {
         )
     }
 
+    pub fn record_cached_tokens(&self, n: u64) {
+        self.cached_prompt_tokens.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn cached_tokens(&self) -> u64 {
+        self.cached_prompt_tokens.load(Ordering::Relaxed)
+    }
+
     pub fn record_prompt_tokens(&self, n: u64) {
         self.prompt_tokens.fetch_add(n, Ordering::Relaxed);
     }
@@ -301,10 +311,17 @@ impl Metrics {
         );
         metric(
             "saber:prompt_tokens_total",
-            "Number of prefill tokens processed.",
+            "Number of prompt tokens including cached tokens.",
             "counter",
             &l,
             self.prompt_tokens.load(Ordering::Relaxed),
+        );
+        metric(
+            "saber:cached_prompt_tokens_total",
+            "Number of prompt tokens reused from cache.",
+            "counter",
+            &l,
+            self.cached_tokens(),
         );
         metric(
             "saber:generation_tokens_total",

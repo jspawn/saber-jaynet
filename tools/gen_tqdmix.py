@@ -35,7 +35,43 @@ import gen_tqdx as X  # noqa: E402
 
 HIP = os.path.join(os.path.dirname(HERE), "crates", "saber-kernels", "hip")
 CODES = ["t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6"]  # meta idx 0..6 (idx 7 = plain8)
+# FITQ 2.0 V4 codes beyond exact aliases (fq3p5->3, fq4->4, fq5->5):
+#   8: fq1p75 (Q2,    L=32, wc=14, ks=7,  f=0, W=14, tb=56,  c256=3840)
+#   9: fq2    (Q3,    L=32, wc=16, ks=8,  f=0, W=16, tb=64,  c256=5760)
+#  10: fq2p5  (Q3,    L=32, wc=20, ks=10, f=0, W=20, tb=80,  c256=5760)
+#  11: fq3    (Q2+1f, L=32, wc=16, ks=8,  f=1, W=24, tb=96,  c256=4864)
+#  12: fq4p5  (Q3+2f, L=32, wc=20, ks=10, f=2, W=36, tb=144, c256=7296)
+#  13: fq5p5  (Q3+4f, L=24, wc=12, ks=6,  f=4, W=44, tb=176, c256=24960)
+#  14: fq6    (Q4+4f, L=32, wc=16, ks=8,  f=4, W=48, tb=192, c256=30720)
+V2_TABLE_SPECS = {
+    8: ("fq1p75", "Q2F0", 4, 14, 3840, 14, 7, 0, False),
+    10: ("fq2p5", "Q3WF0", 4, 20, 5760, 20, 10, 0, True),
+    12: ("fq4p5", "Q3WF2", 5, 36, 7296, 20, 10, 2, True),
+    13: ("fq5p5", "Q3W12F4", 5, 44, 24960, 12, 6, 4, True),
+}
 FAM = {"sy": "SY", "q2": "Q2"}
+
+
+def plan_row_v2(idx, lane):
+    _, _, nl_v, tw, _, wc, ks, f, has_kb = V2_TABLE_SPECS[idx]
+    n, h = lane & 15, lane >> 4
+    off, sh, ka, kb = [0] * 6, [0, 0], [0, 0], [0, 0]
+    fsa, fma, fsb, fmb = [0, 0], [0, 0], [0, 0], [0, 0]
+    for j in range(2):
+        s = 4 * n + 2 * h + j
+        a, b, shj = X.win((s + 1) * ks - 32, wc)
+        off[2 * j], off[2 * j + 1] = a, b
+        sh[j] = shj
+        ka[j] = X.K0[s & 3]
+        kb[j] = X.K1[s & 3] if has_kb else 0
+        if f == 2:
+            off[4] = wc + (s >> 2)
+            fsa[j], fma[j] = 2 * (s & 3), 0x03030303
+        elif f == 4:
+            off[4] = wc + (s >> 1)
+            fsa[j], fma[j] = 4 * (s & 1), 0x0F0F0F0F
+    assert max(off[:nl_v]) < tw
+    return [4 * o for o in off] + sh + ka + kb + fsa + fma + fsb + fmb
 
 
 def fam(code):
@@ -44,13 +80,21 @@ def fam(code):
 
 
 def mixlib():
+    # MIX_PLAN[0..14] indexed directly by cd (analytic/P8 rows are zero-padded placeholders).
     rows = []
-    for c in CODES:
-        t = []
-        for lane in range(32):
-            t += X.plan_row(c, lane)
+    for idx in range(15):
+        if idx < len(CODES):
+            c = CODES[idx]
+            t = []
+            for lane in range(32):
+                t += X.plan_row(c, lane)
+        elif idx in V2_TABLE_SPECS:
+            t = []
+            for lane in range(32):
+                t += plan_row_v2(idx, lane)
+        else:
+            t = [0] * (32 * 20)
         rows.append("  {" + ", ".join(f"0x{v:X}u" for v in t) + "}")
-    # 6 template specializations: CD=2 (SY: serves t2/t2p5/t3), 3 (Q2), 4 (Q3F2), 5 (Q3F3), 6 (Q3F4), 7 (P8).
     arm_codes = [(2, "t3"), (3, "t3p5"), (4, "t4"), (5, "t5"), (6, "t6")]
     spec_lines = [
         f"template <> struct MixC<{idx}> {{ static constexpr int fam = {fam(c)}, nl = {X.nl(c)}, "
@@ -58,56 +102,98 @@ def mixlib():
         + (" (shared by t2/t2p5/t3)" if idx == 2 else "")
         for idx, c in arm_codes
     ]
-    spec_lines.append(
-        "template <> struct MixC<7> { static constexpr int fam = P8, nl = 2, tb = 256, c256 = 32768; };  // plain8"
-    )
+    spec_lines.extend([
+        "template <> struct MixC<7> { static constexpr int fam = P8, nl = 2, tb = 256, c256 = 32768; };  // plain8",
+        "template <> struct MixC<8> { static constexpr int fam = Q2F0, nl = 4, tb = 56, c256 = 3840; };  // fq1p75",
+        "template <> struct MixC<9> { static constexpr int fam = Q3F0, nl = 2, tb = 64, c256 = 5760; };  // fq2",
+        "template <> struct MixC<10> { static constexpr int fam = Q3WF0, nl = 4, tb = 80, c256 = 5760; };  // fq2p5",
+        "template <> struct MixC<11> { static constexpr int fam = Q2F1, nl = 3, tb = 96, c256 = 4864; };  // fq3",
+        "template <> struct MixC<12> { static constexpr int fam = Q3WF2, nl = 5, tb = 144, c256 = 7296; };  // fq4p5",
+        "template <> struct MixC<13> { static constexpr int fam = Q3W12F4, nl = 5, tb = 176, c256 = 24960; };  // fq5p5",
+        "template <> struct MixC<14> { static constexpr int fam = Q4F4, nl = 3, tb = 192, c256 = 30720; };  // fq6",
+    ])
     spec = "\n".join(spec_lines)
-    return f"""// ---- FITQ-I2: the generic-by-code decode (all 7 FITQ trellis codes t2..t6 + plain8, compact xptr-aware) ----
-enum MixFam {{ SY = 0, Q2 = 1, Q3F2 = 2, Q3F3 = 3, Q3F4 = 4, P8 = 5 }};
+    return f"""// ---- FITQ-I2 + FITQ 2.0: generic-by-code decode (t2..t6, plain8, fq1p75..fq6, compact xptr-aware) ----
+enum MixFam {{ SY = 0, Q2 = 1, Q3F2 = 2, Q3F3 = 3, Q3F4 = 4, P8 = 5, Q2F0 = 6, Q3F0 = 7, Q3WF0 = 8, Q2F1 = 9, Q3WF2 = 10, Q3W12F4 = 11, Q4F4 = 12 }};
 template <int CD> struct MixC;
 {spec}
 template <int V> struct MixIC {{ static constexpr int value = V; }};
 __device__ __forceinline__ long long mix_centre(int cd) {{
-  return cd <= 2 ? 32347ll : cd == 3 ? 5376ll : cd == 4 ? 7296ll : cd == 5 ? 29312ll : cd == 6 ? 28800ll : 32768ll;
+  switch (cd) {{
+    case 0: case 1: case 2: return 32347ll;
+    case 3: return 5376ll;
+    case 4: case 12: return 7296ll;
+    case 5: return 29312ll;
+    case 6: return 28800ll;
+    case 7: return 32768ll;
+    case 8: return 3840ll;
+    case 9: case 10: return 5760ll;
+    case 11: return 4864ll;
+    case 13: return 24960ll;
+    case 14: return 30720ll;
+    default: return 32768ll;
+  }}
 }}
 template <int CD>
 __device__ __forceinline__ int mix_tb(int cd) {{
   if constexpr (MixC<CD>::fam == SY) return 64 + 16 * cd;
   else return MixC<CD>::tb;
 }}
-// lane plans for trellis codes idx 0..6 (t2, t2p5, t3, t3p5, t4, t5, t6), 20 words/lane:
+// lane plans for trellis codes idx 0..14, 20 words/lane:
 // off[6] sh[2] ka[2] kb[2] fsa[2] fma[2] fsb[2] fmb[2]
-__device__ const u32 MIX_PLAN[{len(CODES)}][32 * 20] = {{
+__device__ const u32 MIX_PLAN[15][32 * 20] = {{
 {(',' + chr(10)).join(rows)}
 }};
 template <int CD>
 struct PlanM {{
   static constexpr int NL = MixC<CD>::nl;
   static constexpr int FAM = MixC<CD>::fam;
+  static constexpr bool HAS_KB = (FAM == Q3F2 || FAM == Q3F3 || FAM == Q3F4 || FAM == Q3F0 || FAM == Q3WF0 || FAM == Q3WF2 || FAM == Q3W12F4 || FAM == Q4F4);
+  static constexpr bool HAS_FSA = (FAM == Q2 || FAM == Q3F2 || FAM == Q3F3 || FAM == Q3F4 || FAM == Q2F1 || FAM == Q3WF2 || FAM == Q3W12F4 || FAM == Q4F4);
   u32 off[NL];
   u32 sh[FAM != P8 ? 2 : 1];
   u32 ka[FAM != P8 ? 2 : 1];
-  u32 kb[(FAM >= Q3F2 && FAM != P8) ? 2 : 1];
-  u32 fsa[(FAM != SY && FAM != P8) ? 2 : 1];
+  u32 kb[HAS_KB ? 2 : 1];
+  u32 fsa[HAS_FSA ? 2 : 1];
   __device__ __forceinline__ PlanM(int lane, int cd) {{
     if constexpr (FAM == P8) {{
       const int n = lane & 15, h = lane >> 4;
       off[0] = (u32)(4 * n + 2 * h) * 4u;
       off[1] = off[0] + 4u;
       sh[0] = ka[0] = kb[0] = fsa[0] = 0u;
-    }} else if constexpr (FAM == Q3F2 || FAM == Q3F4) {{
-      // Analytic Q3 plan (zero MIX_PLAN constant-table loads for t4 / t6).
+    }} else if constexpr (FAM == Q3F0) {{
+      // Analytic Q3 coarse-only plan (fq2, zero MIX_PLAN loads).
       const int n = lane & 15, h = lane >> 4;
       off[0] = (u32)((n + 15) & 15) * 4u;
       off[1] = (u32)n * 4u;
-      off[2] = (FAM == Q3F4) ? (u32)(16 + 2 * n + h) * 4u : (u32)(16 + n) * 4u;
       sh[0] = h ? 8u : 24u; sh[1] = h ? 0u : 16u;
       ka[0] = q3k0(2 * h); ka[1] = q3k0(2 * h + 1);
       kb[0] = q3k1(2 * h); kb[1] = q3k1(2 * h + 1);
-      fsa[0] = (FAM == Q3F4) ? 0u : (u32)(4 * h);
-      fsa[1] = (FAM == Q3F4) ? 4u : (u32)(4 * h + 2);
+      fsa[0] = 0u;
+    }} else if constexpr (FAM == Q2F1) {{
+      // Analytic Q2 + 1-bit fine plan (fq3, zero MIX_PLAN loads).
+      const int n = lane & 15, h = lane >> 4;
+      off[0] = (u32)((n + 15) & 15) * 4u;
+      off[1] = (u32)n * 4u;
+      off[2] = (u32)(16 + (n >> 1)) * 4u;
+      sh[0] = h ? 8u : 24u; sh[1] = h ? 0u : 16u;
+      ka[0] = q3k0(2 * h); ka[1] = q3k0(2 * h + 1);
+      kb[0] = 0u;
+      fsa[0] = (u32)(((n & 1) << 2) + 2 * h);
+      fsa[1] = fsa[0] + 1u;
+    }} else if constexpr (FAM == Q3F2 || FAM == Q3F4 || FAM == Q4F4) {{
+      // Analytic Q3/Q4 plan (zero MIX_PLAN constant-table loads for t4 / t6 / fq4 / fq6).
+      const int n = lane & 15, h = lane >> 4;
+      off[0] = (u32)((n + 15) & 15) * 4u;
+      off[1] = (u32)n * 4u;
+      off[2] = (FAM == Q3F4 || FAM == Q4F4) ? (u32)(16 + 2 * n + h) * 4u : (u32)(16 + n) * 4u;
+      sh[0] = h ? 8u : 24u; sh[1] = h ? 0u : 16u;
+      ka[0] = q3k0(2 * h); ka[1] = q3k0(2 * h + 1);
+      kb[0] = q3k1(2 * h); kb[1] = q3k1(2 * h + 1);
+      fsa[0] = (FAM == Q3F4 || FAM == Q4F4) ? 0u : (u32)(4 * h);
+      fsa[1] = (FAM == Q3F4 || FAM == Q4F4) ? 4u : (u32)(4 * h + 2);
     }} else if constexpr (FAM == Q3F3) {{
-      // Analytic Q3 coarse + MIX_PLAN[5] fine offsets (t5).
+      // Analytic Q3 coarse + MIX_PLAN[5] fine offsets (t5 / fq5).
       const int n = lane & 15, h = lane >> 4;
       const u32* r = MIX_PLAN[5] + lane * 20;
       off[0] = (u32)((n + 15) & 15) * 4u;
@@ -127,8 +213,11 @@ struct PlanM {{
       for (int j = 0; j < 2; j++) {{
         sh[j] = r[6 + j];
         ka[j] = r[8 + j];
-        if constexpr (FAM != SY) fsa[j] = r[12 + j];
+        if constexpr (HAS_KB) kb[j] = r[10 + j];
+        if constexpr (HAS_FSA) fsa[j] = r[12 + j];
       }}
+      if constexpr (!HAS_KB) kb[0] = 0u;
+      if constexpr (!HAS_FSA) fsa[0] = 0u;
     }}
   }}
 }};
@@ -161,6 +250,55 @@ __device__ __forceinline__ v2i fragm(const u32 (&w)[MixC<CD>::nl], const PlanM<C
       const u32 x = __builtin_amdgcn_alignbit(w[2 * j], w[2 * j + 1], P.sh[j]) & 0x00FFFFFFu;
       const u32 f = (w[4] >> P.fsa[j]) & 0x03030303u;
       r[j] = (int)(mix_nib(x * P.ka[j]) + (f << 2));
+    }}
+  }} else if constexpr (F == Q2F0) {{
+#pragma unroll
+    for (int j = 0; j < 2; j++) {{
+      const u32 x = __builtin_amdgcn_alignbit(w[2 * j], w[2 * j + 1], P.sh[j]);
+      r[j] = (int)mix_nib(x * P.ka[j]);
+    }}
+  }} else if constexpr (F == Q3F0) {{
+#pragma unroll
+    for (int j = 0; j < 2; j++) {{
+      const u32 x = __builtin_amdgcn_alignbit(w[0], w[1], P.sh[j]);
+      r[j] = (int)(mix_nib(x * P.ka[j]) + ((x * P.kb[j]) & 0x0F0F0F0Fu));
+    }}
+  }} else if constexpr (F == Q3WF0) {{
+#pragma unroll
+    for (int j = 0; j < 2; j++) {{
+      const u32 x = __builtin_amdgcn_alignbit(w[2 * j], w[2 * j + 1], P.sh[j]);
+      r[j] = (int)(mix_nib(x * P.ka[j]) + ((x * P.kb[j]) & 0x0F0F0F0Fu));
+    }}
+  }} else if constexpr (F == Q2F1) {{
+#pragma unroll
+    for (int j = 0; j < 2; j++) {{
+      const u32 x = __builtin_amdgcn_alignbit(w[0], w[1], P.sh[j]);
+      const u32 f = (w[2] >> P.fsa[j]) & 0x01010101u;
+      r[j] = (int)(mix_nib(x * P.ka[j]) + (f << 3));
+    }}
+  }} else if constexpr (F == Q3WF2) {{
+#pragma unroll
+    for (int j = 0; j < 2; j++) {{
+      const u32 x = __builtin_amdgcn_alignbit(w[2 * j], w[2 * j + 1], P.sh[j]);
+      const u32 c = mix_nib(x * P.ka[j]) + ((x * P.kb[j]) & 0x0F0F0F0Fu);
+      const u32 f = (w[4] >> P.fsa[j]) & 0x03030303u;
+      r[j] = (int)(c + (f << 2));
+    }}
+  }} else if constexpr (F == Q3W12F4) {{
+#pragma unroll
+    for (int j = 0; j < 2; j++) {{
+      const u32 x = __builtin_amdgcn_alignbit(w[2 * j], w[2 * j + 1], P.sh[j]) & 0x00FFFFFFu;
+      const u32 c = mix_nib(x * P.ka[j]) + ((x * P.kb[j]) & 0x0F0F0F0Fu);
+      const u32 f = (w[4] >> P.fsa[j]) & 0x0F0F0F0Fu;
+      r[j] = (int)(c * 3u + (f << 2));
+    }}
+  }} else if constexpr (F == Q4F4) {{
+#pragma unroll
+    for (int j = 0; j < 2; j++) {{
+      const u32 x = __builtin_amdgcn_alignbit(w[0], w[1], P.sh[j]);
+      const u32 c = mix_nib(x * P.ka[j]) + mix_nib(x * P.kb[j]);
+      const u32 f = (w[2] >> P.fsa[j]) & 0x0F0F0F0Fu;
+      r[j] = (int)(c * 3u + (f << 2));
     }}
   }} else {{
 #pragma unroll
@@ -352,6 +490,13 @@ def mix_body(src, name):
         "    case 5: dec_(MixIC<5>{}, 5); break;\n"
         "    case 6: dec_(MixIC<6>{}, 6); break;\n"
         "    case 7: dec_(MixIC<7>{}, 7); break;\n"
+        "    case 8: dec_(MixIC<8>{}, 8); break;\n"
+        "    case 9: dec_(MixIC<9>{}, 9); break;\n"
+        "    case 10: dec_(MixIC<10>{}, 10); break;\n"
+        "    case 11: dec_(MixIC<11>{}, 11); break;\n"
+        "    case 12: dec_(MixIC<12>{}, 12); break;\n"
+        "    case 13: dec_(MixIC<13>{}, 13); break;\n"
+        "    case 14: dec_(MixIC<14>{}, 14); break;\n"
         "    default: __builtin_trap();\n"
         "  }\n"
         + tail
@@ -684,6 +829,13 @@ extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(
     case 5: dec_(MixIC<5>{}, 5); break;
     case 6: dec_(MixIC<6>{}, 6); break;
     case 7: dec_(MixIC<7>{}, 7); break;
+    case 8: dec_(MixIC<8>{}, 8); break;
+    case 9: dec_(MixIC<9>{}, 9); break;
+    case 10: dec_(MixIC<10>{}, 10); break;
+    case 11: dec_(MixIC<11>{}, 11); break;
+    case 12: dec_(MixIC<12>{}, 12); break;
+    case 13: dec_(MixIC<13>{}, 13); break;
+    case 14: dec_(MixIC<14>{}, 14); break;
     default: __builtin_trap();
   }
   const float ku_ = mix_ku<false>(meta_);
@@ -862,6 +1014,13 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2_i512(
       case 5: run_halves(MixIC<5>{}, 5); break;
       case 6: run_halves(MixIC<6>{}, 6); break;
       case 7: run_halves(MixIC<7>{}, 7); break;
+      case 8: run_halves(MixIC<8>{}, 8); break;
+      case 9: run_halves(MixIC<9>{}, 9); break;
+      case 10: run_halves(MixIC<10>{}, 10); break;
+      case 11: run_halves(MixIC<11>{}, 11); break;
+      case 12: run_halves(MixIC<12>{}, 12); break;
+      case 13: run_halves(MixIC<13>{}, 13); break;
+      case 14: run_halves(MixIC<14>{}, 14); break;
       default: __builtin_trap();
     }
     const int tok0 = 16 * tb + lrow0;
@@ -1189,6 +1348,13 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
     case 5: t4i_gu_db8_n4_mix_impl<5>(rec, meta_, 5, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
     case 6: t4i_gu_db8_n4_mix_impl<6>(rec, meta_, 6, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
     case 7: t4i_gu_db8_n4_mix_impl<7>(rec, meta_, 7, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 8: t4i_gu_db8_n4_mix_impl<8>(rec, meta_, 8, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 9: t4i_gu_db8_n4_mix_impl<9>(rec, meta_, 9, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 10: t4i_gu_db8_n4_mix_impl<10>(rec, meta_, 10, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 11: t4i_gu_db8_n4_mix_impl<11>(rec, meta_, 11, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 12: t4i_gu_db8_n4_mix_impl<12>(rec, meta_, 12, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 13: t4i_gu_db8_n4_mix_impl<13>(rec, meta_, 13, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 14: t4i_gu_db8_n4_mix_impl<14>(rec, meta_, 14, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
     default: __builtin_trap();
   }
 }
@@ -1212,6 +1378,13 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
     case 5: t4i_gu_db8_n4_mix_impl<5, 1024>(rec, meta_, 5, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
     case 6: t4i_gu_db8_n4_mix_impl<6, 1024>(rec, meta_, 6, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
     case 7: t4i_gu_db8_n4_mix_impl<7, 1024>(rec, meta_, 7, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 8: t4i_gu_db8_n4_mix_impl<8, 1024>(rec, meta_, 8, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 9: t4i_gu_db8_n4_mix_impl<9, 1024>(rec, meta_, 9, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 10: t4i_gu_db8_n4_mix_impl<10, 1024>(rec, meta_, 10, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 11: t4i_gu_db8_n4_mix_impl<11, 1024>(rec, meta_, 11, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 12: t4i_gu_db8_n4_mix_impl<12, 1024>(rec, meta_, 12, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 13: t4i_gu_db8_n4_mix_impl<13, 1024>(rec, meta_, 13, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
+    case 14: t4i_gu_db8_n4_mix_impl<14, 1024>(rec, meta_, 14, np, cnt, r0, rows, X, sx, sa, Y, slab); break;
     default: __builtin_trap();
   }
 }

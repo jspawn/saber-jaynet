@@ -139,6 +139,13 @@ fn peek_drafter_hidden(pack: &Path) -> u64 {
             return h;
         }
     }
+    if let Ok(s) = std::fs::read_to_string(pack.join("config.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&s) {
+            if let Some(h) = v["hidden_size"].as_u64() {
+                return h;
+            }
+        }
+    }
     D
 }
 /// A2b: the int2 screen's candidates a draft row (FN33's K: `dflash_topk_f32_*_k80`).
@@ -566,6 +573,7 @@ pub struct Df2 {
     mask_id: u32,
     theta: f32,
     tap_layers: Vec<u32>,
+    stream_mean: bool,
     /// Local KV heads stored in this rank's rings (`1`/`2` for Qwen4, `4` for Flash-Next TP=2).
     kvh_loc: u64,
     /// Current single-sequence context index (set by `point`).
@@ -999,6 +1007,7 @@ impl Df2 {
             mask_id: MASK_ID,
             theta: THETA,
             tap_layers: geo.tap_layers(),
+            stream_mean: geo.stream_mean,
             kvh_loc: KVH,
             cur_ctx: 0,
             fast: true,
@@ -1108,7 +1117,61 @@ impl Df2 {
         enum Df2Source {
             Pack { pack: PathBuf, man: Value },
             Fitq(saber_mem::fitq::FitqFile),
+            Safetensors(BTreeMap<String, (PathBuf, u64, u64, Vec<u64>)>),
         }
+        let load_st_index =
+            |dir: &Path| -> anyhow::Result<BTreeMap<String, (PathBuf, u64, u64, Vec<u64>)>> {
+                let files: Vec<PathBuf> = if dir.join("model.safetensors").is_file() {
+                    vec![dir.join("model.safetensors")]
+                } else {
+                    let idx: Value = serde_json::from_str(&std::fs::read_to_string(
+                        dir.join("model.safetensors.index.json"),
+                    )?)?;
+                    let wm = idx["weight_map"]
+                        .as_object()
+                        .context("safetensors index missing weight_map")?;
+                    let mut uniq: std::collections::BTreeSet<String> =
+                        std::collections::BTreeSet::new();
+                    for v in wm.values() {
+                        if let Some(s) = v.as_str() {
+                            uniq.insert(s.to_string());
+                        }
+                    }
+                    uniq.into_iter().map(|f| dir.join(f)).collect()
+                };
+                let mut map = BTreeMap::new();
+                for fp in files {
+                    let mut f = std::fs::File::open(&fp)?;
+                    let mut h8 = [0u8; 8];
+                    f.read_exact(&mut h8)?;
+                    let hl = u64::from_le_bytes(h8);
+                    let mut hb = vec![0u8; usize::try_from(hl)?];
+                    f.read_exact(&mut hb)?;
+                    let hdr: Value = serde_json::from_slice(&hb)?;
+                    let obj = hdr.as_object().context("safetensors header not object")?;
+                    for (k, v) in obj {
+                        if k == "__metadata__" {
+                            continue;
+                        }
+                        ensure!(
+                            v["dtype"].as_str() == Some("BF16"),
+                            "{k}: expected BF16 in raw DFlash2 safetensors, got {:?}",
+                            v["dtype"]
+                        );
+                        let offs = v["data_offsets"].as_array().context("data_offsets")?;
+                        let a = offs[0].as_u64().context("data_offsets[0]")?;
+                        let b = offs[1].as_u64().context("data_offsets[1]")?;
+                        let shape: Vec<u64> = v["shape"]
+                            .as_array()
+                            .context("shape")?
+                            .iter()
+                            .filter_map(Value::as_u64)
+                            .collect();
+                        map.insert(k.clone(), (fp.clone(), 8 + hl + a, b - a, shape));
+                    }
+                }
+                Ok(map)
+            };
         let (src, geo, eps) = if let Some((fp, mdir)) = saber_mem::fitq::resolve_fitq_target(pack) {
             let fq = saber_mem::fitq::FitqFile::open(&fp)?;
             let cfg: Value = if let Some(c) = fq.meta.pointer("/drafter/source/config") {
@@ -1119,6 +1182,17 @@ impl Df2 {
             let geo = super::df2spec::parse_config(&cfg)?;
             let eps = cfg["rms_norm_eps"].as_f64().context("rms_norm_eps")? as f32;
             (Df2Source::Fitq(fq), geo, eps)
+        } else if !pack.join("manifest.json").is_file()
+            && pack.join("config.json").is_file()
+            && (pack.join("model.safetensors").is_file()
+                || pack.join("model.safetensors.index.json").is_file())
+        {
+            let cfg: Value =
+                serde_json::from_str(&std::fs::read_to_string(pack.join("config.json"))?)?;
+            let geo = super::df2spec::parse_config(&cfg)?;
+            let eps = cfg["rms_norm_eps"].as_f64().context("rms_norm_eps")? as f32;
+            let st_map = load_st_index(pack)?;
+            (Df2Source::Safetensors(st_map), geo, eps)
         } else {
             let man = manifest(pack)?;
             ensure!(
@@ -1181,6 +1255,16 @@ impl Df2 {
                 Df2Source::Fitq(fq) => {
                     let t = fq.tensor(name)?;
                     Ok((fq.decode_tensor_bf16(name)?, t.shape.clone()))
+                }
+                Df2Source::Safetensors(map) => {
+                    let (fp, off, len, shape) = map
+                        .get(name)
+                        .with_context(|| format!("{name}: missing from raw DFlash2 safetensors"))?;
+                    let mut f = std::fs::File::open(fp)?;
+                    f.seek(SeekFrom::Start(*off))?;
+                    let mut b = vec![0u8; usize::try_from(*len)?];
+                    f.read_exact(&mut b)?;
+                    Ok((b, shape.clone()))
                 }
             }
         };
@@ -1260,6 +1344,44 @@ impl Df2 {
                                         (w[c0 + c] * inv).round_ties_even().clamp(-127.0, 127.0)
                                             as i8;
                                     q[c0 + c] = qi as u8;
+                                }
+                            }
+                        }
+                    }
+                    Ok((q, bs, n as u64, k as u64))
+                }
+                Df2Source::Safetensors(_) => {
+                    let (raw, shape) = read_bf16(name)?;
+                    ensure!(shape.len() == 2, "{name}: shape {shape:?}");
+                    let (n, k) = (shape[0] as usize, shape[1] as usize);
+                    ensure!(k % 32 == 0, "{name}: K {k} % 32 != 0");
+                    let ng = k / 32;
+                    let mut q = vec![0u8; n * k];
+                    let mut bs = Vec::with_capacity(n * ng * 2);
+                    let mut w_row = vec![0f32; k];
+                    for row in 0..n {
+                        let rb = &raw[row * k * 2..(row + 1) * k * 2];
+                        for c in 0..k {
+                            let bits = u16::from_le_bytes([rb[2 * c], rb[2 * c + 1]]);
+                            w_row[c] = f32::from_bits(u32::from(bits) << 16);
+                        }
+                        for g in 0..ng {
+                            let c0 = g * 32;
+                            let mut amax = 0f32;
+                            for c in 0..32 {
+                                amax = amax.max(w_row[c0 + c].abs());
+                            }
+                            let s_bf16 = saber_mem::fitq::f32_to_bf16(amax / 127.0);
+                            bs.extend_from_slice(&s_bf16.to_le_bytes());
+                            let s = f32::from_bits(u32::from(s_bf16) << 16);
+                            if s > 0.0 {
+                                let inv = 1.0 / s;
+                                for c in 0..32 {
+                                    let qi = (w_row[c0 + c] * inv)
+                                        .round_ties_even()
+                                        .clamp(-127.0, 127.0)
+                                        as i8;
+                                    q[row * k + c0 + c] = qi as u8;
                                 }
                             }
                         }
@@ -1416,7 +1538,7 @@ impl Df2 {
                         && code_of("self_attn.q_proj.weight") == code_of("self_attn.v_proj.weight")
                         && code_of("mlp.gate_proj.weight") == code_of("mlp.up_proj.weight")
                 }
-                Df2Source::Pack { .. } => false,
+                Df2Source::Pack { .. } | Df2Source::Safetensors(_) => false,
             };
             let (qkv, o, gu, down, layer_tq) = if layer_native_tq {
                 let Df2Source::Fitq(fq) = &src else {
@@ -1867,6 +1989,7 @@ impl Df2 {
             mask_id,
             theta,
             tap_layers: geo.tap_layers(),
+            stream_mean: geo.stream_mean,
             kvh_loc,
             cur_ctx: 0,
             fast: true,
@@ -2183,6 +2306,12 @@ impl Df2 {
     #[must_use]
     pub fn tap_layers(&self) -> &[u32] {
         &self.tap_layers
+    }
+
+    /// Whether this drafter expects the 4-stream HyperConn unweighted mean (`stream_mean = 1`).
+    #[must_use]
+    pub fn stream_mean(&self) -> bool {
+        self.stream_mean
     }
 
     /// Drafter hidden dimension (`2048` Qwen4, `2560` Flash-Next).

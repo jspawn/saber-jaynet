@@ -237,10 +237,10 @@ impl XGeom {
         3 * self.entries
     }
 
-    /// The xptr tables' bytes (48 layers x 2 GEMMs) = the ledger class `xtier.xptr`.
+    /// The xptr tables' bytes (`layers` x 2 GEMMs) = the ledger class `xtier.xptr`.
     #[must_use]
     pub fn xptr_bytes(&self) -> u64 {
-        48 * 2 * self.xn() as u64 * 8
+        u64::from(super::boot_geom().layers) * 2 * self.xn() as u64 * 8
     }
 
     /// The geometry of a TP-split header (rank `r`'s), refused by name unless it is FN80a's law.
@@ -377,7 +377,7 @@ impl XGeom {
                 );
                 return Ok(XGeom::of_fitq_tp_bpw(1, max_bpw));
             }
-            if !f.experts_tp2() && super::boot_geom().is_flashnext() {
+            if !f.experts_tp2() && super::boot_geom().is_flashnext_shape() {
                 ensure!(
                     f.experts_fmt() == XtierFormat::TqdMix,
                     "native FITQ Flash-Next EP=2 boot requires --fn-experts-fmt tqdmix"
@@ -615,7 +615,7 @@ pub fn macaq_refusals(f: &FnFlags, tp: u32) -> Vec<String> {
             tp == 1 && matches!(f.experts_fmt(), XtierFormat::TqdMix | XtierFormat::Exl3);
         let allow_ep_fn = tp == 2
             && f.experts_fmt() == XtierFormat::TqdMix
-            && super::boot_geom().is_flashnext();
+            && super::boot_geom().is_flashnext_shape();
         if tp != 2 && !allow_tp1 {
             v.push("TP=1 (the tqd4 tier is tp2 half records; --tp 2 only)".to_string());
         }

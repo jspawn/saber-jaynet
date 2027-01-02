@@ -3808,7 +3808,7 @@ impl FnFlags {
         // `manifest.json`, resolve all FitQ-native defaults automatically (zero pack prep).
         if saber_mem::fitq::is_fitq_source(pack) {
             let is_fn = super::pack_geom(pack)
-                .map(|g| g.is_flashnext())
+                .map(|g| g.is_flashnext_shape())
                 .unwrap_or(false);
             f.fn_experts = if tp == 1 || is_fn { "ep" } else { "tp2" }.to_string();
             if f.fn_experts_fmt == "auto" {
@@ -4538,6 +4538,34 @@ pub fn rope_table(max_pos: u32) -> Vec<u8> {
         }
         for &f in &fr {
             out.extend_from_slice(&rne(f64::from(f).sin() as f32));
+        }
+    }
+    out
+}
+
+/// Geometry-aware rotary cos/sin table (`max_pos` rows x 64 bf16 cos + 64 bf16 sin):
+/// delegates bit-identically to [`rope_table`] for default `theta=1e7` RoPE and applies exact HF
+/// YaRN `inv_freq` + `attention_scaling` when `rope.rope_type` is `Yarn` (e.g. Agnes-3.1-Pro).
+#[must_use]
+pub fn rope_table_for(max_pos: u32, rope: &saber_model::qwen4_exp::config::RopeConfig) -> Vec<u8> {
+    if rope.rope_type == saber_model::qwen4_exp::config::RopeType::Default
+        && (rope.theta - 1.0e7).abs() == 0.0
+    {
+        return rope_table(max_pos);
+    }
+    let (inv, attn_scale) = rope.inv_freq_and_scale(64);
+    let rne = |f: f32| -> [u8; 2] {
+        let u = f.to_bits();
+        (((u + 0x7FFF + ((u >> 16) & 1)) >> 16) as u16).to_le_bytes()
+    };
+    let mut out = Vec::with_capacity(max_pos as usize * 128);
+    for p in 0..max_pos {
+        let fr: Vec<f32> = inv.iter().map(|&f| p as f32 * f).collect();
+        for &f in &fr {
+            out.extend_from_slice(&rne((f64::from(f).cos() as f32) * attn_scale));
+        }
+        for &f in &fr {
+            out.extend_from_slice(&rne((f64::from(f).sin() as f32) * attn_scale));
         }
     }
     out
@@ -5401,7 +5429,12 @@ fn gate_a(
     );
     let dr = plan::dry_run_cap(&decls, &rules, 1, m_max, true)?;
     let dims = Dims::new(1, 0);
-    let mut dev = RankDev::new(hip, 0, dr.sizes, &rope_table(ROPE_POS))?;
+    let mut dev = RankDev::new(
+        hip,
+        0,
+        dr.sizes,
+        &rope_table_for(ROPE_POS, &super::boot_geom().rope_config()),
+    )?;
     dev.poison = f.fn_poison;
     let mut em = Emitter::new(&decls, &rules, dims, Arena::carve(dev.base(), dr.sizes));
     em.qsa = f.fn_qsa;
@@ -7544,7 +7577,7 @@ pub fn plan_boot_at_tp(
         // D-Flash 2 on Flash-Next (`H=2560`, 512 experts): reserve the drafter's VRAM (~1126 MiB
         // rank 0, ~882 MiB rank 1 + graph pools) in the static budget so expert slots don't fill
         // the card to 2 MiB free VRAM.
-        if super::df2spec::drafter(f) && super::boot_geom().is_flashnext() {
+        if super::df2spec::drafter(f) && super::boot_geom().is_flashnext_shape() {
             let df2_mib: u64 = if r == 0 { 1280 } else { 1024 };
             let df2_bytes = df2_mib << 20;
             println!(
@@ -8090,7 +8123,10 @@ fn engine_tp2(
         ps1.functions_as(hips[1], al)?,
     ];
     // FN51: the table covers the pools' context (the worker form's law)
-    let cs = rope_table(rope_pos(pools_ctx(f, prompts)));
+    let cs = rope_table_for(
+        rope_pos(pools_ctx(f, prompts)),
+        &super::boot_geom().rope_config(),
+    );
     let mut devs: Vec<RankDev<'_>> = (0..2)
         .map(|r| RankDev::new(hips[r], r as u32, dr.sizes, &cs))
         .collect::<anyhow::Result<_>>()?;

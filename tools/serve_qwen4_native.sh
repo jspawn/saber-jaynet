@@ -18,7 +18,8 @@ EXTRA_ARGS=()
 
 is_fitq_src() {
   local p="$1"
-  [[ -f "$p" && "$p" == *.fitq ]] && return 0
+  [[ -f "$p" && ( "${p,,}" == *.fitq || "${p##*/}" == fitq_manifest.json ) ]] && return 0
+  [[ -d "$p" && ! -f "$p/manifest.json" && -f "$p/fitq_manifest.json" ]] && return 0
   [[ -d "$p" && ! -f "$p/manifest.json" ]] && compgen -G "$p/*.fitq" >/dev/null && return 0
   return 1
 }
@@ -37,7 +38,7 @@ Usage: serve_qwen4_native.sh [--tp 1|2] [--no-dflash2] [--no-build] [--dry-run] 
 
 Automatically selects:
   - Upstream native FITQ / EXL3 engine (`saber engine`, TP=1 or TP=2, 1M ctx, D-Flash 2, vision)
-    when PACK / QWEN4_PACK points to a .fitq or EXL3 directory (or default FITQ pack exists).
+    when PACK / QWEN4_PACK points to FITQ 1.0, FITQ 2.0 or an EXL3 directory (or default FITQ pack exists).
   - Legacy JayNet W4A8/MACaQ server (`saber qwen4-serve`, TP=2) for legacy Saber packs.
 
 Environment variables (shared):

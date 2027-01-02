@@ -1,6 +1,25 @@
 # Saber Engine — Native FitQ Guide
 
-**FitQ** (`FORMAT.md 1.0`, Apache-2.0, [Morrowmake](https://huggingface.co/Morrowmake)) is Saber Engine's official, first-class native weight format across **all model families** — **zero disk repack**, **zero base pack**, **zero safetensors**, and **pure D-Flash 2** speculative decoding out of the box.
+## Native formats in Saber JayNet v0.20.0
+
+FITQ 1.0 uses one `.fitq` file. FITQ 2.0 uses `fitq_manifest.json` and its
+safetensors shards. Keep the shard names, config, tokenizer and template
+together. A directory with a Saber `manifest.json` selects the legacy pack
+loader. Keep it separate from a new FITQ export.
+
+For NemoChonk use [the dedicated launcher](../STARTSTOP.md#nemochonk-nano-95b-a7b-preview-tp2-native-fitq-ep2tp2).
+For experimental Flash-Next FITQ set `PACK` to the model directory and use
+`tools/serve_flashnext_native.sh`. The launcher defaults FITQ KV to BF16.
+The engine resolves expert and per-layer embedding records across shards,
+including scale data stored separately. A compact expert slab requires the
+local experts to fit on both ranks. Check the boot log before assuming
+all experts are GPU resident.
+
+DFlash2 tap layers must match the target geometry. A drafter declaring
+`dflash_config.stream_mean` uses the mean of four residual streams.
+The 56-layer Agnes configuration uses YaRN. Its tap at layer 53 cannot
+be served by the 48-layer Flash-Next model. See the
+[release notes](releases/v0.20.0.md) for validation scope.
 
 ## Quick Start
 

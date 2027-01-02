@@ -40,13 +40,12 @@ use super::exec::{
 use super::kern::{Arena, ArenaSizes, Arg, Seed};
 use super::model::{self, Owned, Src, P};
 use super::plan::{self, geo_layers};
-use saber_model::qwen4_exp::LayerKind;
 use super::run::{
-    bf16_to_f32, d2h_in, rope_table, warm, Boot, Cap, Demand, FnFlags, Prompt, TierRank,
-    MAX_ROWS,
+    bf16_to_f32, d2h_in, warm, Boot, Cap, Demand, FnFlags, Prompt, TierRank, MAX_ROWS,
 };
 use super::serve::{self, Cmd, Job as SrvJob};
 use super::store::{embed_rows, embed_rows_into, Ckpt, PackRecs};
+use saber_model::qwen4_exp::LayerKind;
 
 #[path = "pcache.rs"]
 mod pcache;
@@ -3162,7 +3161,7 @@ fn run_rank(
         (fitq_file, exl3_ckpt, recs, head)
     };
     let mut decls = decls;
-    let is_fn = super::boot_geom().is_flashnext();
+    let is_fn = super::boot_geom().is_flashnext_shape();
     let t46 = !is_fn
         && f.experts_fmt() == saber_mem::xtier::XtierFormat::TqdMix
         && fitq_file
@@ -3249,8 +3248,12 @@ fn run_rank(
         hip,
         super::kern::plugin_aliases_spec(f.experts_fmt(), t46, exl3_spec),
     )?;
-    // FN51: the table covers the pools' context (byte-identical rows below 65,536)
-    let cs = rope_table(super::run::rope_pos(super::run::pools_ctx(f, prompts)));
+    // FN51: the table covers the pools' context (byte-identical rows below 65,536 for default RoPE;
+    // applies YaRN inv_freq + attention_scaling when configured, e.g. Agnes-3.1-Pro)
+    let cs = super::run::rope_table_for(
+        super::run::rope_pos(super::run::pools_ctx(f, prompts)),
+        &super::boot_geom().rope_config(),
+    );
     let mut dev = RankDev::new(hip, rank, dr.sizes, &cs)?;
     // FN72 (`--fn-sdma-lanes split-both`): the step stream on a hardware queue of its own (its
     // boot work drained first; the same packets, only the queue changes)
@@ -4042,26 +4045,49 @@ fn run_rank(
         tp.band_slots = cap;
         tp.bounce_slots = super::run::FN_MEM_VALVE_BOUNCE;
     }
-    let compact_plan = if ((!is_fn
-        && f.experts_fmt() == saber_mem::xtier::XtierFormat::TqdMix
+    let compact_plan = if ((f.experts_fmt() == saber_mem::xtier::XtierFormat::TqdMix
         && recs.fitq().is_some())
         || recs.exl3().is_some())
-        && tp.vram_slots >= h.layers * h.experts
-        && tp.ram_slots == 0
         && !valve
     {
         if let Some(fq) = recs.fitq() {
             let g = super::boot_geom();
-            Some(
-                fq.compact_tqdmix_plan_tp(h.layers, h.experts, h.hidden, g.moe_inter, tp_size)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
-            )
+            if is_fn && h.split_parts == 0 {
+                // EP=2 whole-expert FITQ: use compact VRAM slab whenever BOTH ranks' local experts
+                // fit inside the allocated VRAM expert budget (unlocks 100% VRAM-resident ~2.6 bpw
+                // Flash-Next / Agnes-3.1-Pro without 6-bpw slot padding, and keeps ranks in lockstep).
+                let plan_r0 = fq
+                    .compact_tqdmix_plan_ep(h.layers, 0, h.experts, h.hidden, g.moe_inter)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let plan_r1 = fq
+                    .compact_tqdmix_plan_ep(h.layers, h.experts, h.experts, h.hidden, g.moe_inter)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let vram_budget_bytes = u64::from(tp.vram_slots) * h.stride;
+                if plan_r0.1.max(plan_r1.1) <= vram_budget_bytes {
+                    tp.vram_slots = h.layers * h.experts;
+                    tp.ram_slots = 0;
+                    Some(if rank == 0 { plan_r0 } else { plan_r1 })
+                } else {
+                    None
+                }
+            } else if tp.vram_slots >= h.layers * h.experts && tp.ram_slots == 0 {
+                Some(
+                    fq.compact_tqdmix_plan_tp(h.layers, h.experts, h.hidden, g.moe_inter, tp_size)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?,
+                )
+            } else {
+                None
+            }
         } else if let Some(ck) = recs.exl3() {
-            let g = super::boot_geom();
-            Some(
-                ck.compact_exl3_plan_tp(h.layers, h.experts, h.hidden, g.moe_inter, tp_size)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
-            )
+            if tp.vram_slots >= h.layers * h.experts && tp.ram_slots == 0 {
+                let g = super::boot_geom();
+                Some(
+                    ck.compact_exl3_plan_tp(h.layers, h.experts, h.hidden, g.moe_inter, tp_size)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?,
+                )
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -4477,11 +4503,16 @@ fn run_rank(
                                 let (_, sub, rlen) = &entries[idx];
                                 let off = rel_ref[k] - chunk_start;
                                 if let Some(fq) = fq_opt {
+                                    let (eg, r_g, tp_g) = if h.split_parts == 0 {
+                                        (h.first_expert + e, 0, 1)
+                                    } else {
+                                        (e, rank, tp_size)
+                                    };
                                     fq.gather_tqdmix_compact_into_tp(
                                         l,
-                                        e,
-                                        rank,
-                                        tp_size,
+                                        eg,
+                                        r_g,
+                                        tp_g,
                                         h.hidden,
                                         g.moe_inter,
                                         sub,
@@ -5673,6 +5704,7 @@ fn run_rank(
         em.df2_tap = Some(d.tap);
         em.df2_tap_rows = d.rows;
         em.df2_tap_layers = d.dr.tap_layers().to_vec();
+        em.df2_tap_stream_mean = d.dr.stream_mean();
         d.adaptive_tree = f.spec_tree_adaptive();
         if !f.no_fn_capture {
             if let Ok(dlaw) = verify::MtpLaw::df2(f) {
@@ -5709,6 +5741,7 @@ fn run_rank(
         em.df2_tap = Some(d.tap);
         em.df2_tap_rows = d.rows;
         em.df2_tap_layers = d.dr.tap_layers().to_vec();
+        em.df2_tap_stream_mean = d.dr.stream_mean();
         d.adaptive_tree = f.spec_tree_adaptive();
         if !f.no_fn_capture {
             if let Ok(dlaw) = verify::MtpLaw::df2(f) {

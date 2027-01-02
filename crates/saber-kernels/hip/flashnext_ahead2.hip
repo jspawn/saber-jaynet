@@ -30,3 +30,24 @@ extern "C" __global__ __launch_bounds__(256) void fn119b_compose(
   const uint32_t* src = var + (size_t)acc * (size_t)stride_words;
   for (uint32_t i = threadIdx.x; i < nw; i += 256) dst[w0 + i] = src[w0 + i];
 }
+
+// Unweighted mean across hc_count=4 HyperConn bf16 streams for DFlash2 stream_mean=1 taps:
+// src: [m, 4, h] bf16 -> dst: [m, h] bf16 (RNE).
+extern "C" __global__ __launch_bounds__(256) void fn_stream_mean_bf16(
+    const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, int m, int h) {
+  const int idx = blockIdx.x * 256 + threadIdx.x;
+  const int total = m * h;
+  if (idx >= total) return;
+  const int r = idx / h;
+  const int c = idx - r * h;
+  const uint16_t* base = src + (size_t)r * (size_t)(4 * h) + c;
+  float acc = 0.0f;
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    const uint32_t u = ((uint32_t)base[(size_t)s * (size_t)h]) << 16;
+    acc += __uint_as_float(u);
+  }
+  const float mean = acc * 0.25f;
+  const uint32_t u = __float_as_uint(mean);
+  dst[idx] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}

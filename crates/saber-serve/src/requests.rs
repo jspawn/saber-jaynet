@@ -294,7 +294,11 @@ impl RequestTracker {
     /// An engine event carrying `tokens` new tokens (and, on its first, the cached-prefix count).
     pub fn on_event(&mut self, tokens: usize, cached: Option<u32>) {
         if self.cached.is_none() {
-            self.cached = cached.map(u64::from);
+            if let Some(n) = cached {
+                let reused = u64::from(n).min(self.info.prompt_tokens);
+                self.metrics.record_cached_tokens(reused);
+                self.cached = Some(reused);
+            }
         }
         if tokens == 0 {
             return;
@@ -515,7 +519,8 @@ mod tests {
                 info.clone(),
             );
             t.on_event(1, Some(3));
-            t.on_event(2, None);
+            t.on_event(2, Some(3));
+            assert_eq!(m.cached_tokens(), 3);
         }
         {
             let mut t =

@@ -19,7 +19,7 @@
 
 use serde_json::{Map, Value};
 
-use super::config::{LayerKind, ModelFamily, Qwen4ExpConfig};
+use super::config::{LayerKind, ModelFamily, Qwen4ExpConfig, RopeType};
 use crate::ModelError;
 
 fn err(msg: impl Into<String>) -> ModelError {
@@ -101,6 +101,16 @@ pub struct QwGeom {
     pub mtp_layers: u32,
     /// `vision_config.out_hidden_size` (= hidden).
     pub vision_out: u32,
+    /// RoPE base `theta` stored as IEEE-754 bits (default `1e7`).
+    pub rope_theta_bits: u64,
+    /// YaRN extension factor stored as IEEE-754 bits (`1.0` = unscaled default RoPE).
+    pub rope_yarn_factor_bits: u64,
+    /// YaRN `original_max_position_embeddings` (`0` = unscaled default RoPE).
+    pub rope_yarn_orig_max_pos: u32,
+    /// YaRN `beta_fast` bits (default `32.0`).
+    pub rope_yarn_beta_fast_bits: u64,
+    /// YaRN `beta_slow` bits (default `1.0`).
+    pub rope_yarn_beta_slow_bits: u64,
 }
 
 /// A geometry error that names the thing refused.
@@ -192,12 +202,32 @@ impl QwGeom {
             max_positions: 262_144,
             mtp_layers: 1,
             vision_out: 2560,
+            rope_theta_bits: 1.0e7_f64.to_bits(),
+            rope_yarn_factor_bits: 1.0_f64.to_bits(),
+            rope_yarn_orig_max_pos: 0,
+            rope_yarn_beta_fast_bits: 32.0_f64.to_bits(),
+            rope_yarn_beta_slow_bits: 1.0_f64.to_bits(),
         }
     }
 
     /// The geometry of a parsed `config.json`.
     #[must_use]
     pub fn from_config(c: &Qwen4ExpConfig) -> QwGeom {
+        let (yf, yorig, ybf, ybs) = match c.rope.rope_type {
+            RopeType::Default => (1.0, 0, 32.0, 1.0),
+            RopeType::Yarn {
+                factor,
+                original_max_position_embeddings,
+                beta_fast,
+                beta_slow,
+                ..
+            } => (
+                factor,
+                original_max_position_embeddings,
+                beta_fast,
+                beta_slow,
+            ),
+        };
         QwGeom {
             family: c.family,
             hidden: c.hidden_size,
@@ -233,6 +263,38 @@ impl QwGeom {
             max_positions: c.attention.max_position_embeddings,
             mtp_layers: c.mtp.num_layers,
             vision_out: c.vision.out_hidden_size,
+            rope_theta_bits: c.rope.theta.to_bits(),
+            rope_yarn_factor_bits: yf.to_bits(),
+            rope_yarn_orig_max_pos: yorig,
+            rope_yarn_beta_fast_bits: ybf.to_bits(),
+            rope_yarn_beta_slow_bits: ybs.to_bits(),
+        }
+    }
+
+    /// Reconstruct a [`super::config::RopeConfig`] for rotary table construction.
+    #[must_use]
+    pub fn rope_config(&self) -> super::config::RopeConfig {
+        let yf = f64::from_bits(self.rope_yarn_factor_bits);
+        let rope_type = if self.rope_yarn_orig_max_pos > 0 && yf > 1.0 {
+            RopeType::Yarn {
+                factor: yf,
+                original_max_position_embeddings: self.rope_yarn_orig_max_pos,
+                beta_fast: f64::from_bits(self.rope_yarn_beta_fast_bits),
+                beta_slow: f64::from_bits(self.rope_yarn_beta_slow_bits),
+                attention_factor: None,
+                mscale: None,
+                mscale_all_dim: None,
+                truncate: true,
+            }
+        } else {
+            RopeType::Default
+        };
+        super::config::RopeConfig {
+            theta: f64::from_bits(self.rope_theta_bits),
+            partial_rotary_factor: f64::from(self.rotary_dim) / f64::from(self.head_dim),
+            mrope_section: vec![11, 11, 10],
+            mrope_interleaved: true,
+            rope_type,
         }
     }
 
@@ -240,6 +302,31 @@ impl QwGeom {
     #[must_use]
     pub fn is_flashnext(&self) -> bool {
         *self == QwGeom::flashnext()
+    }
+
+    /// Whether this geometry shares Flash-Next's per-layer kernel shapes (`H=2560, I=640, E=512,
+    /// topk=10, GQA=12, HC=4x320, GDN=16/48x128`) — true for both `qwen4_exp` (48L) and
+    /// `agnes_pro` (56L).
+    #[must_use]
+    pub fn is_flashnext_shape(&self) -> bool {
+        let f = QwGeom::flashnext();
+        self.hidden == f.hidden
+            && self.gdn_k_heads == f.gdn_k_heads
+            && self.gdn_v_heads == f.gdn_v_heads
+            && self.gdn_k_dim == f.gdn_k_dim
+            && self.gdn_v_dim == f.gdn_v_dim
+            && self.attn_heads == f.attn_heads
+            && self.attn_kv_heads == f.attn_kv_heads
+            && self.head_dim == f.head_dim
+            && self.rotary_dim == f.rotary_dim
+            && self.experts == f.experts
+            && self.top_k == f.top_k
+            && self.moe_inter == f.moe_inter
+            && self.shared_inter == f.shared_inter
+            && self.hc_count == f.hc_count
+            && self.hc_lowrank == f.hc_lowrank
+            && self.ple_row_dim == f.ple_row_dim
+            && self.ple_heads == f.ple_heads
     }
 
     // ---- derived, whole model --------------------------------------------------------------
@@ -449,6 +536,28 @@ impl QwGeom {
         m.insert("ple_layers".into(), Value::from(self.ple_layers.clone()));
         m.insert("ple_table_rows".into(), Value::from(self.ple_table_rows));
         m.insert("ple_shard_rows".into(), Value::from(self.ple_shard_rows));
+        if self.rope_yarn_orig_max_pos > 0 && f64::from_bits(self.rope_yarn_factor_bits) > 1.0 {
+            m.insert(
+                "rope_theta".into(),
+                Value::from(f64::from_bits(self.rope_theta_bits)),
+            );
+            m.insert(
+                "rope_yarn_factor".into(),
+                Value::from(f64::from_bits(self.rope_yarn_factor_bits)),
+            );
+            m.insert(
+                "rope_yarn_orig_max_pos".into(),
+                Value::from(self.rope_yarn_orig_max_pos),
+            );
+            m.insert(
+                "rope_yarn_beta_fast".into(),
+                Value::from(f64::from_bits(self.rope_yarn_beta_fast_bits)),
+            );
+            m.insert(
+                "rope_yarn_beta_slow".into(),
+                Value::from(f64::from_bits(self.rope_yarn_beta_slow_bits)),
+            );
+        }
         Value::Object(m)
     }
 
@@ -509,9 +618,10 @@ impl QwGeom {
         let Some(dims) = manifest.get("dims") else {
             return match family {
                 ModelFamily::Qwen4Exp => Ok(QwGeom::flashnext()),
-                ModelFamily::Qwen4Moe => Err(err(
-                    "manifest: a qwen4_moe pack must carry a `dims` block (QW4-WP1)",
-                )),
+                ModelFamily::Qwen4Moe | ModelFamily::AgnesPro => Err(err(format!(
+                    "manifest: a {} pack must carry a `dims` block (QW4-WP1)",
+                    family.model_type()
+                ))),
             };
         };
         let o = dims
@@ -587,6 +697,31 @@ impl QwGeom {
             max_positions: u32_of("max_positions")?,
             mtp_layers: u32_of("mtp_layers")?,
             vision_out: u32_of("vision_out")?,
+            rope_theta_bits: o
+                .get("rope_theta")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0e7)
+                .to_bits(),
+            rope_yarn_factor_bits: o
+                .get("rope_yarn_factor")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0)
+                .to_bits(),
+            rope_yarn_orig_max_pos: o
+                .get("rope_yarn_orig_max_pos")
+                .and_then(Value::as_u64)
+                .and_then(|x| u32::try_from(x).ok())
+                .unwrap_or(0),
+            rope_yarn_beta_fast_bits: o
+                .get("rope_yarn_beta_fast")
+                .and_then(Value::as_f64)
+                .unwrap_or(32.0)
+                .to_bits(),
+            rope_yarn_beta_slow_bits: o
+                .get("rope_yarn_beta_slow")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0)
+                .to_bits(),
         };
         let known: Vec<&str> = g
             .u32_fields()
@@ -598,6 +733,11 @@ impl QwGeom {
                 "ple_layers",
                 "ple_table_rows",
                 "ple_shard_rows",
+                "rope_theta",
+                "rope_yarn_factor",
+                "rope_yarn_orig_max_pos",
+                "rope_yarn_beta_fast",
+                "rope_yarn_beta_slow",
             ])
             .collect();
         if let Some(k) = o.keys().find(|k| !known.contains(&k.as_str())) {

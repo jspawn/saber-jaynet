@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "flashnext_ahead2"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/flashnext_ahead2.hip"
-source_sha256 = "bd6bb160fd438adf35266f90dcec776252fa66d44ce9905e0513f2263cf7c107"
+source_sha256 = "3e3b9f6d961d69a85d7c621c2e1e8dc5e1288efa7d7ba71173d4a1edfba38ac5"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "fdb433e631e0387a96661899cc442a9f972d481040603be440eb68f20d226a13"
+build_hash = "a86f48fbbd77732f5661497cd002b3f72361f18ca3b0d121667a41841c9f7153"
 hsaco = "flashnext_ahead2.hsaco"
-hsaco_sha256 = "82fd3462acc3819c0298dfa885fd1fe56c8aa0e88acf68bc1054b6bd8b2469a5"
+hsaco_sha256 = "1d37061274baa79a146cca9b930c2fa74464f8bbc5c72f02088deb2b79d30217"
 
 [[kernel]]
 name = "fn119b_compose"
@@ -79,3 +79,39 @@ offset = 16
 size = 4
 value_kind = "by_value"
 name = "n16"
+
+[[kernel]]
+name = "fn_stream_mean_bf16"
+symbol = "fn_stream_mean_bf16.kd"
+kernarg_segment_size = 24
+kernarg_segment_align = 8
+group_segment_fixed_size = 0
+private_segment_fixed_size = 0
+vgpr_count = 8
+sgpr_count = 10
+wavefront_size = 32
+max_flat_workgroup_size = 256
+
+[[kernel.arg]]
+offset = 0
+size = 8
+value_kind = "global_buffer"
+name = "src"
+
+[[kernel.arg]]
+offset = 8
+size = 8
+value_kind = "global_buffer"
+name = "dst"
+
+[[kernel.arg]]
+offset = 16
+size = 4
+value_kind = "by_value"
+name = "m"
+
+[[kernel.arg]]
+offset = 20
+size = 4
+value_kind = "by_value"
+name = "h"

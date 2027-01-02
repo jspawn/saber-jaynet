@@ -120,23 +120,34 @@ impl ChatRenderer for NemoChonkRenderer {
         &self,
         messages: &[Value],
         tools: Option<&[Value]>,
-        _add_generation_prompt: bool,
+        add_generation_prompt: bool,
         kwargs: &Map<String, Value>,
     ) -> Result<String, ApiError> {
-        nemochonk::render_chat_string(messages, tools, kwargs)
-            .map_err(|e| ApiError::bad_request(e.to_string(), None))
+        nemochonk::render_chat_string_with_generation(
+            messages,
+            tools,
+            add_generation_prompt,
+            kwargs,
+        )
+        .map_err(|e| ApiError::bad_request(e.to_string(), None))
     }
 
     fn render_ids(
         &self,
         messages: &[Value],
         tools: Option<&[Value]>,
-        _add_generation_prompt: bool,
+        add_generation_prompt: bool,
         kwargs: &Map<String, Value>,
     ) -> Option<Result<Vec<TokenId>, ApiError>> {
         Some(
-            nemochonk::encode_chat_ids(&self.bpe, messages, tools, kwargs)
-                .map_err(|e| ApiError::bad_request(e.to_string(), None)),
+            nemochonk::encode_chat_ids_with_generation(
+                &self.bpe,
+                messages,
+                tools,
+                add_generation_prompt,
+                kwargs,
+            )
+            .map_err(|e| ApiError::bad_request(e.to_string(), None)),
         )
     }
 }
@@ -487,5 +498,28 @@ mod tests {
         assert_eq!(r, None);
         assert_eq!(c.as_deref(), Some("Plain answer without thinking."));
         assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn truncated_reasoning_never_reaches_content_or_tools() {
+        let mut p = Mistral5Parse::new(true, true, false);
+        let partial = "[THINK]unfinished[TOOL_CALLS]lookup[ARGS]{}[/TH";
+        let (reasoning, content, calls) = p.parse(partial);
+        assert!(reasoning.is_some());
+        assert!(content.is_none() && calls.is_empty());
+        for (part, done) in [("[TH", false), (&partial[3..], true)] {
+            if let Some(delta) = p.parse_delta(part, done) {
+                assert!(delta.content.is_none() && delta.tool_calls.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn preclosed_generation_accepts_immediate_tool_calls() {
+        let mut p = Mistral5Parse::new(true, true, false);
+        let (reasoning, content, calls) = p.parse("[TOOL_CALLS]lookup[ARGS]{}");
+        assert!(reasoning.is_none() && content.is_none());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "lookup");
     }
 }

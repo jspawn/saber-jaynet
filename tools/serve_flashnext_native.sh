@@ -45,8 +45,12 @@ else
 fi
 PACK=${PACK:-$PACK_DEFAULT}
 IS_FITQ=0
-if { [ -f "$PACK" ] && [[ "$PACK" == *.fitq ]]; } || { [ -d "$PACK" ] && [ ! -f "$PACK/manifest.json" ] && compgen -G "$PACK/*.fitq" >/dev/null; }; then
+if [[ -f "$PACK" && ( "${PACK,,}" == *.fitq || "${PACK##*/}" == fitq_manifest.json ) ]]; then
   IS_FITQ=1
+elif [[ -d "$PACK" && ! -f "$PACK/manifest.json" ]]; then
+  if [[ -f "$PACK/fitq_manifest.json" ]] || compgen -G "$PACK/*.fitq" >/dev/null; then
+    IS_FITQ=1
+  fi
 fi
 FN_TRUNK=${FN_TRUNK:-w8-hc8-head}
 if [ -n "${FN_KV:-}" ]; then

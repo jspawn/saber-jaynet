@@ -23,6 +23,8 @@ use saber_serve::sampling::SamplingParams;
 use super::dflash2::{CoupleParams, NemoChonkDflash2, TapCapture, DFLASH2_PLUGINS};
 use super::serve;
 
+mod prefix;
+
 pub enum Mode {
     Serve {
         host: String,
@@ -307,6 +309,7 @@ impl Drop for RankGuard<'_> {
 struct EpAllReduce {
     world_size: usize,
     slots: Vec<Mutex<Vec<f32>>>,
+    cache_disabled: std::sync::atomic::AtomicBool,
     barrier: Rendezvous,
 }
 
@@ -316,6 +319,7 @@ impl EpAllReduce {
         Self {
             world_size,
             slots,
+            cache_disabled: Default::default(),
             barrier: Rendezvous::default(),
         }
     }
@@ -348,6 +352,11 @@ impl EpAllReduce {
 /// Command broadcast from rank 0 driver to worker ranks (rank 1..world_size).
 #[derive(Debug, Clone)]
 enum WorkerCmd {
+    Prefix {
+        slot: usize,
+        pos: usize,
+        restore: bool,
+    },
     ResetState,
     VerifySnapshot,
     ReplayGdp {
@@ -2927,6 +2936,8 @@ fn generate_one(
     ep: &EpAllReduce,
     worker_txs: &[mpsc::Sender<WorkerCmd>],
     mut dflash2: Option<&mut NemoChonkDflash2>,
+    cache: &mut prefix::Cache,
+    hit: Option<(usize, usize)>,
     request: &GenerateRequest,
     cancelled: impl Fn() -> bool,
     mut on_step: impl FnMut(&[u32], &[SampledLogprobs], u32, Option<GenerationFinish>) -> bool,
@@ -2938,13 +2949,29 @@ fn generate_one(
         .min(model.max_ctx.saturating_sub(request.tokens.len()));
     ensure!(max_decode > 0, "prompt fills max_ctx");
 
-    for tx in worker_txs {
-        tx.send(WorkerCmd::ResetState)
-            .map_err(|_| anyhow::anyhow!("rank lost during reset"))?;
-    }
-    model.reset_state(hip, stream)?;
-    if let Some(df) = dflash2.as_deref_mut() {
-        df.reset();
+    let t_pf = Instant::now();
+    let cached = hit.map_or(0, |(_, pos)| pos);
+    if let Some((slot, pos)) = hit {
+        cache.transfer(
+            hip,
+            stream,
+            model,
+            ep,
+            dflash2.as_deref_mut(),
+            worker_txs,
+            &request.tokens,
+            pos,
+            Some(slot),
+        )?;
+    } else {
+        for tx in worker_txs {
+            tx.send(WorkerCmd::ResetState)
+                .map_err(|_| anyhow::anyhow!("rank lost during reset"))?;
+        }
+        model.reset_state(hip, stream)?;
+        if let Some(df) = dflash2.as_deref_mut() {
+            df.reset();
+        }
     }
 
     let mut embed_buf = Vec::new();
@@ -2952,9 +2979,8 @@ fn generate_one(
     let mut logits = Vec::new();
 
     // Prefill in chunks of `model.max_chunk`.
-    let t_pf = Instant::now();
     let prompt_len = request.tokens.len();
-    let mut pos = 0usize;
+    let mut pos = cached;
     while pos < prompt_len {
         if cancelled() {
             on_step(&[], &[], 0, Some(GenerationFinish::Abort));
@@ -2994,6 +3020,17 @@ fn generate_one(
             df.ingest_captured(hip, stream, ctx, launcher, pos, chunk.len())?;
         }
         pos = end;
+        cache.transfer(
+            hip,
+            stream,
+            model,
+            ep,
+            dflash2.as_deref_mut(),
+            worker_txs,
+            &request.tokens,
+            pos,
+            None,
+        )?;
     }
     let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
 
@@ -3393,11 +3430,11 @@ fn generate_one(
     if spec_rounds > 0 {
         let al = 1.0 + (spec_accepted as f64 / spec_rounds as f64);
         eprintln!(
-            "nemochonk req {}: prompt={} ({:.1} ms, {:.0} tok/s), gen={} ({:.1} tok/s) | dflash2 rounds={} drafted={} accepted={} AL={:.2}",
+            "nemochonk req {}: prompt={} cached={cached} ({:.1} ms, {:.0} tok/s), gen={} ({:.1} tok/s) | dflash2 rounds={} drafted={} accepted={} AL={:.2}",
             request.id,
             prompt_len,
             pf_ms,
-            if pf_ms > 0.0 { prompt_len as f64 / (pf_ms * 1e-3) } else { 0.0 },
+            if pf_ms > 0.0 { (prompt_len - cached) as f64 / (pf_ms * 1e-3) } else { 0.0 },
             output.len(),
             dec_tps,
             spec_rounds,
@@ -3407,11 +3444,11 @@ fn generate_one(
         );
     } else {
         eprintln!(
-            "nemochonk req {}: prompt={} ({:.1} ms, {:.0} tok/s), gen={} ({:.1} tok/s)",
+            "nemochonk req {}: prompt={} cached={cached} ({:.1} ms, {:.0} tok/s), gen={} ({:.1} tok/s)",
             request.id,
             prompt_len,
             pf_ms,
-            if pf_ms > 0.0 { prompt_len as f64 / (pf_ms * 1e-3) } else { 0.0 },
+            if pf_ms > 0.0 { (prompt_len - cached) as f64 / (pf_ms * 1e-3) } else { 0.0 },
             output.len(),
             dec_tps,
         );
@@ -3430,6 +3467,8 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
         "invalid context or chunk size"
     );
     let world_size = args.devices.len();
+    let cache_enabled = matches!(&args.mode, Mode::Serve { .. })
+        && std::env::var("SABER_NEMO_PREFIX_CACHE").as_deref() != Ok("0");
     let cfg = NemoChonkConfig::from_dir(&args.model_dir)
         .with_context(|| format!("loading NemoChonk config from {}", args.model_dir.display()))?;
     let (fitq_path, _) = resolve_fitq_target(&args.model_dir).unwrap_or_else(|| {
@@ -3510,12 +3549,15 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
                     max_chunk,
                     dflash_block,
                 )?;
-                ep_c.barrier.wait(world_size, Duration::from_secs(300))?;
+                let mut cache = prefix::Cache::init(&hip, &model, None, &ep_c, cache_enabled)?;
 
                 let mut embed_buf = Vec::new();
                 let mut ar_buf = Vec::new();
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
+                        WorkerCmd::Prefix { slot, pos, restore } => {
+                            cache.copy(&hip, &stream, &model, &ep_c, None, slot, pos, restore)?;
+                        }
                         WorkerCmd::ResetState => {
                             model.reset_state(&hip, &stream)?;
                         }
@@ -3598,7 +3640,7 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
         )?),
         None => None,
     };
-    ep.barrier.wait(world_size, Duration::from_secs(300))?;
+    let mut cache = prefix::Cache::init(&hip, &model, dflash2.as_ref(), &ep, cache_enabled)?;
 
     // Drop OS page cache on backing FITQ container after all weights are resident in VRAM.
     let dropped = fitq.drop_non_ple_page_cache();
@@ -3633,6 +3675,8 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
                 &ep,
                 &worker_txs,
                 dflash2.as_mut(),
+                &mut cache,
+                None,
                 &req,
                 || false,
                 |_, _, _, _| true,
@@ -3661,6 +3705,9 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
                 }
                 job.begin();
                 let mut next_step = 0;
+                let hit = cache.lookup(&job.request.tokens);
+                let cached = hit.map_or(0, |(_, pos)| pos);
+                let mut completed = false;
                 let res = generate_one(
                     &hip,
                     &stream,
@@ -3671,14 +3718,23 @@ pub fn run(args: &ExecArgs) -> anyhow::Result<()> {
                     &ep,
                     &worker_txs,
                     dflash2.as_mut(),
+                    &mut cache,
+                    hit,
                     &job.request,
                     || job.is_aborted(),
                     |toks, lp, step, finish| {
                         next_step = step + 1;
-                        job.emit(toks, lp, step, finish)
+                        let sent = job.emit(toks, lp, step, finish, cached);
+                        completed = sent
+                            && matches!(
+                                finish,
+                                Some(GenerationFinish::Stop | GenerationFinish::Length)
+                            );
+                        sent
                     },
                     |drafted, accepted| job.record_spec_round(drafted, accepted),
                 );
+                cache.finish(res.is_ok() && completed);
                 if let Err(err) = res {
                     eprintln!("nemochonk req {} error: {err:#}", job.request.id);
                     ep.barrier.fail(format!("{err:#}"));

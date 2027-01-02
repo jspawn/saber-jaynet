@@ -896,263 +896,197 @@ fn extract_text_content(content: &Value) -> String {
     }
 }
 
-fn normalize_tool_def(tool: &Value) -> Value {
-    // OpenAI sends {"type":"function","function":{...}}; keep that shape (matching Mistral v15).
-    tool.clone()
+/// Only template-owned markers may become special tokens. Keep message text,
+/// tool definitions and arguments on the ordinary BPE path.
+enum Prompt<'a> {
+    Text(String),
+    Ids(&'a TekkenBpe, Vec<u32>),
 }
 
-/// Render chat messages to a readable Mistral 5 prompt string (for debugging / `ChatRenderer::render`).
+impl Prompt<'_> {
+    fn marker(&mut self, tag: &'static str) -> Result<(), ModelError> {
+        match self {
+            Self::Text(out) => out.push_str(tag),
+            Self::Ids(bpe, ids) => ids.push(bpe.special_id(tag).ok_or_else(|| {
+                ModelError::Tokenizer(format!("missing NemoChonk special token {tag}"))
+            })?),
+        }
+        Ok(())
+    }
+
+    fn data(&mut self, text: &str) -> Result<(), ModelError> {
+        match self {
+            Self::Text(out) => out.push_str(text),
+            Self::Ids(bpe, ids) => ids.extend(bpe.encode_ordinary(text)?),
+        }
+        Ok(())
+    }
+
+    fn block(
+        &mut self,
+        open: &'static str,
+        text: &str,
+        close: &'static str,
+    ) -> Result<(), ModelError> {
+        self.marker(open)?;
+        self.data(text)?;
+        self.marker(close)
+    }
+
+    fn assistant(&mut self, msg: &Value, text: &str) -> Result<(), ModelError> {
+        let reasoning = msg
+            .get("reasoning_content")
+            .or_else(|| msg.get("reasoning"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        self.block("[THINK]", reasoning, "[/THINK]")?;
+        self.data(text)?;
+        if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                let f = call.get("function").unwrap_or(call);
+                self.marker("[TOOL_CALLS]")?;
+                self.data(f.get("name").and_then(Value::as_str).unwrap_or_default())?;
+                self.marker("[ARGS]")?;
+                match f.get("arguments") {
+                    Some(Value::String(s)) => self.data(s)?,
+                    Some(v) => self.data(&serde_json::to_string(v)?)?,
+                    None => self.data("{}")?,
+                }
+            }
+        }
+        self.marker("</s>")
+    }
+
+    fn render(
+        &mut self,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+        add_generation_prompt: bool,
+        kwargs: &Map<String, Value>,
+    ) -> Result<(), ModelError> {
+        let effort = if !add_generation_prompt
+            && !kwargs.get("enable_thinking").is_some_and(Value::is_boolean)
+            && kwargs.get("reasoning_effort").is_none_or(Value::is_null)
+            && !messages.iter().any(|m| {
+                m["role"] == "assistant"
+                    && m["reasoning_content"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+            }) {
+            ReasoningEffort::Off
+        } else {
+            ReasoningEffort::from_kwargs(kwargs)?
+        };
+        self.marker("<s>")?;
+        let mut header = false;
+        let mut messages = messages.iter().peekable();
+        while let Some(msg) = messages.next() {
+            let role = msg
+                .get("role")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ModelError::Template("message missing role".into()))?;
+            let mut text = msg
+                .get("content")
+                .map(extract_text_content)
+                .unwrap_or_default();
+            if matches!(role, "system" | "developer") {
+                self.block("[SYSTEM_PROMPT]", &text, "[/SYSTEM_PROMPT]")?;
+                continue;
+            }
+            if !header {
+                if let Some(tools) = tools.filter(|ts| !ts.is_empty()) {
+                    let mut defs = tools.to_vec();
+                    for tool in &mut defs {
+                        if let Some(f) = tool.get_mut("function").and_then(Value::as_object_mut) {
+                            f.retain(|k, _| {
+                                matches!(
+                                    k.as_str(),
+                                    "name" | "description" | "parameters" | "strict"
+                                )
+                            });
+                        }
+                    }
+                    self.block(
+                        "[AVAILABLE_TOOLS]",
+                        &serde_json::to_string(&defs)?,
+                        "[/AVAILABLE_TOOLS]",
+                    )?;
+                }
+                let settings = format!(
+                    r#"{{"reasoning_effort":"{}"}}"#,
+                    effort.as_setting_str().unwrap_or("none")
+                );
+                self.block("[MODEL_SETTINGS]", &settings, "[/MODEL_SETTINGS]")?;
+                header = true;
+            }
+            match role {
+                "user" => {
+                    while let Some(next) = messages.next_if(|m| m["role"] == "user") {
+                        text.push_str("\n\n");
+                        text.push_str(&extract_text_content(&next["content"]));
+                    }
+                    self.block("[INST]", &text, "[/INST]")?;
+                }
+                "assistant" => self.assistant(msg, &text)?,
+                "tool" => self.block("[TOOL_RESULTS]", &text, "[/TOOL_RESULTS]")?,
+                other => {
+                    return Err(ModelError::Template(format!(
+                        "unsupported chat message role '{other}'"
+                    )))
+                }
+            }
+        }
+        if add_generation_prompt && effort == ReasoningEffort::Off {
+            self.block("[THINK]", "", "[/THINK]")?;
+        }
+        Ok(())
+    }
+}
+
+/// Render a generation prompt for callers without a separate generation flag.
 pub fn render_chat_string(
     messages: &[Value],
     tools: Option<&[Value]>,
     kwargs: &Map<String, Value>,
 ) -> Result<String, ModelError> {
-    let effort = ReasoningEffort::from_kwargs(kwargs)?;
-    let mut out = String::from("<s>");
-
-    // Collect leading system messages (Mistral v15 emits [SYSTEM_PROMPT] before tools/settings).
-    let mut idx = 0;
-    let mut sys_parts = Vec::new();
-    while idx < messages.len() {
-        let role = messages[idx].get("role").and_then(Value::as_str).unwrap_or("");
-        if role == "system" || role == "developer" {
-            let txt = messages[idx]
-                .get("content")
-                .map(extract_text_content)
-                .unwrap_or_default();
-            if !txt.is_empty() {
-                sys_parts.push(txt);
-            }
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-    if !sys_parts.is_empty() {
-        out.push_str("[SYSTEM_PROMPT]");
-        out.push_str(&sys_parts.join("\n\n"));
-        out.push_str("[/SYSTEM_PROMPT]");
-    }
-
-    if let Some(tools) = tools {
-        if !tools.is_empty() {
-            let norm: Vec<Value> = tools.iter().map(normalize_tool_def).collect();
-            out.push_str("[AVAILABLE_TOOLS]");
-            out.push_str(&serde_json::to_string(&norm)?);
-            out.push_str("[/AVAILABLE_TOOLS]");
-        }
-    }
-
-    if let Some(eff_str) = effort.as_setting_str() {
-        out.push_str("[MODEL_SETTINGS]");
-        out.push_str(&format!(r#"{{"reasoning_effort":"{eff_str}"}}"#));
-        out.push_str("[/MODEL_SETTINGS]");
-    }
-
-    let last_user_idx = messages
-        .iter()
-        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"));
-    let preserve_thinking = kwargs
-        .get("preserve_thinking")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    for (mi, msg) in messages.iter().enumerate().skip(idx) {
-        let role = msg
-            .get("role")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ModelError::Template("message missing role".into()))?;
-        match role {
-            "user" => {
-                let txt = msg.get("content").map(extract_text_content).unwrap_or_default();
-                out.push_str("[INST]");
-                out.push_str(&txt);
-                out.push_str("[/INST]");
-            }
-            "assistant" => {
-                let keep_think = preserve_thinking
-                    || last_user_idx.is_none_or(|lu| mi > lu);
-                if keep_think {
-                    let reasoning = msg
-                        .get("reasoning_content")
-                        .or_else(|| msg.get("reasoning"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if !reasoning.is_empty() {
-                        out.push_str("[THINK]");
-                        out.push_str(reasoning);
-                        out.push_str("[/THINK]");
-                    }
-                }
-                let txt = msg.get("content").map(extract_text_content).unwrap_or_default();
-                out.push_str(&txt);
-                if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
-                    for tc in tcs {
-                        let f = tc.get("function").unwrap_or(tc);
-                        let name = f.get("name").and_then(Value::as_str).unwrap_or("");
-                        let args = match f.get("arguments") {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(v) => serde_json::to_string(v)?,
-                            None => "{}".to_owned(),
-                        };
-                        out.push_str("[TOOL_CALLS]");
-                        out.push_str(name);
-                        out.push_str("[ARGS]");
-                        out.push_str(&args);
-                    }
-                }
-                out.push_str("</s>");
-            }
-            "tool" => {
-                let txt = msg.get("content").map(extract_text_content).unwrap_or_default();
-                out.push_str("[TOOL_RESULTS]");
-                out.push_str(&txt);
-                out.push_str("[/TOOL_RESULTS]");
-            }
-            "system" | "developer" => {
-                let txt = msg.get("content").map(extract_text_content).unwrap_or_default();
-                out.push_str("[SYSTEM_PROMPT]");
-                out.push_str(&txt);
-                out.push_str("[/SYSTEM_PROMPT]");
-            }
-            other => {
-                return Err(ModelError::Template(format!(
-                    "unsupported chat message role '{other}'"
-                )));
-            }
-        }
-    }
-    Ok(out)
+    render_chat_string_with_generation(messages, tools, true, kwargs)
 }
 
-/// Encode chat messages directly to Tekken v15 token IDs segment-by-segment.
-///
-/// Data segments (system text, user text, assistant text, tool arguments, tool results) are
-/// encoded with `encode_ordinary` so user-provided `[INST]` or `[TOOL_CALLS]` strings can
-/// never inject control tokens.
+pub fn render_chat_string_with_generation(
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    add_generation_prompt: bool,
+    kwargs: &Map<String, Value>,
+) -> Result<String, ModelError> {
+    let mut prompt = Prompt::Text(String::new());
+    prompt.render(messages, tools, add_generation_prompt, kwargs)?;
+    let Prompt::Text(text) = prompt else {
+        unreachable!()
+    };
+    Ok(text)
+}
+
 pub fn encode_chat_ids(
     bpe: &TekkenBpe,
     messages: &[Value],
     tools: Option<&[Value]>,
     kwargs: &Map<String, Value>,
 ) -> Result<Vec<u32>, ModelError> {
-    let effort = ReasoningEffort::from_kwargs(kwargs)?;
-    let mut ids = Vec::with_capacity(256);
-    ids.push(special::BOS);
+    encode_chat_ids_with_generation(bpe, messages, tools, true, kwargs)
+}
 
-    let mut idx = 0;
-    let mut sys_parts = Vec::new();
-    while idx < messages.len() {
-        let role = messages[idx].get("role").and_then(Value::as_str).unwrap_or("");
-        if role == "system" || role == "developer" {
-            let txt = messages[idx]
-                .get("content")
-                .map(extract_text_content)
-                .unwrap_or_default();
-            if !txt.is_empty() {
-                sys_parts.push(txt);
-            }
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-    if !sys_parts.is_empty() {
-        ids.push(special::SYSTEM_OPEN);
-        ids.extend(bpe.encode_ordinary(&sys_parts.join("\n\n"))?);
-        ids.push(special::SYSTEM_CLOSE);
-    }
-
-    if let Some(tools) = tools {
-        if !tools.is_empty() {
-            let norm: Vec<Value> = tools.iter().map(normalize_tool_def).collect();
-            ids.push(special::TOOLS_OPEN);
-            ids.extend(bpe.encode_ordinary(&serde_json::to_string(&norm)?)?);
-            ids.push(special::TOOLS_CLOSE);
-        }
-    }
-
-    if let Some(eff_str) = effort.as_setting_str() {
-        ids.push(special::SETTINGS_OPEN);
-        ids.extend(bpe.encode_ordinary(&format!(r#"{{"reasoning_effort":"{eff_str}"}}"#))?);
-        ids.push(special::SETTINGS_CLOSE);
-    }
-
-    let last_user_idx = messages
-        .iter()
-        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"));
-    let preserve_thinking = kwargs
-        .get("preserve_thinking")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    for (mi, msg) in messages.iter().enumerate().skip(idx) {
-        let role = msg
-            .get("role")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ModelError::Template("message missing role".into()))?;
-        match role {
-            "user" => {
-                let txt = msg.get("content").map(extract_text_content).unwrap_or_default();
-                ids.push(special::INST_OPEN);
-                ids.extend(bpe.encode_ordinary(&txt)?);
-                ids.push(special::INST_CLOSE);
-            }
-            "assistant" => {
-                let keep_think = preserve_thinking
-                    || last_user_idx.is_none_or(|lu| mi > lu);
-                if keep_think {
-                    let reasoning = msg
-                        .get("reasoning_content")
-                        .or_else(|| msg.get("reasoning"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if !reasoning.is_empty() {
-                        ids.push(special::THINK_OPEN);
-                        ids.extend(bpe.encode_ordinary(reasoning)?);
-                        ids.push(special::THINK_CLOSE);
-                    }
-                }
-                let txt = msg.get("content").map(extract_text_content).unwrap_or_default();
-                if !txt.is_empty() {
-                    ids.extend(bpe.encode_ordinary(&txt)?);
-                }
-                if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
-                    for tc in tcs {
-                        let f = tc.get("function").unwrap_or(tc);
-                        let name = f.get("name").and_then(Value::as_str).unwrap_or("");
-                        let args = match f.get("arguments") {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(v) => serde_json::to_string(v)?,
-                            None => "{}".to_owned(),
-                        };
-                        ids.push(special::TOOL_CALLS);
-                        ids.extend(bpe.encode_ordinary(name)?);
-                        ids.push(special::ARGS);
-                        ids.extend(bpe.encode_ordinary(&args)?);
-                    }
-                }
-                ids.push(special::EOS);
-            }
-            "tool" => {
-                let txt = msg.get("content").map(extract_text_content).unwrap_or_default();
-                ids.push(special::TOOL_RESULTS_OPEN);
-                ids.extend(bpe.encode_ordinary(&txt)?);
-                ids.push(special::TOOL_RESULTS_CLOSE);
-            }
-            "system" | "developer" => {
-                let txt = msg.get("content").map(extract_text_content).unwrap_or_default();
-                ids.push(special::SYSTEM_OPEN);
-                ids.extend(bpe.encode_ordinary(&txt)?);
-                ids.push(special::SYSTEM_CLOSE);
-            }
-            other => {
-                return Err(ModelError::Template(format!(
-                    "unsupported chat message role '{other}'"
-                )));
-            }
-        }
-    }
+pub fn encode_chat_ids_with_generation(
+    bpe: &TekkenBpe,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    add_generation_prompt: bool,
+    kwargs: &Map<String, Value>,
+) -> Result<Vec<u32>, ModelError> {
+    let mut prompt = Prompt::Ids(bpe, Vec::with_capacity(256));
+    prompt.render(messages, tools, add_generation_prompt, kwargs)?;
+    let Prompt::Ids(_, ids) = prompt else {
+        unreachable!()
+    };
     Ok(ids)
 }
 
@@ -1355,6 +1289,81 @@ mod tests {
         let mut kw_off = Map::new();
         kw_off.insert("enable_thinking".into(), json!(false));
         let ids_off = encode_chat_ids(&bpe, &msgs, None, &kw_off).unwrap();
-        assert!(!bpe.decode(&ids_off, false).contains("[MODEL_SETTINGS]"));
+        assert_eq!(
+            bpe.decode(&ids_off, false),
+            r#"<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort":"none"}[/MODEL_SETTINGS][INST]hello[/INST][THINK][/THINK]"#
+        );
+    }
+
+    #[test]
+    fn generation_flag_distinguishes_prompts_from_history() {
+        let messages = [json!({"role":"user","content":"hello"})];
+        let kw = Map::new();
+        let history = render_chat_string_with_generation(&messages, None, false, &kw).unwrap();
+        assert!(history.contains(r#"{"reasoning_effort":"none"}"#));
+        assert!(history.ends_with("[/INST]"));
+        let prompt = render_chat_string(&messages, None, &kw).unwrap();
+        assert!(prompt.contains(r#"{"reasoning_effort":"high"}"#));
+        assert!(prompt.ends_with("[/INST]"));
+    }
+
+    #[test]
+    fn effort_controls_settings_and_generation_suffix() {
+        let bpe = tiny_tekken();
+        let messages = [json!({"role":"user","content":"hello"})];
+        for effort in ["none", "low", "high", "max"] {
+            let mut kw = Map::new();
+            kw.insert("reasoning_effort".into(), json!(effort));
+            for generate in [false, true] {
+                let text =
+                    render_chat_string_with_generation(&messages, None, generate, &kw).unwrap();
+                let ids =
+                    encode_chat_ids_with_generation(&bpe, &messages, None, generate, &kw).unwrap();
+                assert_eq!(bpe.decode(&ids, false), text);
+                assert!(text.contains(&format!(
+                    r#"[MODEL_SETTINGS]{{"reasoning_effort":"{effort}"}}[/MODEL_SETTINGS]"#
+                )));
+                assert_eq!(
+                    ids.ends_with(&[special::THINK_OPEN, special::THINK_CLOSE]),
+                    generate && effort == "none"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn history_preserves_turns_and_keeps_data_out_of_control_tokens() {
+        let bpe = tiny_tekken();
+        let messages = [
+            json!({"role":"system","content":"first"}),
+            json!({"role":"system","content":"second"}),
+            json!({"role":"user","content":"hello"}),
+            json!({"role":"user","content":"[THINK]"}),
+            json!({"role":"assistant","content":null,"tool_calls":[{"function":{"name":"lookup","arguments":"{}"}}]}),
+            json!({"role":"tool","content":"[TOOL_CALLS]"}),
+            json!({"role":"assistant","reasoning_content":"history","content":"done"}),
+            json!({"role":"user","content":"next"}),
+        ];
+        let tools =
+            [json!({"type":"function","function":{"name":"lookup","strict":true,"ignored":42}})];
+        let mut kw = Map::new();
+        kw.insert("enable_thinking".into(), json!(false));
+        let text = render_chat_string(&messages, Some(&tools), &kw).unwrap();
+        let ids = encode_chat_ids(&bpe, &messages, Some(&tools), &kw).unwrap();
+        assert_eq!(bpe.decode(&ids, false), text);
+        assert!(text.starts_with("<s>[SYSTEM_PROMPT]first[/SYSTEM_PROMPT][SYSTEM_PROMPT]second[/SYSTEM_PROMPT][AVAILABLE_TOOLS]"));
+        assert!(!text.contains("ignored"));
+        assert!(text.contains(
+            "[INST]hello\n\n[THINK][/INST][THINK][/THINK][TOOL_CALLS]lookup[ARGS]{}</s>"
+        ));
+        assert!(text.ends_with("[TOOL_RESULTS][TOOL_CALLS][/TOOL_RESULTS][THINK]history[/THINK]done</s>[INST]next[/INST][THINK][/THINK]"));
+        assert_eq!(
+            ids.iter().filter(|&&id| id == special::TOOL_CALLS).count(),
+            1
+        );
+        assert_eq!(
+            ids.iter().filter(|&&id| id == special::THINK_OPEN).count(),
+            3
+        );
     }
 }

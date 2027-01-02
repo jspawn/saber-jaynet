@@ -390,6 +390,13 @@ extern "C" __global__ __launch_bounds__(128) void tqd4i_dn_pf_epi_w4n2(
       case 5: run_chunks(MixIC<5>{{}}, 5); break;
       case 6: run_chunks(MixIC<6>{{}}, 6); break;
       case 7: run_chunks(MixIC<7>{{}}, 7); break;
+      case 8: run_chunks(MixIC<8>{{}}, 8); break;
+      case 9: run_chunks(MixIC<9>{{}}, 9); break;
+      case 10: run_chunks(MixIC<10>{{}}, 10); break;
+      case 11: run_chunks(MixIC<11>{{}}, 11); break;
+      case 12: run_chunks(MixIC<12>{{}}, 12); break;
+      case 13: run_chunks(MixIC<13>{{}}, 13); break;
+      case 14: run_chunks(MixIC<14>{{}}, 14); break;
       default: __builtin_trap();
     }}
     const int tok0 = 16 * tb + lrow0;

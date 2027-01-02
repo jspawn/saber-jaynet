@@ -95,6 +95,33 @@ pub struct AttentionConfig {
     pub max_position_embeddings: u32,
 }
 
+/// RoPE scaling variant (`text_config.rope_parameters.rope_type`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum RopeType {
+    /// Standard unscaled RoPE (`rope_type: "default"`).
+    Default,
+    /// YaRN context-extension RoPE (`rope_type: "yarn"`), matching HF `transformers`
+    /// `_compute_yarn_parameters` (with `truncate = true` by default).
+    Yarn {
+        /// Context extension factor (e.g. `4.0`).
+        factor: f64,
+        /// Pre-extension context window (e.g. `262_144`).
+        original_max_position_embeddings: u32,
+        /// High-frequency boundary (default `32.0`).
+        beta_fast: f64,
+        /// Low-frequency boundary (default `1.0`).
+        beta_slow: f64,
+        /// Optional explicit attention scaling override.
+        attention_factor: Option<f64>,
+        /// Optional `mscale` numerator parameter.
+        mscale: Option<f64>,
+        /// Optional `mscale_all_dim` denominator parameter.
+        mscale_all_dim: Option<f64>,
+        /// Whether to floor/ceil the correction bounds (`true` in HF transformers).
+        truncate: bool,
+    },
+}
+
 /// RoPE / interleaved M-RoPE (`text_config.rope_parameters`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RopeConfig {
@@ -106,6 +133,8 @@ pub struct RopeConfig {
     pub mrope_section: Vec<u32>,
     /// `mrope_interleaved`, true.
     pub mrope_interleaved: bool,
+    /// `rope_type` (`default` or `yarn`).
+    pub rope_type: RopeType,
 }
 
 impl RopeConfig {
@@ -113,6 +142,74 @@ impl RopeConfig {
     #[must_use]
     pub fn rotary_dim(&self, head_dim: u32) -> u32 {
         (f64::from(head_dim) * self.partial_rotary_factor).round() as u32
+    }
+
+    /// Compute `(inv_freq, attention_scaling)` for `rotary_dim` matching HF `transformers`.
+    #[must_use]
+    pub fn inv_freq_and_scale(&self, rotary_dim: u32) -> (Vec<f32>, f32) {
+        let dim = rotary_dim as usize;
+        let half = dim / 2;
+        let base = self.theta;
+        match self.rope_type {
+            RopeType::Default => {
+                let inv = (0..half)
+                    .map(|i| (1.0 / base.powf((2 * i) as f64 / dim as f64)) as f32)
+                    .collect();
+                (inv, 1.0)
+            }
+            RopeType::Yarn {
+                factor,
+                original_max_position_embeddings,
+                beta_fast,
+                beta_slow,
+                attention_factor,
+                mscale,
+                mscale_all_dim,
+                truncate,
+            } => {
+                let get_mscale = |scale: f64, ms: f64| -> f64 {
+                    if scale <= 1.0 {
+                        1.0
+                    } else {
+                        0.1 * ms * scale.ln() + 1.0
+                    }
+                };
+                let attn_scale = if let Some(af) = attention_factor {
+                    af
+                } else if let (Some(ms), Some(ms_all)) = (mscale, mscale_all_dim) {
+                    get_mscale(factor, ms) / get_mscale(factor, ms_all)
+                } else {
+                    get_mscale(factor, mscale.unwrap_or(1.0))
+                };
+                let orig = f64::from(original_max_position_embeddings);
+                let corr = |num_rot: f64| -> f64 {
+                    (dim as f64 * (orig / (num_rot * 2.0 * std::f64::consts::PI)).ln())
+                        / (2.0 * base.ln())
+                };
+                let mut low = corr(beta_fast);
+                let mut high = corr(beta_slow);
+                if truncate {
+                    low = low.floor();
+                    high = high.ceil();
+                }
+                low = low.max(0.0);
+                high = high.min((dim - 1) as f64);
+                if (low - high).abs() < 1e-12 {
+                    high += 0.001;
+                }
+                let inv = (0..half)
+                    .map(|i| {
+                        let pos_freq = base.powf((2 * i) as f64 / dim as f64);
+                        let inv_extrap = 1.0 / pos_freq;
+                        let inv_interp = 1.0 / (factor * pos_freq);
+                        let ramp = ((i as f64 - low) / (high - low)).clamp(0.0, 1.0);
+                        let extrap_factor = 1.0 - ramp;
+                        (inv_interp * (1.0 - extrap_factor) + inv_extrap * extrap_factor) as f32
+                    })
+                    .collect();
+                (inv, attn_scale as f32)
+            }
+        }
     }
 }
 
@@ -494,6 +591,9 @@ pub enum ModelFamily {
     Qwen4Exp,
     /// Qwen4-35B-A3B: `Qwen4MoeForConditionalGeneration`, `model_type qwen4_moe`.
     Qwen4Moe,
+    /// Agnes-3.1-Pro: `AgnesProForConditionalGeneration`, `model_type agnes_pro`
+    /// (56-layer Flash-Next derivative with YaRN RoPE and identical tensor layout).
+    AgnesPro,
 }
 
 impl ModelFamily {
@@ -503,6 +603,7 @@ impl ModelFamily {
         match self {
             ModelFamily::Qwen4Exp => "qwen4_exp",
             ModelFamily::Qwen4Moe => "qwen4_moe",
+            ModelFamily::AgnesPro => "agnes_pro",
         }
     }
     /// The one `architectures` entry.
@@ -511,6 +612,7 @@ impl ModelFamily {
         match self {
             ModelFamily::Qwen4Exp => "Qwen4ExpForConditionalGeneration",
             ModelFamily::Qwen4Moe => "Qwen4MoeForConditionalGeneration",
+            ModelFamily::AgnesPro => "AgnesProForConditionalGeneration",
         }
     }
     /// `text_config.model_type`.
@@ -519,6 +621,7 @@ impl ModelFamily {
         match self {
             ModelFamily::Qwen4Exp => "qwen4_exp_text",
             ModelFamily::Qwen4Moe => "qwen4_moe_text",
+            ModelFamily::AgnesPro => "agnes_pro_text",
         }
     }
     /// The accepted `vision_config.model_type` spellings.
@@ -528,6 +631,7 @@ impl ModelFamily {
             // Quark's repo says `qwen4_exp`, NVIDIA's `qwen4_exp_vision`: the same tower.
             ModelFamily::Qwen4Exp => &["qwen4_exp", "qwen4_exp_vision"],
             ModelFamily::Qwen4Moe => &["qwen4_moe_vision"],
+            ModelFamily::AgnesPro => &["agnes_pro_vision"],
         }
     }
     /// The family a pack manifest's `model` names (`None` = not this family: a 27B / Inkling pack).
@@ -536,6 +640,7 @@ impl ModelFamily {
         match s {
             "qwen4_exp" => Some(ModelFamily::Qwen4Exp),
             "qwen4_moe" => Some(ModelFamily::Qwen4Moe),
+            "agnes_pro" => Some(ModelFamily::AgnesPro),
             _ => None,
         }
     }
@@ -589,8 +694,8 @@ pub struct Qwen4ExpConfig {
 
 fn layer_kind(s: &str, path: &str) -> Result<LayerKind, ModelError> {
     match s {
-        "linear_attention" => Ok(LayerKind::Gdn),
-        "full_attention" => Ok(LayerKind::Qsa),
+        "linear_attention" | "agnes_delta_attention" => Ok(LayerKind::Gdn),
+        "full_attention" | "agnes_global_attention" => Ok(LayerKind::Qsa),
         other => Err(err(format!("{path}: unknown layer type `{other}`"))),
     }
 }
@@ -619,22 +724,40 @@ impl Qwen4ExpConfig {
         let family = match (arch.len(), arch.first().and_then(Value::as_str)) {
             (1, Some("Qwen4ExpForConditionalGeneration")) => ModelFamily::Qwen4Exp,
             (1, Some("Qwen4MoeForConditionalGeneration")) => ModelFamily::Qwen4Moe,
+            (1, Some("AgnesProForConditionalGeneration")) => ModelFamily::AgnesPro,
             _ => {
                 return Err(err(format!(
-                    "architectures: expected [\"Qwen4ExpForConditionalGeneration\"] or \
-                     [\"Qwen4MoeForConditionalGeneration\"], got {}",
+                    "architectures: expected [\"Qwen4ExpForConditionalGeneration\"], \
+                     [\"Qwen4MoeForConditionalGeneration\"], or \
+                     [\"AgnesProForConditionalGeneration\"], got {}",
                     Value::Array(arch.clone())
                 )))
             }
         };
         top.expect("model_type", &Value::from(family.model_type()))?;
         top.ack("transformers_version");
-        // The NVFP4 repo states the dtype at the top level too; the Quark repo does not.
+        top.ack("auto_map");
+        // The NVFP4 / Agnes repos state dtype at the top level too; the Quark repo does not.
         if let Some(d) = top.optional("dtype") {
             if d != "bfloat16" {
                 return Err(err(format!("dtype: expected \"bfloat16\", got {d}")));
             }
         }
+        let top_hidden_size = match top.optional("hidden_size") {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|x| u32::try_from(x).ok())
+                    .ok_or_else(|| err(format!("hidden_size: expected a u32, got {v}")))?,
+            ),
+        };
+        let top_max_pos =
+            match top.optional("max_position_embeddings") {
+                None => None,
+                Some(v) => Some(v.as_u64().and_then(|x| u32::try_from(x).ok()).ok_or_else(
+                    || err(format!("max_position_embeddings: expected a u32, got {v}")),
+                )?),
+            };
         top.expect("language_model_only", &Value::Bool(false))?;
         let vision_tokens = [
             top.u32("image_token_id")?,
@@ -667,6 +790,13 @@ impl Qwen4ExpConfig {
             }
         }
         let hidden_size = t.u32("hidden_size")?;
+        if let Some(th) = top_hidden_size {
+            if th != hidden_size {
+                return Err(err(format!(
+                    "hidden_size: top level {th}, text_config {hidden_size}"
+                )));
+            }
+        }
         let num_layers = t.u32("num_hidden_layers")?;
         let interval = t.u32("full_attention_interval")?;
         let types = t.array("layer_types")?;
@@ -720,6 +850,14 @@ impl Qwen4ExpConfig {
             bias: t.bool("attention_bias")?,
             max_position_embeddings: t.u32("max_position_embeddings")?,
         };
+        if let Some(tm) = top_max_pos {
+            if tm != attention.max_position_embeddings {
+                return Err(err(format!(
+                    "max_position_embeddings: top level {tm}, text_config {}",
+                    attention.max_position_embeddings
+                )));
+            }
+        }
         if attention.bias {
             return Err(err("text_config.attention_bias: true is not supported"));
         }
@@ -732,15 +870,68 @@ impl Qwen4ExpConfig {
 
         let prf = t.f64("partial_rotary_factor")?;
         let mut rp = t.object("rope_parameters")?;
+        let rope_type = match rp.str("rope_type")? {
+            "default" => RopeType::Default,
+            "yarn" => {
+                let factor = rp.f64("factor")?;
+                if factor <= 0.0 || !factor.is_finite() {
+                    return Err(err(format!(
+                        "text_config.rope_parameters.factor: invalid `{factor}`"
+                    )));
+                }
+                let orig = rp.u32("original_max_position_embeddings")?;
+                if orig == 0 {
+                    return Err(err(
+                        "text_config.rope_parameters.original_max_position_embeddings: must be > 0",
+                    ));
+                }
+                let opt_f64 = |rp: &mut Fields<'_>, k: &str| -> Result<Option<f64>, ModelError> {
+                    match rp.optional(k) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(v) => v.as_f64().map(Some).ok_or_else(|| {
+                            err(format!(
+                                "text_config.rope_parameters.{k}: expected number, got {v}"
+                            ))
+                        }),
+                    }
+                };
+                let beta_fast = opt_f64(&mut rp, "beta_fast")?.unwrap_or(32.0);
+                let beta_slow = opt_f64(&mut rp, "beta_slow")?.unwrap_or(1.0);
+                let attention_factor = opt_f64(&mut rp, "attention_factor")?;
+                let mscale = opt_f64(&mut rp, "mscale")?;
+                let mscale_all_dim = opt_f64(&mut rp, "mscale_all_dim")?;
+                let truncate = match rp.optional("truncate") {
+                    None | Some(Value::Null) => true,
+                    Some(v) => v.as_bool().ok_or_else(|| {
+                        err(format!(
+                            "text_config.rope_parameters.truncate: expected bool, got {v}"
+                        ))
+                    })?,
+                };
+                RopeType::Yarn {
+                    factor,
+                    original_max_position_embeddings: orig,
+                    beta_fast,
+                    beta_slow,
+                    attention_factor,
+                    mscale,
+                    mscale_all_dim,
+                    truncate,
+                }
+            }
+            other => {
+                return Err(err(format!(
+                    "text_config.rope_parameters.rope_type: `{other}` (only `default` or `yarn`)"
+                )))
+            }
+        };
         let rope = RopeConfig {
             theta: rp.f64("rope_theta")?,
             partial_rotary_factor: rp.f64("partial_rotary_factor")?,
             mrope_section: rp.u32_array("mrope_section")?,
             mrope_interleaved: rp.bool("mrope_interleaved")?,
+            rope_type,
         };
-        if rp.str("rope_type")? != "default" {
-            return Err(err("text_config.rope_parameters.rope_type: only `default`"));
-        }
         rp.finish()?;
         if (rope.partial_rotary_factor - prf).abs() > 0.0 {
             return Err(err(format!(
@@ -969,6 +1160,12 @@ impl Qwen4ExpConfig {
             )));
         }
         v.ack("initializer_range");
+        if let Some(vrp) = v.optional("rope_parameters") {
+            let mut vrp_obj = Fields::new("vision_config.rope_parameters", vrp)?;
+            vrp_obj.ack("rope_type");
+            vrp_obj.ack("rope_theta");
+            vrp_obj.finish()?;
+        }
         if let Some(d) = v.optional("dtype") {
             if d != "bfloat16" {
                 return Err(err(format!(

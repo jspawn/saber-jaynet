@@ -1299,7 +1299,6 @@ extern "C" __global__ __launch_bounds__(256) void nc_dsa_topk_2048(
   __shared__ u32 sh_bin1;
   __shared__ u32 sh_bin2;
   __shared__ u32 sh_rem;
-  __shared__ u32 sh_out;
 
   // Pass 1: top 11 bits (bits 31..21)
   for (int i = tid; i < 2048; i += 256) hist[i] = 0u;
@@ -1349,28 +1348,32 @@ extern "C" __global__ __launch_bounds__(256) void nc_dsa_topk_2048(
       acc += c;
     }
     sh_bin2 = chosen;
-    sh_out = 0u;
   }
   __syncthreads();
   const u32 thresh = (bin1 << 21) | (sh_bin2 << 10);
 
-  // Pass 3a: emit strictly above threshold prefix (top 22 bits > thresh)
-  for (int i = tid; i < causal_len; i += 256) {
-    const u32 u = float_to_sortable_u32(sc[i]) & 0xFFFFFC00u;
-    if (u > thresh) {
-      const u32 pos = atomicAdd(&sh_out, 1u);
-      if (pos < (u32)topk) dst[pos] = i;
-    }
-  }
-  __syncthreads();
-
-  // Pass 3b: fill remaining slots with entries matching thresh prefix
-  for (int i = tid; i < causal_len; i += 256) {
-    if (sh_out >= (u32)topk) break;
-    const u32 u = float_to_sortable_u32(sc[i]) & 0xFFFFFC00u;
-    if (u == thresh) {
-      const u32 pos = atomicAdd(&sh_out, 1u);
-      if (pos < (u32)topk) dst[pos] = i;
+  // Stable compaction on gfx1201 (wave32). Emit higher bins first,
+  // then break threshold ties by token position. The order also fixes
+  // the reduction order for sparse attention on restored prefixes.
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  u32 written = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int base = 0; base < causal_len && written < (u32)topk; base += 256) {
+      const int i = base + tid;
+      const u32 u = i < causal_len ? float_to_sortable_u32(sc[i]) & 0xFFFFFC00u : 0;
+      const bool keep = i < causal_len && (pass == 0 ? u > thresh : u == thresh);
+      const u32 mask = (u32)__ballot(keep);
+      if (lane == 0) hist[wave] = __popc(mask);
+      __syncthreads();
+      u32 pos = written + __popc(mask & ((1u << lane) - 1u));
+      #pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        if (w < wave) pos += hist[w];
+        written += hist[w];
+      }
+      if (keep && pos < (u32)topk) dst[pos] = i;
+      __syncthreads();
     }
   }
 }
@@ -1777,7 +1780,7 @@ extern "C" __global__ __launch_bounds__(256) void nc_fitq_expert_down_f32(
   }
 }
 
-// Inverse H_{dn_rot_out} + dn_out_signs + weighted atomicAdd into latent_sum_f32[M, 768].
+// Inverse H_{dn_rot_out} + dn_out_signs + ordered weighted sum into latent_sum_f32[M, 768].
 // Supports dn_rot_out in {1, 128, 256}.
 // Grid: (768 / max(dn_rot_out, 128), max_active, 1), Block: 128.
 extern "C" __global__ __launch_bounds__(128) void nc_moe_down_had_accum_f32(
@@ -1785,36 +1788,37 @@ extern "C" __global__ __launch_bounds__(128) void nc_moe_down_had_accum_f32(
     const int* __restrict__ act_tok, const int* __restrict__ act_exp,
     const float* __restrict__ act_w, const int* __restrict__ act_cnt,
     float* __restrict__ latent_sum_f32, int dn_rot_out) {
-  const int pair = blockIdx.y;
-  if (pair >= act_cnt[0]) return;
-  const int blk = blockIdx.x;
+  // nc_moe_filter_local emits contiguous runs in router order. One CTA
+  // owns each (token, tile), avoiding scheduling-dependent floating point
+  // atomics. Tokens without local experts retain the caller's zero fill.
+  const int first = blockIdx.y;
+  if (first >= act_cnt[0]) return;
+  const int tok = act_tok[first];
+  if (first && act_tok[first - 1] == tok) return;
   const int tid = threadIdx.x;
-  const int tok = act_tok[pair];
-  const float w = act_w[pair];
-
-  if (dn_rot_out <= 1) {
-    const int c = blk * 128 + tid;
-    if (c < 768) {
-      atomicAdd(&latent_sum_f32[(size_t)tok * 768 + c], dn_rot_f32[(size_t)pair * 768 + c] * w);
-    }
-    return;
-  }
-
+  const int base = blockIdx.x * max(dn_rot_out, 128);
+  float lo = 0.0f, hi = 0.0f;
   __shared__ float sm[256];
-  const int base = blk * dn_rot_out;
-  for (int i = tid; i < dn_rot_out; i += 128) {
-    sm[i] = dn_rot_f32[(size_t)pair * 768 + base + i];
+  for (int pair = first; pair < act_cnt[0] && act_tok[pair] == tok; ++pair) {
+    const float w = act_w[pair];
+    const float* row = dn_rot_f32 + (size_t)pair * 768 + base;
+    if (dn_rot_out <= 1) {
+      lo += row[tid] * w;
+      continue;
+    }
+    for (int i = tid; i < dn_rot_out; i += 128) sm[i] = row[i];
+    __syncthreads();
+    fwht_smem(sm, dn_rot_out, tid, 128);
+    const u8* signs = (const u8*)(uintptr_t)dn_out_signs_ptrs[act_exp[pair]];
+    const float inv = rsqrtf((float)dn_rot_out);
+    lo += sm[tid] * inv * sign_bit(signs, base + tid) * w;
+    if (dn_rot_out == 256)
+      hi += sm[tid + 128] * inv * sign_bit(signs, base + tid + 128) * w;
+    __syncthreads();
   }
-  __syncthreads();
-  fwht_smem(sm, dn_rot_out, tid, 128);
-
-  const int e = act_exp[pair];
-  const u8* out_sg = (const u8*)(uintptr_t)dn_out_signs_ptrs[e];
-  const float inv = rsqrtf((float)dn_rot_out);
-  for (int i = tid; i < dn_rot_out; i += 128) {
-    const float v = sm[i] * inv * sign_bit(out_sg, base + i) * w;
-    atomicAdd(&latent_sum_f32[(size_t)tok * 768 + base + i], v);
-  }
+  float* dst = latent_sum_f32 + (size_t)tok * 768 + base;
+  dst[tid] = lo;
+  if (dn_rot_out == 256) dst[tid + 128] = hi;
 }
 
 // -----------------------------------------------------------------------------

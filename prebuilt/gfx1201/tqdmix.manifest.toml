@@ -2,11 +2,11 @@ schema_version = 1
 plugin = "tqdmix"
 arch = "gfx1201"
 source = "crates/saber-kernels/hip/tqdmix.hip"
-source_sha256 = "5feec6b67ce6665fcf2e28ab458410965f964348288fdbc0b9e4749899c46ca5"
+source_sha256 = "cb46aba73324b97eee903db70b16de3d9c7d2c3cc53eb639c858befe25847f5c"
 flags = "--genco --offload-arch=gfx1201 -O3 -ffp-contract=off"
-build_hash = "29786a40a19f88322dfd968221becee17b9aabdb8f94cb8c7804ca2b344042e9"
+build_hash = "9cb709a62a5972f01b5c7c76e3a735e20f047bd892df635a7c2d9698ef595817"
 hsaco = "tqdmix.hsaco"
-hsaco_sha256 = "26c80626a5e1d7386f366517ef7f31f26f24ada6e48d2b0a9fba6b2a2903f20b"
+hsaco_sha256 = "c4171164553cd8b564717fdbf5ca261ce4d3966aa188b04a2a41c7b06e3ec523"
 
 [[kernel]]
 name = "tqd4_dn_m16_nw4"

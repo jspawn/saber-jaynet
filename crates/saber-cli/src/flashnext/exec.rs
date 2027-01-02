@@ -2068,6 +2068,9 @@ pub struct Emitter<'d> {
     pub df2_tap: Option<u64>,
     pub df2_tap_rows: u64,
     pub df2_tap_layers: Vec<u32>,
+    /// DFlash2 `stream_mean = 1` (Flash-Next / Agnes-3.1-Pro): tap the unweighted mean across the
+    /// 4 HyperConn streams (`mo.hid`) rather than the attention mixer output (`mo.bi`).
+    pub df2_tap_stream_mean: bool,
     pub df2_added: u32,
     /// FN150: also tap the seven-launch train's expert-half buffers (`moe.gu` / `moe.q` /
     /// `moe.sc` / `moe.y`) at `tap_layer` (the engine-path byte test `saber fn150-moe-check`).
@@ -2810,6 +2813,7 @@ impl<'d> Emitter<'d> {
             df2_tap: None,
             df2_tap_rows: 0,
             df2_tap_layers: Vec::new(),
+            df2_tap_stream_mean: false,
             df2_added: 0,
             tap_moe: false,
             kv_table: 0,
@@ -3116,7 +3120,7 @@ impl<'d> Emitter<'d> {
         // set lacks it -- never the parent's body
         let g = super::boot_geom();
         let twin;
-        let sym = if g.is_flashnext() {
+        let sym = if g.is_flashnext_shape() {
             sym
         } else {
             twin = qw4_symbol(g, sym, |s| self.d.get(s).is_ok())?;
@@ -9463,7 +9467,7 @@ impl<'d> Emitter<'d> {
         }
         // QW4-WP1c: MACFN7's name carries no shape token: `run` routes its twin through
         // `qw4::MOE_EXTRAS`; its grid is read at the geometry (Flash-Next: `moe::macfn7_back_grid`)
-        let (sym, grid) = if super::boot_geom().is_flashnext() {
+        let (sym, grid) = if super::boot_geom().is_flashnext_shape() {
             (
                 sym,
                 u64::from(moe::macfn7_back_grid(
@@ -10361,18 +10365,34 @@ pub fn emit_layer(
                     em.df2_tap_rows
                 );
                 let plane = em.df2_tap_rows * geo_h * 2;
-                let n16 = m * geo_h * 2 / 16;
-                em.run(
-                    "fn119b_copy",
-                    [n16.div_ceil(256), 1, 1],
-                    256,
-                    vec![
-                        Arg::P(mo.bi),
-                        Arg::P(tb + q as u64 * plane),
-                        Arg::I(i32::try_from(n16)?),
-                    ],
-                    Group::Hc,
-                )?;
+                if em.df2_tap_stream_mean {
+                    let elems = m * geo_h;
+                    em.run(
+                        "fn_stream_mean_bf16",
+                        [elems.div_ceil(256), 1, 1],
+                        256,
+                        vec![
+                            Arg::P(mo.hid),
+                            Arg::P(tb + q as u64 * plane),
+                            Arg::I(i32::try_from(m)?),
+                            Arg::I(i32::try_from(geo_h)?),
+                        ],
+                        Group::Hc,
+                    )?;
+                } else {
+                    let n16 = m * geo_h * 2 / 16;
+                    em.run(
+                        "fn119b_copy",
+                        [n16.div_ceil(256), 1, 1],
+                        256,
+                        vec![
+                            Arg::P(mo.bi),
+                            Arg::P(tb + q as u64 * plane),
+                            Arg::I(i32::try_from(n16)?),
+                        ],
+                        Group::Hc,
+                    )?;
+                }
                 em.df2_added += 1;
             }
         }

@@ -1341,7 +1341,7 @@ fn qw4_class_parent(name: &str) -> std::borrow::Cow<'_, str> {
     use saber_model::qwen4_exp::{geom::SHAPE_TOKENS, QwGeom};
     use std::borrow::Cow;
     let g = super::boot_geom();
-    if g.is_flashnext() {
+    if g.is_flashnext_shape() {
         return Cow::Borrowed(name);
     }
     if let Some(x) = saber_kernels::qw4::MOE_EXTRAS

@@ -2,7 +2,7 @@
 
 A [JayNet](https://github.com/jspawn/jaynet_orchestrator)-oriented fork of [GGZ14's Saber Engine](https://github.com/GGZ14/saber-engine) (synced through upstream `26.18.1.1`, with PR #18/#19 MTP prefill hardening in `v0.18.3`).
 
-`v0.18.4` hardens shared prefill and cache recovery, isolates vision state, and fixes stop handling, streamed errors and worker shutdown.
+**[v0.20.0](docs/releases/v0.20.0.md)** adds NemoChonk prefix reuse across both GPUs, explicit reasoning controls and cached-token metrics. The experimental Flash-Next path gains sharded FITQ 2.0 expert loading, YaRN and stream-mean DFlash2 taps. See the [native launcher guide](STARTSTOP.md) for usage and the cache parity check.
 
 **Thank you to GGZ14 and all Saber contributors for designing, building, and publishing the original engine.** This fork keeps the upstream implementation and its documentation available while adding host-native operation, JayNet-facing serving behavior, and several experimental model ports. It is not an official GGZ14 release.
 
@@ -21,7 +21,7 @@ The additional ports are experimental, mostly text-only (Qwen4 FITQ/legacy packs
 
 | Model | Support in this fork | Current scope |
 |---|---|---|
-| **NemoChonk-Nano-95B-A7B-Preview** (Mistral 5) | Native single-process dual-GPU **FITQ EP=2/TP=2** server (`nemochonk-serve`, `tools/serve_nemochonk_native.sh`): 40 blocks (32 GDP linear attention + 8 DSA sparse MQA attention), 3-stream wide residuals, 512-expert latent MoE (top-10 active), Tekken v15 262K vocab, hardened rank-failure handling, cancellation, and native Mistral5 tool selection | Zero-repack `.fitq` (~26.0 GiB/card at 131,072 context on 2× R9700, ~6 GiB headroom); text-only, `MAX_SEQS=1` |
+| **NemoChonk-Nano-95B-A7B-Preview** (Mistral 5) | Native single-process dual-GPU **FITQ EP=2/TP=2** server (`nemochonk-serve`, `tools/serve_nemochonk_native.sh`): 40 blocks (32 GDP linear attention + 8 DSA sparse MQA attention), 3-stream wide residuals, 512-expert latent MoE (top-10 active), Tekken v15 262K vocab, hardened rank-failure handling, cancellation, and native Mistral5 tool selection | FITQ 1.0 or 2.0, optional DFlash2 and six in-memory prefix checkpoints at default context; text-only, `MAX_SEQS=1` |
 | **Dense 27B FITQ** (e.g. Hemmingway 1.5) | Native `gfx1201` GPU FITQ tile decoder (`SABER_DENSE_FITQ=1`, `prebuilt/gfx1201/dense_fitq`) via `tools/serve_27b_native.sh --tp 2` — direct `t3p5`/`t4`/`t5`/`t6`/`plain8` decoding with exact BF16 BA projections and no CPU repack to MACaQ | Target-only (`DRAFT=`); opt-in per process via `SABER_DENSE_FITQ=1` (unset or `0` keeps CPU MACaQ conversion) |
 | [DaisyRose-27B](https://huggingface.co/RadixArk/DaisyRose-27B) | TP2 serving from self-contained MXFP4 or locally calibrated MACaQ W4A8-iu8 packs with BF16 heads, DFlash2 (`ancestor9` greedy + sampled tree verification, deferred drafter store), `SABER_IU8_KS_TARGET=32`, bit-exact P27-1d split prefill AllReduce overlap, `-1.09 GiB` TP2 IPC scratch reclamation, trailing-system chat template, and dual-cut leading-system + conversation-boundary prefix snapshots | W4A8/DFlash passed serving, fixed-prompt parity, full GSM8K (1,286/1,319), six 32K/120K needle probes, and forced `tool_choice` / streaming tool-arg fixes. 262,144-token default context with ~18.8 GiB/rank KV headroom |
 | [Ripple-65B-Preview](https://huggingface.co/ricursiveAI/Ripple-65B-Preview) + [DFlash2](https://huggingface.co/ricursiveAI/Ripple-65B-Preview-DFlash2) | TP2 target/drafter execution, FP8 KV, sampling/logprobs, OpenAI tool history, streaming, and conversation-prefix reuse | 131,072-token configured maximum; NVFP4-to-MXFP4 target conversion and BF16-to-FP8 drafter conversion are lossy |
@@ -324,7 +324,7 @@ OCCAMY_W4A8_PACK=/path/to/occamy-1.0-mxfp4-w4a8 \
   tools/serve_occamy_native.sh --no-build    # Occamy 1.0 MXFP4 W4A8 + W4A8-MTP, TP=2
 SABER_DENSE_FITQ=1 PACK=/path/to/dense-27b-fitq DRAFT= \
   tools/serve_27b_native.sh --tp 2 --no-build # Dense 27B FITQ native GPU decoder, TP=2
-NEMOCHONK_MODEL=/path/to/nemochonk-nano-95b-fitq \
+NEMOCHONK_MODEL=/path/to/nemochonk-nano-95b-fitq2 NEMOCHONK_DFLASH2=/path/to/nemochonk-nano-95b-dflash2 \
   tools/serve_nemochonk_native.sh --no-build  # NemoChonk-Nano-95B FITQ EP=2/TP=2 (uses target/release/nemochonk-serve)
 ```
 

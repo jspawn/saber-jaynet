@@ -521,7 +521,7 @@ packing.
 
 `tools/serve_qwen4_native.sh` automatically selects between:
 
-- **Upstream native FITQ / EXL3 (`saber engine`, preferred):** activated automatically when `QWEN4_PACK` / `PACK` points to a `.fitq` or EXL3 directory (or when `$SABER_NVME/models/fitq-qwen4/Qwen4-35B-A3B-FITQ` exists). Supports both **TP=2** (`SABER_ONE_PROC=1` single-process dual-GPU) and **1-GPU TP=1** (`--tp 1`), up to `1,048,576` context, anchored D-Flash 2 `t6` drafter, native vision (`--fn-vision lazy`), and batched ragged prefill.
+- **Upstream native FITQ / EXL3 (`saber engine`, preferred):** activated automatically when `QWEN4_PACK` / `PACK` points to a `.fitq` file, a FITQ 2.0 directory with `fitq_manifest.json`, or an EXL3 directory (or when `$SABER_NVME/models/fitq-qwen4/Qwen4-35B-A3B-FITQ` exists). Supports both **TP=2** (`SABER_ONE_PROC=1` single-process dual-GPU) and **1-GPU TP=1** (`--tp 1`), up to `1,048,576` context, anchored D-Flash 2 `t6` drafter, native vision (`--fn-vision lazy`), and batched ragged prefill.
 - **Legacy JayNet W4A8 / MACaQ (`saber qwen4-serve`, TP=2):** activated when `QWEN4_PACK` / `PACK` points to a legacy Saber pack (`manifest.json`), serving `Qwen/Qwen4-35B-A3B` (`qwen4_moe`: 40 layers, 4-stream Hyper-Connections, layer-1 host-streamed PLE n-gram table, GDN + sparse top-512 QSA GQA8, EP2 256-expert MoE) from self-contained **MXFP4 W4A8 + PLE** or **MACaQ W4A8-iu8** packs with DFlash2 (`block_size=8`, taps `[19, 23, 27, 31, 35]`).
 
 ```bash
@@ -636,14 +636,25 @@ For JayNet, use the same endpoint and model ID with its normal OpenAI client, to
 Single-process dual-GPU server (`nemochonk-serve`) for Mistral 5 Nano Preview
 (`40` blocks: 32 GDP linear-attention + 8 DSA sparse MQA layers, 3-stream wide
 residuals, 512-expert latent MoE top-10 active, Tekken v15 262K vocab) loading
-`.fitq` directly with zero disk repack (~26.0 GiB/card at 131K context on 2× R9700).
+FITQ 1.0 or sharded FITQ 2.0 directly. The example enables DFlash2.
+Omit the drafter variable and unset `SABER_DFLASH2` and `SABER_DRAFT_PACK`
+for target-only generation.
 
 ```bash
 cd /srv/saber-jaynet-dev
 /opt/rocm/bin/rocm-smi --showpids  # confirm both cards are free first
-NEMOCHONK_MODEL=/srv/models/saber-models/models/nemochonk-nano-95b-fitq \
+NEMOCHONK_MODEL=/srv/models/saber-models/models/nemochonk-nano-95b-fitq2 \
+  NEMOCHONK_DFLASH2=/srv/models/saber-models/models/nemochonk-nano-95b-dflash2 \
   HOST=127.0.0.1 PORT=8090 tools/serve_nemochonk_native.sh --no-build
 ```
+
+Use `reasoning_effort` with `none`, `low`, `high` or `max`. The default for
+generation is high. With `enable_thinking=false` or effort `none`, the renderer
+writes the explicit `none` model setting and ends the generation prompt with
+`[THINK][/THINK]`. Historical assistant messages also receive a reasoning
+block, empty when no reasoning was supplied. Consecutive user messages
+share one instruction block. A truncated reasoning block stays separate
+from visible content and tool calls.
 
 Build the binary once with `cargo build --release -p saber-cli --bin nemochonk-serve`
 (or omit `--no-build`). Check readiness on `GET /v1/models` and stop once with
@@ -651,13 +662,49 @@ Build the binary once with `cargo build --release -p saber-cli --bin nemochonk-s
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `NEMOCHONK_MODEL` / `SABER_PACK` | `/srv/models/saber-models/models/nemochonk-nano-95b-fitq` | Directory containing `model.fitq` and `tekken.json` |
+| `NEMOCHONK_MODEL` / `SABER_PACK` | `/srv/models/saber-models/models/nemochonk-nano-95b-fitq` | Directory containing `tekken.json` and either `model.fitq` or `fitq_manifest.json` with its shards |
+| `NEMOCHONK_DFLASH2` | unset | Matching draft directory, falling back to `SABER_DFLASH2` then `SABER_DRAFT_PACK` |
 | `NEMOCHONK_BIN` | `$SABER_REPO/target/release/nemochonk-serve` | Server binary path |
 | `HOST` / `PORT` | `127.0.0.1` / `8090` | HTTP bind address and port |
 | `HIP_DEVICES` | `0,1` | Two physical HIP device indices |
 | `MAX_CTX` | `131072` | Maximum context length |
 | `MAX_CHUNK` | `64` | Prefill chunk size |
 | `MODEL` | `NemoChonk-Nano-95B-A7B-Preview` | Served OpenAI model ID |
+| `SABER_NEMO_PREFIX_CACHE` | `1` | Set to `0` before launch to disable prompt checkpoints |
+
+The server stores up to six exact token prefixes per process in GPU memory.
+Each slot holds one chunk-aligned checkpoint up to 256, 1024, 2048, 4096,
+8192 or 32768 tokens, subject to context size. Prefill resumes at the
+longest matching saved boundary and always runs the final chunk to produce
+logits. Short requests can replace short checkpoints while preserving longer
+ones. Generated tokens are never indexed. Cancellation or failure discards
+the slots written by that request. Restarting clears all slots.
+
+Both ranks restore attention keys, values, index keys and GDP state together.
+Rank zero also restores the DFlash2 rings and cursor when drafting is enabled.
+With 131072 context and 64-token chunks on the FITQ2 model the cache uses
+695 MiB on GPU 0 with DFlash2 and 635 MiB on GPU 1. If either rank cannot
+allocate the cache with 512 MiB headroom, both continue without it.
+Check `usage.prompt_tokens_details.cached_tokens` for a single response or
+`saber:cached_prompt_tokens_total` for cumulative reuse. Total prompt tokens
+include reused tokens. Server prefill throughput counts fresh tokens only.
+
+The gfx1201 NemoChonk kernel accumulates local expert contributions in
+router order and selects tied sparse attention entries in token order.
+This also applies with the cache disabled. It can change outputs relative
+to older builds and adds some cold prefill cost. Compare cache settings
+using the same kernel, weights, seed and draft configuration.
+
+For a reproducible parity check, use a fresh isolated loopback server with
+`MAX_CHUNK=64` and the default context. Start with `SABER_NEMO_PREFIX_CACHE=0`
+and run the first command. Stop the test server, verify both GPUs are free,
+then start the same model with caching enabled and run the second command.
+Use a new reference path for each model and drafter configuration.
+
+```bash
+python3 tools/check_nemochonk_cache.py --port 18191 --record /tmp/nemo-reference.json
+python3 tools/check_nemochonk_cache.py --port 18191 --compare /tmp/nemo-reference.json
+```
 
 ## Native dense FITQ on gfx1201
 

@@ -188,6 +188,7 @@ async fn stats(State(state): State<Arc<ServerState>>) -> Response {
             "requests_running": es.num_requests_running,
             "requests_waiting": es.num_requests_waiting,
             "prompt_tokens_total": prompt,
+            "cached_prompt_tokens_total": state.metrics.cached_tokens(),
             "generation_tokens_total": generation,
             "request_success_total": finished,
             "stream_abort_total": {"disconnect": abort_disconnect, "write_failure": abort_write},

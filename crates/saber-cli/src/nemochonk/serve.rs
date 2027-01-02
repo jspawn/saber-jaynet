@@ -61,6 +61,7 @@ impl HostJob {
         logprobs: &[SampledLogprobs],
         step_index: u32,
         finish: Option<GenerationFinish>,
+        cached: usize,
     ) -> bool {
         let aborted = self.is_aborted();
         let finish = if aborted {
@@ -90,7 +91,7 @@ impl HostJob {
             logprobs: (!aborted && !logprobs.is_empty()).then(|| logprobs.to_vec()),
             prompt_logprobs: None,
             error: None,
-            cached_tokens: (step_index == 0).then_some(0),
+            cached_tokens: (step_index == 0).then_some(cached as u32),
         };
         let sent = self.events.send(event).is_ok();
         !aborted && sent
@@ -116,7 +117,7 @@ impl HostJob {
     }
 
     pub fn cancel_before_start(&self) {
-        self.emit(&[], &[], 0, Some(GenerationFinish::Abort));
+        self.emit(&[], &[], 0, Some(GenerationFinish::Abort), 0);
         self.counters
             .lock()
             .unwrap()
@@ -481,7 +482,7 @@ mod tests {
         job.begin();
         assert_eq!(engine.stats().num_requests_waiting, 0);
         assert_eq!(engine.stats().num_requests_running, 1);
-        assert!(job.emit(&[42], &[], 0, None));
+        assert!(job.emit(&[42], &[], 0, None, 1));
         let mut queued = engine.submit(request()).unwrap();
         job.fail_group(1, &rx);
         assert!(matches!(
@@ -493,7 +494,9 @@ mod tests {
         assert!(failed.error.is_some());
         assert_eq!(engine.stats().num_requests_waiting, 0);
         drop(job);
-        assert_eq!(sub.events.next().await.unwrap().new_tokens, vec![42]);
+        let first = sub.events.next().await.unwrap();
+        assert_eq!(first.new_tokens, vec![42]);
+        assert_eq!(first.cached_tokens, Some(1));
         let terminal = sub.events.next().await.unwrap();
         assert_eq!(terminal.step_index, 1);
         assert_eq!(terminal.finished, Some(FinishReason::Abort));

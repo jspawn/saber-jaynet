@@ -72,6 +72,9 @@ pub struct Df2Geom {
     pub selector_top_k: u64,
     pub conv_group: u64,
     pub rope_theta: f64,
+    /// `dflash_config.stream_mean` (`1` / `true` on Flash-Next / Agnes-3.1-Pro): tap the
+    /// unweighted mean of the 4 HyperConn residual streams leaving layer `t`.
+    pub stream_mean: bool,
 }
 
 impl Df2Geom {
@@ -99,6 +102,11 @@ pub fn parse_config(c: &Value) -> anyhow::Result<Df2Geom> {
         .as_f64()
         .or_else(|| c["rope_parameters"]["rope_theta"].as_f64())
         .context("drafter config: rope_theta")?;
+    let stream_mean = match &d["stream_mean"] {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_u64().unwrap_or(0) != 0,
+        _ => false,
+    };
     Ok(Df2Geom {
         hidden: u(c, "hidden_size")?,
         vocab: u(c, "vocab_size")?,
@@ -115,6 +123,7 @@ pub fn parse_config(c: &Value) -> anyhow::Result<Df2Geom> {
         selector_top_k: u(d, "selector_top_k")?,
         conv_group: u(d, "conv_group_size")?,
         rope_theta,
+        stream_mean,
     })
 }
 
@@ -133,8 +142,11 @@ pub fn parse_manifest(m: &Value) -> anyhow::Result<Df2Geom> {
 /// Flash-Next `H=2560`).
 pub fn check_against(d: &Df2Geom, g: &QwGeom) -> anyhow::Result<()> {
     ensure!(
-        matches!(g.family, ModelFamily::Qwen4Moe | ModelFamily::Qwen4Exp),
-        "--fn-spec dflash2: Qwen4 / Flash-Next only (boot model {})",
+        matches!(
+            g.family,
+            ModelFamily::Qwen4Moe | ModelFamily::Qwen4Exp | ModelFamily::AgnesPro
+        ),
+        "--fn-spec dflash2: Qwen4 / Flash-Next / Agnes-Pro only (boot model {})",
         g.family.model_type()
     );
     ensure!(
@@ -236,7 +248,8 @@ pub fn check_flags(f: &FnFlags) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Read and check a drafter pack directory (or a native FITQ drafter `.fitq` file/directory).
+/// Read and check a drafter pack directory, native FITQ drafter `.fitq`/v2 folder, or raw
+/// HuggingFace BF16 safetensors directory (`config.json` + `model.safetensors`).
 pub fn read_pack(dir: &Path, g: &QwGeom) -> anyhow::Result<Df2Geom> {
     if let Some((fp, mdir)) = saber_mem::fitq::resolve_fitq_target(dir) {
         let fq = saber_mem::fitq::FitqFile::open(&fp)?;
@@ -253,6 +266,19 @@ pub fn read_pack(dir: &Path, g: &QwGeom) -> anyhow::Result<Df2Geom> {
         return Ok(d);
     }
     let p = dir.join("manifest.json");
+    if !p.is_file()
+        && dir.join("config.json").is_file()
+        && (dir.join("model.safetensors").is_file()
+            || dir.join("model.safetensors.index.json").is_file())
+    {
+        let cp = dir.join("config.json");
+        let cfg: Value = serde_json::from_str(
+            &std::fs::read_to_string(&cp).with_context(|| format!("{}", cp.display()))?,
+        )?;
+        let d = parse_config(&cfg).with_context(|| format!("{}", cp.display()))?;
+        check_against(&d, g).with_context(|| format!("{}", dir.display()))?;
+        return Ok(d);
+    }
     let m: Value = serde_json::from_str(
         &std::fs::read_to_string(&p).with_context(|| format!("{}", p.display()))?,
     )
@@ -506,8 +532,42 @@ mod tests {
         });
         let fd = parse_config(&fn_cfg).unwrap();
         assert_eq!(fd.tap_layers(), vec![6, 16, 26, 36, 46]);
+        assert!(!fd.stream_mean);
         assert!((fd.rope_theta - 10_000.0).abs() < 1e-6);
         check_against(&fd, &fnx).unwrap();
+
+        // Agnes-3.1-Pro-DFlash2 (56L target, H=2560, stream_mean=1, taps [5,15,33,43,53])
+        let mut agnes = QwGeom::flashnext();
+        agnes.family = ModelFamily::AgnesPro;
+        agnes.layers = 56;
+        let agnes_df2_cfg = json!({
+            "hidden_size": 2560, "vocab_size": 248320, "num_hidden_layers": 5,
+            "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
+            "intermediate_size": 7680, "sliding_window": 2048,
+            "rope_parameters": { "rope_theta": 10000, "rope_type": "default" },
+            "dflash_config": {
+                "block_size": 8, "target_layer_ids": [5, 15, 33, 43, 53],
+                "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16,
+                "conv_group_size": 16, "stream_mean": 1
+            }
+        });
+        let ad = parse_config(&agnes_df2_cfg).unwrap();
+        assert_eq!(ad.tap_layers(), vec![6, 16, 34, 44, 54]);
+        assert!(ad.stream_mean);
+        check_against(&ad, &agnes).unwrap();
+        // Tap 53 + 1 = 54 >= 48 must be refused against 48L Flash-Next.
+        assert!(check_against(&ad, &fnx).is_err());
+
+        // Raw HF BF16 safetensors dir (config.json + model.safetensors) is accepted by read_pack.
+        let scratch = saber_test_scratch::ScratchDir::new("saber-agnes-df2-rawst");
+        std::fs::write(
+            scratch.path().join("config.json"),
+            serde_json::to_string(&agnes_df2_cfg).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(scratch.path().join("model.safetensors"), b"").unwrap();
+        let rd = read_pack(scratch.path(), &agnes).unwrap();
+        assert_eq!(rd, ad);
     }
 
     #[test]

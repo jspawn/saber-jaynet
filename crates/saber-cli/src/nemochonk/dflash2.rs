@@ -685,6 +685,16 @@ impl NemoChonkDflash2 {
         self.config.mask_token_id
     }
 
+    // Preserve physical ring layout even after the sliding window wraps.
+    pub(super) fn prefix_buffers(&self) -> Vec<&DevicePtr> {
+        let mut rings = Vec::new();
+        for l in 0..self.config.num_hidden_layers {
+            rings.push(&self.bufs[&format!("df.l{l}.k")]);
+            rings.push(&self.bufs[&format!("df.l{l}.v")]);
+        }
+        rings
+    }
+
     pub fn reset(&mut self) {
         self.ctx_len = 0;
     }
