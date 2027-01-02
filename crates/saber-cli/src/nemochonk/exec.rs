@@ -1866,12 +1866,17 @@ fn run_linear_bf16(
                     ],
                 )?;
             }
+            let (sym, gy) = if m > 4 {
+                ("nc_plain8_gemm_m16_f32", div_ceil(m, 16))
+            } else {
+                ("nc_plain8_gemm_f32", div_ceil(m, 4))
+            };
             launch_nc(
                 ctx,
                 launcher,
                 stream,
-                "nc_plain8_gemm_f32",
-                [div_ceil(w.n, 8), div_ceil(m, 4), 1],
+                sym,
+                [div_ceil(w.n, 8), gy, 1],
                 256,
                 abi::SIG_NC_PLAIN8_GEMM,
                 vec![
@@ -1927,12 +1932,17 @@ fn run_linear_bf16(
                     ],
                 )?;
             }
+            let (sym, gy) = if m > 4 {
+                ("nc_packed_gemm_m16_f32", div_ceil(m, 16))
+            } else {
+                ("nc_packed_gemm_f32", div_ceil(m, 4))
+            };
             launch_nc(
                 ctx,
                 launcher,
                 stream,
-                "nc_packed_gemm_f32",
-                [div_ceil(w.n, 16), div_ceil(m, 4), 1],
+                sym,
+                [div_ceil(w.n, 16), gy, 1],
                 128,
                 abi::SIG_NC_PACKED_GEMM,
                 vec![
@@ -2053,12 +2063,17 @@ fn run_linear_f32(
                     ("xr", rot_in_f32),
                 ],
             )?;
+            let (sym, gy) = if m > 4 {
+                ("nc_plain8_gemm_m16_f32", div_ceil(m, 16))
+            } else {
+                ("nc_plain8_gemm_f32", div_ceil(m, 4))
+            };
             launch_nc(
                 ctx,
                 launcher,
                 stream,
-                "nc_plain8_gemm_f32",
-                [div_ceil(w.n, 8), div_ceil(m, 4), 1],
+                sym,
+                [div_ceil(w.n, 8), gy, 1],
                 256,
                 abi::SIG_NC_PLAIN8_GEMM,
                 vec![
@@ -2112,12 +2127,17 @@ fn run_linear_f32(
                     ("xr", rot_in_f32),
                 ],
             )?;
+            let (sym, gy) = if m > 4 {
+                ("nc_packed_gemm_m16_f32", div_ceil(m, 16))
+            } else {
+                ("nc_packed_gemm_f32", div_ceil(m, 4))
+            };
             launch_nc(
                 ctx,
                 launcher,
                 stream,
-                "nc_packed_gemm_f32",
-                [div_ceil(w.n, 16), div_ceil(m, 4), 1],
+                sym,
+                [div_ceil(w.n, 16), gy, 1],
                 128,
                 abi::SIG_NC_PACKED_GEMM,
                 vec![
@@ -3055,6 +3075,18 @@ fn generate_one(
             let dummy = model.scratch.dummy_buf.addr();
             let vocab = model.cfg.vocab_size;
 
+            // Default max_draft=6 (k_ver=7) hits the optimal throughput sweet spot on dual-GPU EP=2
+            // (~64 tok/s on 2x R9700, balancing MoE unique-expert fanout vs AL); override via env.
+            let max_draft_cap = std::env::var("NEMOCHONK_DFLASH2_MAX_DRAFT")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&v| v >= 1)
+                .unwrap_or(6)
+                .min(df.draft_steps());
+            let prof_on = std::env::var("NEMOCHONK_PROFILE").ok().as_deref() == Some("1");
+            let (mut t_df_fwd, mut t_df_lm, mut t_df_sel, mut t_snap, mut t_ver, mut t_samp, mut t_gdp, mut t_ing) =
+                (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+
             while output.len() < max_decode {
                 if cancelled() {
                     on_step(&[], &[], step_idx, Some(GenerationFinish::Abort));
@@ -3070,7 +3102,7 @@ fn generate_one(
                 let n_draft = if rem <= 1 || ctx_rem <= 1 || has_forced {
                     0
                 } else {
-                    df.draft_steps().min(rem - 1).min(ctx_rem - 1)
+                    max_draft_cap.min(rem - 1).min(ctx_rem - 1)
                 };
 
                 if n_draft == 0 {
@@ -3114,12 +3146,18 @@ fn generate_one(
                 }
 
                 // 1. Propose `df.draft_steps()` tokens with DFlash2.
+                let tp0 = Instant::now();
                 let mut block_ids = vec![df.mask_token_id(); df.block_size()];
                 block_ids[0] = anchor;
                 embed.lookup_bf16_bytes(&block_ids, &mut embed_buf);
                 df.forward_block(hip, stream, ctx, launcher, &embed_buf)?;
+                if prof_on {
+                    hip.device_synchronize()?;
+                    t_df_fwd += tp0.elapsed().as_secs_f64() * 1e3;
+                }
 
-                // Project 15 draft hidden states through target lm_head -> df.draft_logits.
+                // Project draft hidden states through target lm_head -> df.draft_logits.
+                let tp1 = Instant::now();
                 run_linear_f32(
                     ctx,
                     launcher,
@@ -3131,7 +3169,12 @@ fn generate_one(
                     dummy,
                     df.draft_steps(),
                 )?;
+                if prof_on {
+                    hip.device_synchronize()?;
+                    t_df_lm += tp1.elapsed().as_secs_f64() * 1e3;
+                }
 
+                let tp2 = Instant::now();
                 let couple = if request.sampling.temperature > 0.0 {
                     Some(CoupleParams {
                         seed: req_seed,
@@ -3146,14 +3189,23 @@ fn generate_one(
                 };
                 let mut drafts = df.select_drafts(hip, stream, ctx, launcher, anchor, couple)?;
                 drafts.truncate(n_draft);
+                if prof_on {
+                    t_df_sel += tp2.elapsed().as_secs_f64() * 1e3;
+                }
 
                 // 2. Snapshot GDP state on all ranks, then verify [anchor, drafts...] in one target pass.
+                let tp3 = Instant::now();
                 for tx in worker_txs {
                     tx.send(WorkerCmd::VerifySnapshot)
                         .map_err(|_| anyhow::anyhow!("rank lost during verify snapshot"))?;
                 }
                 model.snapshot_gdp(hip, stream)?;
+                if prof_on {
+                    hip.device_synchronize()?;
+                    t_snap += tp3.elapsed().as_secs_f64() * 1e3;
+                }
 
+                let tp4 = Instant::now();
                 let mut verify_tokens = Vec::with_capacity(1 + n_draft);
                 verify_tokens.push(anchor);
                 verify_tokens.extend_from_slice(&drafts);
@@ -3186,8 +3238,12 @@ fn generate_one(
                     &mut ar_buf,
                     Some(&mut logits),
                 )?;
+                if prof_on {
+                    t_ver += tp4.elapsed().as_secs_f64() * 1e3;
+                }
 
                 // 3. Exact target acceptance loop across positions 0..k_ver.
+                let tp5 = Instant::now();
                 let mut emitted_toks = Vec::with_capacity(k_ver);
                 let mut emitted_lps = Vec::with_capacity(k_ver);
                 let mut accepted = 0usize;
@@ -3224,6 +3280,9 @@ fn generate_one(
                         break;
                     }
                 }
+                if prof_on {
+                    t_samp += tp5.elapsed().as_secs_f64() * 1e3;
+                }
 
                 spec_rounds += 1;
                 spec_drafted += n_draft;
@@ -3237,6 +3296,7 @@ fn generate_one(
                 }
 
                 // 4. Exact GDP rollback + replay if fewer than k_ver tokens were committed.
+                let tp6 = Instant::now();
                 if commit_len < k_ver {
                     for tx in worker_txs {
                         tx.send(WorkerCmd::ReplayGdp { commit_len })
@@ -3244,11 +3304,29 @@ fn generate_one(
                     }
                     model.replay_gdp(hip, stream, ctx, launcher, commit_len)?;
                 }
+                if prof_on {
+                    hip.device_synchronize()?;
+                    t_gdp += tp6.elapsed().as_secs_f64() * 1e3;
+                }
 
                 // 5. Ingest only the `commit_len` accepted taps into DFlash2 and advance pos.
+                let tp7 = Instant::now();
                 df.ingest_captured(hip, stream, ctx, launcher, pos, commit_len)?;
+                if prof_on {
+                    hip.device_synchronize()?;
+                    t_ing += tp7.elapsed().as_secs_f64() * 1e3;
+                }
                 pos += commit_len;
                 anchor = next_anchor;
+            }
+            if prof_on && spec_rounds > 0 {
+                let r = spec_rounds as f64;
+                eprintln!(
+                    "nemochonk profile ({spec_rounds} rounds, max_draft={max_draft_cap}): df_fwd={:.2}ms df_lm={:.2}ms df_sel={:.2}ms snap={:.2}ms verify={:.2}ms sample={:.2}ms gdp_replay={:.2}ms df_ingest={:.2}ms total={:.2}ms/round",
+                    t_df_fwd / r, t_df_lm / r, t_df_sel / r, t_snap / r,
+                    t_ver / r, t_samp / r, t_gdp / r, t_ing / r,
+                    (t_df_fwd + t_df_lm + t_df_sel + t_snap + t_ver + t_samp + t_gdp + t_ing) / r
+                );
             }
         }
     } else {

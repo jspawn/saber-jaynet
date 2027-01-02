@@ -179,10 +179,102 @@ __device__ __forceinline__ u32 decode_t3p5_step(const u32* __restrict__ words, i
   return cc + (f << 2);
 }
 
+__device__ __forceinline__ u32 decode_fq2p5_step(const u32* __restrict__ words, int t) {
+  int start = (t + 1) * 10 - 32;
+  if (start < 0) start += 640;
+  const int wi = start >> 5;
+  const int bi = start & 31;
+  const u64 comb = ((u64)words[wi] << 32) | (u64)words[(wi + 1 == 20) ? 0 : (wi + 1)];
+  const u32 x = (u32)(comb >> (32 - bi));
+  const int ph = t & 3;
+  const u32 m = 0x0F0F0F0Fu;
+  const u32 a = x * sp_k0(ph);
+  const u32 b = x * sp_k1(ph);
+  return (a & m) + ((a >> 4) & m) + (b & m);
+}
+
+__device__ __forceinline__ u32 decode_fq3_step(const u32* __restrict__ words, int t) {
+  int start = (t + 1) * 8 - 32;
+  if (start < 0) start += 512;
+  const int wi = start >> 5;
+  const int bi = start & 31;
+  const u64 comb = ((u64)words[wi] << 32) | (u64)words[(wi + 1) & 15];
+  const u32 x = (u32)(comb >> (32 - bi));
+  const u32 m = 0x0F0F0F0Fu;
+  const u32 a = x * sp_k0(t & 3);
+  const u32 cc = (a & m) + ((a >> 4) & m);
+  const u32 f = (words[16 + (t >> 3)] >> (t & 7)) & 0x01010101u;
+  return cc + (f << 3);
+}
+
+__device__ __forceinline__ u32 decode_fq4p5_step(const u32* __restrict__ words, int t) {
+  int start = (t + 1) * 10 - 32;
+  if (start < 0) start += 640;
+  const int wi = start >> 5;
+  const int bi = start & 31;
+  const u64 comb = ((u64)words[wi] << 32) | (u64)words[(wi + 1 == 20) ? 0 : (wi + 1)];
+  const u32 x = (u32)(comb >> (32 - bi));
+  const int ph = t & 3;
+  const u32 m = 0x0F0F0F0Fu;
+  const u32 a = x * sp_k0(ph);
+  const u32 b = x * sp_k1(ph);
+  const u32 cc = (a & m) + ((a >> 4) & m) + (b & m);
+  const u32 f = (words[20 + (t >> 2)] >> (2 * ph)) & 0x03030303u;
+  return cc + (f << 2);
+}
+
+__device__ __forceinline__ u32 decode_fq5_step(const u32* __restrict__ words, int t) {
+  int start = (t + 1) * 8 - 32;
+  if (start < 0) start += 512;
+  const int wi = start >> 5;
+  const int bi = start & 31;
+  const u64 comb = ((u64)words[wi] << 32) | (u64)words[(wi + 1) & 15];
+  const u32 x = (u32)(comb >> (32 - bi));
+  const int ph = t & 3;
+  const u32 m = 0x0F0F0F0Fu;
+  const u32 a = x * sp_k0(ph);
+  const u32 b = x * sp_k1(ph);
+  const u32 cc = (a & m) + ((a >> 4) & m) + (b & m);
+  const u32* wf = words + 16;
+  const int g = t >> 3;
+  const int s3 = t & 7;
+  u32 f;
+  if (s3 == 0) f = wf[3 * g] & 0x07070707u;
+  else if (s3 == 1) f = (wf[3 * g] >> 3) & 0x07070707u;
+  else if (s3 == 2) f = wf[3 * g + 1] & 0x07070707u;
+  else if (s3 == 3) f = (wf[3 * g + 1] >> 3) & 0x07070707u;
+  else if (s3 == 4) f = wf[3 * g + 2] & 0x07070707u;
+  else if (s3 == 5) f = (wf[3 * g + 2] >> 3) & 0x07070707u;
+  else if (s3 == 6) f = ((wf[3 * g] >> 6) & 0x03030303u) | ((wf[3 * g + 1] >> 4) & 0x04040404u);
+  else f = ((wf[3 * g + 1] >> 7) & 0x01010101u) | ((wf[3 * g + 2] >> 5) & 0x06060606u);
+  return (cc << 2) + 7u * f;
+}
+
+__device__ __forceinline__ u32 decode_fq6_step(const u32* __restrict__ words, int t) {
+  int start = (t + 1) * 8 - 32;
+  if (start < 0) start += 512;
+  const int wi = start >> 5;
+  const int bi = start & 31;
+  const u64 comb = ((u64)words[wi] << 32) | (u64)words[(wi + 1) & 15];
+  const u32 x = (u32)(comb >> (32 - bi));
+  const int ph = t & 3;
+  const u32 m = 0x0F0F0F0Fu;
+  const u32 a = x * sp_k0(ph);
+  const u32 b = x * sp_k1(ph);
+  const u32 cc = (a & m) + ((a >> 4) & m) + (b & m) + ((b >> 4) & m);
+  const u32 f = (words[16 + (t >> 1)] >> (4 * (t & 1))) & 0x0F0F0F0Fu;
+  return 3u * cc + (f << 2);
+}
+
 // Universal 4-byte decoder for ALL 7 FITQ 1.0 + 15 FITQ 2.0 codes (t in 0..64 -> 4 values).
 __device__ __forceinline__ u32 decode_fitq_step(const u32* __restrict__ words, int code, int t) {
   if (code == 4 || code == 20) return decode_t4_step(words, t);
   if (code == 3 || code == 19) return decode_t3p5_step(words, t);
+  if (code == 21) return decode_fq4p5_step(words, t);
+  if (code == 24) return decode_fq6_step(words, t);
+  if (code == 5 || code == 22) return decode_fq5_step(words, t);
+  if (code == 18) return decode_fq3_step(words, t);
+  if (code == 17) return decode_fq2p5_step(words, t);
 
   int step = t;
   int qi = 0;
@@ -199,8 +291,6 @@ __device__ __forceinline__ u32 decode_fitq_step(const u32* __restrict__ words, i
     case 0:  ks = 8;  wc = 16; fam = 0; break;
     case 1:  ks = 10; wc = 20; fam = 0; break;
     case 2:  ks = 12; wc = 24; fam = 0; break;
-    case 5:
-    case 22: ks = 8;  wc = 16; fam = 2; fine = 3; sc = 4u; delta = 7u; break;
     case 6:  ks = 8;  wc = 16; fam = 2; fine = 4; sc = 4u; delta = 3u; break;
     case 10: step = t >> 2; qi = t & 3; ns = 16; ks = 8;  wc = 4;  fam = 4; break;
     case 11: step = t >> 2; qi = t & 3; ns = 16; ks = 12; wc = 6;  fam = 5; break;
@@ -209,16 +299,13 @@ __device__ __forceinline__ u32 decode_fitq_step(const u32* __restrict__ words, i
     case 14: step = t >> 1; qi = t & 1; ns = 32; ks = 12; wc = 12; fam = 1; break;
     case 15: ks = 7;  wc = 14; fam = 1; break;
     case 16: ks = 8;  wc = 16; fam = 2; break;
-    case 17: ks = 10; wc = 20; fam = 2; break;
-    case 18: ks = 8;  wc = 16; fam = 1; fine = 1; sc = 1u; delta = 8u; break;
-    case 21: ks = 10; wc = 20; fam = 2; fine = 2; sc = 1u; delta = 4u; break;
     case 23: ks = 6;  L = 24;  wc = 12; fam = 2; fine = 4; sc = 3u; delta = 4u; break;
-    case 24: ks = 8;  wc = 16; fam = 3; fine = 4; sc = 3u; delta = 4u; break;
     default: break;
   }
 
   const int b_bits = ns * ks;
-  const int start = ((step + 1) * ks + b_bits - L) % b_bits;
+  int start = (step + 1) * ks - L;
+  if (start < 0) start += b_bits;
   const int wi = start >> 5;
   const int bi = start & 31;
   const u64 comb = ((u64)words[wi] << 32) | (u64)words[(wi + 1 == wc) ? 0 : (wi + 1)];
@@ -693,6 +780,124 @@ extern "C" __global__ __launch_bounds__(128) void nc_packed_gemm_f32(
     if (tm_cnt > 3) {
       const float sum3 = wacc[3][0][tid] + wacc[3][1][tid] + wacc[3][2][tid] + wacc[3][3][tid];
       y_f32[(size_t)(t0 + 3) * N + gr] = sum3 * sc;
+    }
+  }
+}
+
+// TM=16 variant of nc_plain8_gemm_f32 (reads weights ONCE for up to 16 tokens — 4x less VRAM
+// bandwidth on DFlash2 verify & prefill chunks). Grid: (ceil(N / 8), ceil(M / 16), 1), Block: 256.
+extern "C" __global__ __launch_bounds__(256) void nc_plain8_gemm_m16_f32(
+    const float* __restrict__ x_f32, const u8* __restrict__ w_u8,
+    const float* __restrict__ s_row, float* __restrict__ y_f32,
+    int M, int N, int K) {
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int n = blockIdx.x * 8 + wave;
+  if (n >= N) return;
+  const int t0 = blockIdx.y * 16;
+  const int tm_cnt = min(16, M - t0);
+  if (tm_cnt <= 0) return;
+
+  const u8* w_row = w_u8 + (size_t)n * K;
+  float acc[16];
+#pragma unroll
+  for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
+
+  for (int k = lane * 16; k + 15 < K; k += 512) {
+    const uint4 w4 = *reinterpret_cast<const uint4*>(w_row + k);
+    const u32 ws[4] = {w4.x, w4.y, w4.z, w4.w};
+    float wf[16];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const u32 word = ws[i];
+      wf[4 * i + 0] = (float)(word & 0xFFu) - 128.0f;
+      wf[4 * i + 1] = (float)((word >> 8) & 0xFFu) - 128.0f;
+      wf[4 * i + 2] = (float)((word >> 16) & 0xFFu) - 128.0f;
+      wf[4 * i + 3] = (float)((word >> 24) & 0xFFu) - 128.0f;
+    }
+    const float* xbase = x_f32 + (size_t)t0 * K + k;
+    for (int m = 0; m < tm_cnt; ++m) {
+      const float* xm = xbase + (size_t)m * K;
+      float s = acc[m];
+#pragma unroll
+      for (int i = 0; i < 16; ++i) s += xm[i] * wf[i];
+      acc[m] = s;
+    }
+  }
+
+  const float sc = s_row[n];
+  for (int m = 0; m < tm_cnt; ++m) {
+    const float sum = wave_sum(acc[m]);
+    if (lane == 0) y_f32[(size_t)(t0 + m) * N + n] = sum * sc;
+  }
+}
+
+// TM=16 variant of nc_packed_gemm_f32 (reads packed trellis weights ONCE for up to 16 tokens —
+// 4x less VRAM bandwidth on DFlash2 lm_head, trunk verify & prefill).
+// Grid: (N / 16, ceil(M / 16), 1), Block: 128.
+extern "C" __global__ __launch_bounds__(128) void nc_packed_gemm_m16_f32(
+    const float* __restrict__ x_f32, const u32* __restrict__ streams,
+    const float* __restrict__ s_row, float* __restrict__ y_f32,
+    int M, int N, int K, float unit, int code, int input_major) {
+  const int ti = blockIdx.x;
+  const int nt = N >> 4;
+  if (ti >= nt) return;
+  const int t0 = blockIdx.y * 16;
+  const int tm_cnt = min(16, M - t0);
+  if (tm_cnt <= 0) return;
+
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int r = lane >> 1;
+  const int half = lane & 1;
+  const int kt = K >> 4;
+  const int tile_words = fitq_tile_words(code);
+  const float centre = fitq_centre(code);
+
+  const int s0 = 4 * r + 2 * half;
+  const int s1 = s0 + 1;
+
+  float acc[16];
+#pragma unroll
+  for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
+
+  for (int tj = wave; tj < kt; tj += 4) {
+    const size_t tile_idx = input_major ? ((size_t)tj * nt + ti) : ((size_t)ti * kt + tj);
+    const u32* tw = streams + tile_idx * tile_words;
+    const u32 q0 = decode_fitq_step(tw, code, s0);
+    const u32 q1 = decode_fitq_step(tw, code, s1);
+    const float w0 = (float)(q0 & 0xFFu) - centre;
+    const float w1 = (float)((q0 >> 8) & 0xFFu) - centre;
+    const float w2 = (float)((q0 >> 16) & 0xFFu) - centre;
+    const float w3 = (float)((q0 >> 24) & 0xFFu) - centre;
+    const float w4 = (float)(q1 & 0xFFu) - centre;
+    const float w5 = (float)((q1 >> 8) & 0xFFu) - centre;
+    const float w6 = (float)((q1 >> 16) & 0xFFu) - centre;
+    const float w7 = (float)((q1 >> 24) & 0xFFu) - centre;
+    const int col = tj * 16 + half * 8;
+    const float* xbase = x_f32 + (size_t)t0 * K + col;
+    for (int m = 0; m < tm_cnt; ++m) {
+      const float* xm = xbase + (size_t)m * K;
+      acc[m] += w0 * xm[0] + w1 * xm[1] + w2 * xm[2] + w3 * xm[3]
+              + w4 * xm[4] + w5 * xm[5] + w6 * xm[6] + w7 * xm[7];
+    }
+  }
+
+  __shared__ float wacc[16][4][16];
+  for (int m = 0; m < tm_cnt; ++m) {
+    const float v = acc[m] + __shfl_xor(acc[m], 1, 32);
+    if (half == 0) wacc[m][wave][r] = v;
+  }
+  __syncthreads();
+
+  if (tid < 16) {
+    const int gr = ti * 16 + tid;
+    const float sc = unit * s_row[gr];
+    for (int m = 0; m < tm_cnt; ++m) {
+      const float sum = wacc[m][0][tid] + wacc[m][1][tid] + wacc[m][2][tid] + wacc[m][3][tid];
+      y_f32[(size_t)(t0 + m) * N + gr] = sum * sc;
     }
   }
 }
@@ -1621,6 +1826,9 @@ __device__ __forceinline__ bool nc_top_better(float av, int ai, float bv, int bi
 }
 
 // Grid: (rows, 1, 1), Block: 256 (8 waves cooperatively find exact top-K with lowest-id tie-break).
+// Two-pass threshold filter: pass 1 finds per-thread maxima (256 values -> exact lower bound thr
+// on the global K-th value), pass 2 gathers all elements >= thr into shared memory (~32..64 items)
+// and extracts exact top-K in LDS. Falls back to exact multi-pass scan only if >1024 elements tie >= thr.
 extern "C" __global__ __launch_bounds__(256) void nc_top32_f32(
     const float* __restrict__ logits, float* __restrict__ values,
     long* __restrict__ indices, int rows, int width, int k) {
@@ -1629,18 +1837,100 @@ extern "C" __global__ __launch_bounds__(256) void nc_top32_f32(
   const int tid = threadIdx.x;
   const int wave = tid >> 5;
   const int lane = tid & 31;
+  __shared__ float sm_tmax[256];
+  __shared__ float cand_v[1024];
+  __shared__ int cand_i[1024];
+  __shared__ int cand_cnt;
+  __shared__ float sh_thr;
   __shared__ float wv[8];
   __shared__ int wi[8];
   __shared__ float sh_prev_v;
   __shared__ int sh_prev_i;
 
   const float* lrow = logits + (size_t)row * width;
+
+  // Pass 1: per-thread max over coalesced float4 loads.
+  float tmax = -INFINITY;
+  const int w4 = width >> 2;
+  const float4* lrow4 = reinterpret_cast<const float4*>(lrow);
+  for (int i = tid; i < w4; i += 256) {
+    const float4 f = lrow4[i];
+    tmax = fmaxf(tmax, fmaxf(fmaxf(f.x, f.y), fmaxf(f.z, f.w)));
+  }
+  for (int i = (w4 << 2) + tid; i < width; i += 256) {
+    tmax = fmaxf(tmax, lrow[i]);
+  }
+  sm_tmax[tid] = tmax;
+  if (tid == 0) cand_cnt = 0;
+  __syncthreads();
+
+  // Thread 0 finds the K-th largest of the 256 thread maxima (exact lower bound on global top-K).
+  if (tid == 0) {
+    float topk[32];
+    for (int j = 0; j < k; ++j) topk[j] = -INFINITY;
+    for (int t = 0; t < 256; ++t) {
+      const float v = sm_tmax[t];
+      if (v > topk[k - 1]) {
+        int p = k - 1;
+        while (p > 0 && v > topk[p - 1]) {
+          topk[p] = topk[p - 1];
+          --p;
+        }
+        topk[p] = v;
+      }
+    }
+    sh_thr = topk[k - 1];
+  }
+  __syncthreads();
+  const float thr = sh_thr;
+
+  // Pass 2: gather all (v, idx) with v >= thr into shared memory.
+  for (int i = tid; i < w4; i += 256) {
+    const float4 f = lrow4[i];
+    const int base = i << 2;
+    if (f.x >= thr) { const int p = atomicAdd(&cand_cnt, 1); if (p < 1024) { cand_v[p] = f.x; cand_i[p] = base + 0; } }
+    if (f.y >= thr) { const int p = atomicAdd(&cand_cnt, 1); if (p < 1024) { cand_v[p] = f.y; cand_i[p] = base + 1; } }
+    if (f.z >= thr) { const int p = atomicAdd(&cand_cnt, 1); if (p < 1024) { cand_v[p] = f.z; cand_i[p] = base + 2; } }
+    if (f.w >= thr) { const int p = atomicAdd(&cand_cnt, 1); if (p < 1024) { cand_v[p] = f.w; cand_i[p] = base + 3; } }
+  }
+  for (int i = (w4 << 2) + tid; i < width; i += 256) {
+    const float v = lrow[i];
+    if (v >= thr) { const int p = atomicAdd(&cand_cnt, 1); if (p < 1024) { cand_v[p] = v; cand_i[p] = i; } }
+  }
+  __syncthreads();
+
+  const int n_cand = cand_cnt;
+  if (n_cand >= k && n_cand <= 1024) {
+    if (tid == 0) {
+      float prev_v = 0.0f;
+      int prev_i = -1;
+      for (int pass = 0; pass < k; ++pass) {
+        float best_v = -INFINITY;
+        int best_i = 0x7FFFFFFF;
+        for (int c = 0; c < n_cand; ++c) {
+          const float v = cand_v[c];
+          const int idx = cand_i[c];
+          if (pass > 0 && !(v < prev_v || (v == prev_v && idx > prev_i))) continue;
+          if (nc_top_better(v, idx, best_v, best_i)) {
+            best_v = v;
+            best_i = idx;
+          }
+        }
+        values[(size_t)row * k + pass] = best_v;
+        indices[(size_t)row * k + pass] = (long)best_i;
+        prev_v = best_v;
+        prev_i = best_i;
+      }
+    }
+    return;
+  }
+
+  // Exact fallback if >1024 elements tied at >= thr.
   if (tid == 0) {
     sh_prev_v = 0.0f;
     sh_prev_i = -1;
   }
   __syncthreads();
-
   for (int pass = 0; pass < k; ++pass) {
     const float prev_v = sh_prev_v;
     const int prev_i = sh_prev_i;

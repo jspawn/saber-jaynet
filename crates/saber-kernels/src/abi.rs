@@ -7559,9 +7559,9 @@ pub fn signature_for(kernel: &str) -> Option<&'static [SigArg]> {
         SIG_NC_HAD_SIGN_IN
     } else if kernel == "nc_had_sign_out_bf16" {
         SIG_NC_HAD_SIGN_OUT
-    } else if kernel == "nc_plain8_gemm_f32" {
+    } else if kernel == "nc_plain8_gemm_f32" || kernel == "nc_plain8_gemm_m16_f32" {
         SIG_NC_PLAIN8_GEMM
-    } else if kernel == "nc_packed_gemm_f32" {
+    } else if kernel == "nc_packed_gemm_f32" || kernel == "nc_packed_gemm_m16_f32" {
         SIG_NC_PACKED_GEMM
     } else if kernel == "nc_bf16_gemm_bf16" {
         SIG_NC_BF16_GEMM_BF16
